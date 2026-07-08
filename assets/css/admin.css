@@ -1,0 +1,5951 @@
+/**
+ * BackupRidge Admin Stylesheet
+ * Version: 1.0.0
+ */
+
+:root {
+  /* ── Brand Colours ── */
+  --backupridge-primary:           #2271b1;   /* WordPress blue — used for primary actions */
+  --backupridge-primary-hover:     #135e96;   /* Primary button hover */
+  --backupridge-primary-active:    #0a4b78;   /* Primary button active/pressed */
+  --backupridge-primary-light:     #e7f3ff;   /* Light blue background for info panels */
+  --backupridge-primary-border:    #2271b1;   /* Primary-coloured borders */
+
+  /* ── Brand Accent Colours (from website design system) ── */
+  --backupridge-brand-dark:        #1a3a52;
+  --backupridge-brand-primary:    #2d5a7b;
+  --backupridge-brand-medium:     #3a7ca5;
+  --backupridge-brand-light:      #5b9bbf;
+  --backupridge-brand-accent:     #8ec6e6;
+  --backupridge-brand-subtle:     #edf6fb;
+
+  /* ── Semantic Colours ── */
+  --backupridge-success:           #00a32a;   /* Green — success states, completed backups */
+  --backupridge-success-light:     #edfaef;   /* Light green background */
+  --backupridge-success-border:    #00a32a;
+  /* Darker amber for WCAG AA contrast on light backgrounds (see UX 7.1.4). */
+  --backupridge-warning:           #9a6700;
+  --backupridge-warning-light:     #fcf9e8;   /* Light amber background */
+  --backupridge-warning-border:    #9a6700;
+  --backupridge-error:             #d63638;   /* Red — errors, failures */
+  --backupridge-error-light:       #fcf0f1;   /* Light red background */
+  --backupridge-error-border:      #d63638;
+  --backupridge-info:              #72aee6;   /* Informational blue */
+  --backupridge-info-light:        #f0f6fc;   /* Light info background */
+
+  /* ── Neutral Colours ── */
+  --backupridge-text-primary:      #1d2327;   /* Primary body text */
+  --backupridge-text-secondary:    #50575e;   /* Secondary/muted text */
+  --backupridge-text-tertiary:     #787c82;   /* Tertiary/disabled text */
+  --backupridge-text-inverse:      #ffffff;   /* Text on dark backgrounds */
+  --backupridge-bg-page:           #f0f0f1;   /* WP admin page background */
+  --backupridge-bg-card:           #ffffff;   /* Card/panel background */
+  --backupridge-bg-code:           #f6f7f7;   /* Code/log background */
+  --backupridge-border:            #c3c4c7;   /* Standard border */
+  --backupridge-border-light:      #dcdcde;   /* Light border for table rows */
+  --backupridge-border-focus:      #2271b1;   /* Focus ring colour */
+  --backupridge-shadow:            rgba(0, 0, 0, 0.04); /* Box shadow base */
+  --backupridge-shadow-elevated:   rgba(0, 0, 0, 0.08); /* Elevated shadow (modals, dropdowns) */
+  --backupridge-bg-alt:            #f6f7f7;
+  --backupridge-bg-hover:          #f0f0f1;
+  --backupridge-bg-subtle:         #f9f9f9;
+  --backupridge-text-on-primary:   #ffffff;
+  --backupridge-primary-dark:      #135e96;
+
+  /* ── Progress Bar Colours ── */
+  --backupridge-progress-bg:       #dcdcde;   /* Track background */
+  --backupridge-progress-fill:     #2271b1;   /* Active fill */
+  --backupridge-progress-success:  #00a32a;   /* Completed fill */
+  --backupridge-progress-error:    #d63638;   /* Error fill */
+  --backupridge-progress-stripe:   rgba(255, 255, 255, 0.15); /* Animated stripe overlay */
+
+  /* ── Phase Colours (for multi-phase progress) ── */
+  /* Distinct from files (blue) and DB (purple): slate-teal "setup" hue. */
+  --backupridge-phase-init:        #5d6d7e;
+  --backupridge-phase-db:          #9b59b6;
+  --backupridge-phase-files:       #2271b1;
+  --backupridge-phase-archive:     #e67e22;
+  --backupridge-phase-upload:      #1abc9c;
+  --backupridge-phase-finalize:    #00a32a;
+
+  /* ── Typography ── */
+  --backupridge-font-page-title:   23px;
+  --backupridge-font-section-title: 18px;
+  --backupridge-font-card-title:   15px;
+  --backupridge-font-body:         13px;
+  --backupridge-font-body-large:   14px;
+  --backupridge-font-small:        12px;
+  --backupridge-font-tiny:         11px;
+  --backupridge-font-mono:         12px;
+
+  /* ── Spacing System (8px grid) ── */
+  --backupridge-space-xxs:         4px;
+  --backupridge-space-xs:          8px;
+  --backupridge-space-sm:          12px;
+  --backupridge-space-md:          16px;
+  --backupridge-space-lg:          24px;
+  --backupridge-space-xl:          32px;
+  --backupridge-space-xxl:         48px;
+
+  /* ── Border Radius ── */
+  --backupridge-radius-sm:        3px;
+  --backupridge-radius-md:        4px;
+  --backupridge-radius-lg:        8px;
+  --backupridge-radius-full:      9999px;
+
+  /* ── Elevation / Shadows ── */
+  --backupridge-elevation-0:       none;
+  --backupridge-elevation-1:       0 1px 1px var(--backupridge-shadow);
+  --backupridge-elevation-2:       0 2px 4px var(--backupridge-shadow-elevated);
+  --backupridge-elevation-3:       0 4px 12px var(--backupridge-shadow-elevated);
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Base Component Library
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Card Component ── */
+.backupridge-card {
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-top: 3px solid var(--backupridge-brand-primary);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+  box-shadow: var(--backupridge-elevation-1);
+}
+
+.backupridge-card__title {
+  font-size: var(--backupridge-font-card-title);
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 0 0 var(--backupridge-space-sm) 0;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-card__title--error {
+  color: var(--backupridge-error);
+}
+
+/* ── Form Overlay (shown when backup is running) ── */
+.backupridge-card--backup-now {
+  position: relative;
+}
+
+.backupridge-form-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10;
+  border-radius: var(--backupridge-radius-md);
+}
+
+.backupridge-form-overlay__content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--backupridge-space-md);
+  padding: var(--backupridge-space-xl);
+  text-align: center;
+}
+
+.backupridge-form-overlay__content .dashicons {
+  font-size: 48px;
+  width: 48px;
+  height: 48px;
+  color: var(--backupridge-primary);
+}
+
+.backupridge-form-overlay__message {
+  margin: 0;
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+  max-width: 400px;
+}
+
+.backupridge-form-overlay__scroll {
+  margin-top: var(--backupridge-space-xs);
+}
+
+/* ── Button Component ── */
+.backupridge-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--backupridge-space-xs);
+  padding: var(--backupridge-space-xs) var(--backupridge-space-md);
+  font-size: var(--backupridge-font-body);
+  font-weight: 400;
+  line-height: 1.5;
+  border-radius: var(--backupridge-radius-sm);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
+  border: none;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.backupridge-btn:focus {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--backupridge-bg-card), 0 0 0 4px var(--backupridge-border-focus);
+}
+
+.backupridge-btn:active {
+  transform: translateY(1px);
+}
+
+.backupridge-btn:disabled,
+.backupridge-btn.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+/* Button Variants */
+.backupridge-btn--primary {
+  background: var(--backupridge-primary);
+  color: var(--backupridge-text-inverse);
+}
+
+.backupridge-btn--primary:hover:not(:disabled):not(.is-disabled) {
+  background: var(--backupridge-primary-hover);
+}
+
+.backupridge-btn--primary:active:not(:disabled):not(.is-disabled) {
+  background: var(--backupridge-primary-active);
+}
+
+/* Anchor buttons: keep label readable on hover (WP admin link styles can override color). */
+a.backupridge-btn--primary,
+a.backupridge-btn--primary:visited {
+  color: var(--backupridge-text-inverse);
+}
+
+a.backupridge-btn--primary:hover:not(:disabled):not(.is-disabled),
+a.backupridge-btn--primary:focus-visible {
+  color: var(--backupridge-text-inverse);
+}
+
+a.backupridge-btn--secondary,
+a.backupridge-btn--secondary:visited {
+  color: var(--backupridge-primary);
+  text-decoration: none;
+}
+
+a.backupridge-btn--secondary:hover:not(:disabled):not(.is-disabled),
+a.backupridge-btn--secondary:focus-visible {
+  color: var(--backupridge-primary);
+}
+
+.backupridge-btn--secondary {
+  background: transparent;
+  color: var(--backupridge-primary);
+  border: 1px solid var(--backupridge-primary);
+}
+
+.backupridge-btn--secondary:hover:not(:disabled):not(.is-disabled) {
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-btn--danger {
+  background: var(--backupridge-error);
+  color: var(--backupridge-text-inverse);
+}
+
+.backupridge-btn--danger:hover:not(:disabled):not(.is-disabled) {
+  background: #b32d2e;
+}
+
+.backupridge-btn--danger.backupridge-btn--outline {
+  background: transparent;
+  color: var(--backupridge-error);
+  border: 1px solid var(--backupridge-error);
+}
+
+.backupridge-btn--danger.backupridge-btn--outline:hover:not(:disabled):not(.is-disabled) {
+  background: var(--backupridge-error-light);
+}
+
+.backupridge-btn--ghost {
+  background: transparent;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-btn--ghost:hover:not(:disabled):not(.is-disabled) {
+  background: var(--backupridge-bg-code);
+  color: var(--backupridge-text-primary);
+}
+
+/* Button Sizes */
+.backupridge-btn--sm {
+  padding: 4px var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-btn--lg {
+  padding: 10px var(--backupridge-space-lg);
+  font-size: var(--backupridge-font-body-large);
+}
+
+/* Button Loading State */
+.backupridge-btn.is-loading {
+  position: relative;
+  color: transparent;
+  pointer-events: none;
+}
+
+.backupridge-btn.is-loading .backupridge-spinner {
+  position: absolute;
+  inset-inline-start: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+
+/* ── Badge Component ── */
+.backupridge-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--backupridge-space-xxs);
+  padding: 2px var(--backupridge-space-xs);
+  border-radius: var(--backupridge-radius-full);
+  font-size: var(--backupridge-font-tiny);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+}
+
+.backupridge-badge--success {
+  background: var(--backupridge-success-light);
+  color: var(--backupridge-success);
+}
+
+.backupridge-badge--error {
+  background: var(--backupridge-error-light);
+  color: var(--backupridge-error);
+}
+
+.backupridge-badge--warning {
+  background: var(--backupridge-warning-light);
+  color: var(--backupridge-warning);
+}
+
+.backupridge-badge--info {
+  background: var(--backupridge-info-light);
+  color: var(--backupridge-info);
+}
+
+.backupridge-badge--primary {
+  background: var(--backupridge-primary-light);
+  color: var(--backupridge-primary);
+}
+
+.backupridge-badge--sm {
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  padding: 2px var(--backupridge-space-sm);
+}
+
+/* ── Full vs Differential role pill in backup history (#340) ── */
+.backupridge-badge--role {
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  padding: 1px var(--backupridge-space-sm);
+  vertical-align: baseline;
+}
+
+.backupridge-badge--role-full {
+  background: var(--backupridge-primary-light);
+  color: var(--backupridge-primary);
+}
+
+.backupridge-badge--role-differential {
+  background: var(--backupridge-info-light, var(--backupridge-primary-light));
+  color: var(--backupridge-info, var(--backupridge-primary));
+}
+
+/* ── Tier pill (inline label on feature-offer cards) ── */
+.backupridge-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.backupridge-pill--tier {
+  background: linear-gradient(135deg, var(--backupridge-brand-dark), var(--backupridge-brand-primary));
+  color: #fff;
+}
+
+.backupridge-pill--coming-soon {
+  background: var(--backupridge-bg-alt);
+  color: var(--backupridge-text-secondary);
+  border: 1px solid var(--backupridge-border);
+}
+
+/* ── Tier badge (page header: Free / paid tier) ── */
+.backupridge-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: 8px;
+  padding: 2px 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.backupridge-tier-badge--free {
+  background: var(--backupridge-bg-alt);
+  color: var(--backupridge-text-secondary);
+  border: 1px solid var(--backupridge-border);
+}
+
+.backupridge-tier-badge--premium {
+  background: linear-gradient(135deg, var(--backupridge-brand-dark), var(--backupridge-brand-primary));
+  color: #fff;
+}
+
+
+/* ── Pro additional functionality (informational CTA, no form controls) ── */
+.backupridge-offer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--backupridge-space-md);
+  padding: var(--backupridge-space-lg);
+  margin: 0 0 var(--backupridge-space-md);
+  max-width: 100%;
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  background: linear-gradient(165deg, var(--backupridge-brand-subtle) 0%, var(--backupridge-bg-card) 58%);
+  box-shadow:
+    0 1px 4px rgba(29, 35, 39, 0.06),
+    0 0 0 1px rgba(255, 255, 255, 0.5) inset;
+  overflow: hidden;
+}
+
+.backupridge-offer::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  border-radius: var(--backupridge-radius-md) var(--backupridge-radius-md) 0 0;
+  background: linear-gradient(90deg, var(--backupridge-brand-primary), var(--backupridge-brand-accent));
+  opacity: 0.9;
+  pointer-events: none;
+}
+
+.backupridge-offer__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-md);
+}
+
+.backupridge-offer__icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 2.5rem;
+  height: 2.5rem;
+  margin-top: 0.12em;
+  border-radius: 10px;
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  box-shadow: 0 1px 2px rgba(29, 35, 39, 0.06);
+}
+
+.backupridge-offer__icon {
+  color: var(--backupridge-brand-primary);
+  font-size: 1.35rem;
+  width: 1.35rem;
+  height: 1.35rem;
+}
+
+.backupridge-offer__head-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  row-gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.backupridge-offer__label {
+  font-weight: 600;
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-primary);
+  letter-spacing: -0.01em;
+}
+
+.backupridge-offer__description {
+  margin: 0;
+  font-size: var(--backupridge-font-small);
+  line-height: 1.55;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-offer__price {
+  margin: 0 0 var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-small);
+  line-height: 1.45;
+}
+
+.backupridge-offer__features {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.backupridge-offer__features li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  margin: 0;
+  font-size: var(--backupridge-font-small);
+  line-height: 1.5;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-offer__check {
+  flex-shrink: 0;
+  margin-top: 2px;
+  width: 1.125rem;
+  height: 1.125rem;
+  font-size: 1.125rem;
+  color: var(--backupridge-success);
+}
+
+.backupridge-offer--coming-soon .backupridge-offer__check {
+  color: var(--backupridge-brand-medium);
+}
+
+.backupridge-offer__path {
+  margin: 0;
+}
+
+/* Text-style link (legacy); primary CTA uses .backupridge-btn. */
+.backupridge-offer__link:not(.backupridge-btn) {
+  color: var(--backupridge-brand-primary);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.backupridge-offer__link:not(.backupridge-btn):hover,
+.backupridge-offer__link:not(.backupridge-btn):focus-visible {
+  text-decoration: underline;
+}
+
+a.backupridge-offer__link.backupridge-btn--primary {
+  align-self: flex-start;
+  font-weight: 600;
+  text-decoration: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+a.backupridge-offer__link.backupridge-btn--primary:hover,
+a.backupridge-offer__link.backupridge-btn--primary:focus-visible {
+  text-decoration: none;
+}
+
+/* Advanced schedules Pro CTA: match spacing of other CTAs (no extra form-group wrapper). */
+.backupridge-advanced-schedules-wrap {
+  margin-top: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-lg);
+}
+
+.backupridge-advanced-schedules-wrap .backupridge-offer {
+  margin: 0 0 var(--backupridge-space-md);
+}
+
+
+/* ── Schedule: preset / cron / scope cards ── */
+/* Single row height for frequency select, 24h/12h toggle, and grouped time picker (WP admin selects often exceed 2.5rem). */
+.backupridge-schedule-preset-toolbar {
+  --backupridge-schedule-control-height: 2.625rem;
+  margin-bottom: 0;
+}
+
+.backupridge-schedule-preset-panel {
+  margin-top: 0;
+  padding: var(--backupridge-space-md) var(--backupridge-space-lg);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-lg);
+  background: var(--backupridge-bg-alt);
+  box-shadow: var(--backupridge-elevation-1);
+  box-sizing: border-box;
+  /* Contain help margins so vertical padding feels even top vs bottom. */
+  display: flow-root;
+}
+
+.backupridge-schedule-preset-wrap,
+.backupridge-schedule-cron-wrap {
+  margin-top: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+}
+
+/* Cron card: comfortable top/inline inset; slightly tighter bottom so the field + help do not “float” in a tall box. */
+.backupridge-schedule-preset-panel.backupridge-schedule-cron-panel {
+  padding-top: var(--backupridge-space-lg);
+  padding-inline: var(--backupridge-space-lg);
+  padding-bottom: var(--backupridge-space-md);
+}
+
+/* Preset row: titles share one grid row; frequency + reserved day stack aligns with time controls. */
+.backupridge-schedule-preset-toolbar__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 14rem) minmax(0, auto);
+  column-gap: var(--backupridge-space-md);
+  row-gap: var(--backupridge-space-xs);
+  align-items: start;
+}
+
+.backupridge-schedule-grid__freq-title {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.backupridge-schedule-grid__time-title {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.backupridge-schedule-grid__when-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-sm);
+  min-width: 0;
+  grid-column: 1;
+  grid-row: 2;
+  align-self: start;
+}
+
+.backupridge-schedule-grid__time-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-xs);
+  min-width: 0;
+  grid-column: 2;
+  grid-row: 2;
+  align-self: start;
+}
+
+/* Fixed min-height avoids layout jump when weekday/month fields toggle; only affects left column. */
+.backupridge-schedule-day-slot {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 14rem;
+  min-height: calc(var(--backupridge-schedule-control-height, 2.625rem) + var(--backupridge-space-xxs) + 1.35em);
+  box-sizing: border-box;
+}
+
+.backupridge-schedule-preset-toolbar__full-width-help {
+  width: 100%;
+  margin-top: var(--backupridge-space-sm);
+  margin-bottom: 0;
+}
+
+.backupridge-schedule-field-group__title {
+  display: block;
+  font-size: var(--backupridge-font-body);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  margin-bottom: var(--backupridge-space-xxs);
+  line-height: 1.35;
+}
+
+/* “Day” under frequency: tighter label-to-select spacing than default form-group label. */
+.backupridge-schedule-field .backupridge-form-group__label.backupridge-schedule-field__sub-label {
+  margin-bottom: var(--backupridge-space-xxs);
+  line-height: 1.35;
+}
+
+.backupridge-schedule-field {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.backupridge-schedule-field--frequency {
+  width: 100%;
+  max-width: 14rem;
+}
+
+/* Time controls: format toggle and grouped picker share one fixed row height (2.5rem). */
+.backupridge-schedule-time-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-segmented--schedule-format {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  align-self: stretch;
+  height: var(--backupridge-schedule-control-height, 2.625rem);
+  min-height: var(--backupridge-schedule-control-height, 2.625rem);
+  max-height: var(--backupridge-schedule-control-height, 2.625rem);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.04);
+}
+
+.backupridge-segmented--schedule-format .backupridge-segmented__option {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.backupridge-segmented--schedule-format .backupridge-segmented__visual {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.75rem;
+  min-height: 0;
+  box-sizing: border-box;
+}
+
+.backupridge-time-picker--grouped.backupridge-schedule-time-picker {
+  box-sizing: border-box;
+  min-height: var(--backupridge-schedule-control-height, 2.625rem);
+  height: var(--backupridge-schedule-control-height, 2.625rem);
+  align-items: stretch;
+}
+
+.backupridge-time-picker--grouped.backupridge-schedule-time-picker select.backupridge-input--narrow {
+  min-height: 100%;
+  height: 100%;
+}
+
+.backupridge-schedule-field--frequency select.backupridge-input--schedule-frequency,
+.backupridge-input--schedule-frequency {
+  width: 100%;
+  height: var(--backupridge-schedule-control-height, 2.625rem);
+  min-height: var(--backupridge-schedule-control-height, 2.625rem);
+  max-height: var(--backupridge-schedule-control-height, 2.625rem);
+  box-sizing: border-box;
+  padding-block: 0;
+  padding-inline: var(--backupridge-space-sm) 2rem;
+  line-height: 1.2;
+  font-weight: 500;
+}
+
+.backupridge-schedule-datetime-help-stack .backupridge-schedule-datetime-help {
+  margin-bottom: 0;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-tertiary);
+  line-height: 1.45;
+}
+
+.backupridge-schedule-datetime-help-stack .backupridge-schedule-datetime-help--extended {
+  margin-top: var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-tertiary);
+  line-height: 1.45;
+}
+
+/* Back up + Storage row. */
+.backupridge-schedule-options-row {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-sm) var(--backupridge-space-xl);
+  margin-top: var(--backupridge-space-md);
+  padding-top: var(--backupridge-space-md);
+  border-top: 1px solid var(--backupridge-border-light);
+}
+
+.backupridge-schedule-scope-wrap {
+  margin-top: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-schedule-scope-panel .backupridge-schedule-options-row--scope {
+  margin-top: 0;
+  margin-bottom: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-top: none;
+}
+
+/* Guaranteed gap before “Next scheduled run” (padding does not collapse with sibling margins). */
+.backupridge-schedule-scope-wrap + .backupridge-form-group {
+  margin-top: 0;
+  padding-top: var(--backupridge-space-md);
+}
+
+/* Breathing room above Run / Test WP-Cron (non-collapsing; sibling form-groups share one vertical margin). */
+.backupridge-schedule-actions-group {
+  margin-top: 0;
+  padding-top: var(--backupridge-space-md);
+}
+
+/* WP core fieldsets can offset legends and padding; keep backup/storage aligned with card padding. */
+.backupridge-schedule-scope-panel fieldset {
+  margin: 0;
+  padding: 0;
+  border: none;
+  min-width: 0;
+}
+
+.backupridge-schedule-scope-panel legend.backupridge-form-group__label {
+  float: none;
+  width: 100%;
+  padding: 0;
+  margin: 0 0 var(--backupridge-space-xs) 0;
+}
+
+.backupridge-schedule-cron-toolbar {
+  margin-bottom: 0;
+}
+
+.backupridge-schedule-cron-panel .backupridge-form-group__label {
+  display: block;
+  margin-top: 0;
+  margin-bottom: var(--backupridge-space-xs);
+}
+
+.backupridge-input--schedule-cron {
+  min-height: 2.5rem;
+  box-sizing: border-box;
+  margin-top: 0;
+  margin-bottom: var(--backupridge-space-xs);
+  max-width: 28rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--backupridge-font-mono);
+  letter-spacing: 0.02em;
+}
+
+.backupridge-schedule-cron-panel .backupridge-form-group__help {
+  margin-top: var(--backupridge-space-xs);
+  margin-bottom: 0;
+}
+
+.backupridge-form-group--schedule-backup,
+.backupridge-form-group--schedule-storage {
+  margin-bottom: 0;
+}
+
+/* ── Segmented control ── */
+.backupridge-segmented {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  padding: 2px;
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  background: var(--backupridge-bg-card);
+  gap: 2px;
+}
+
+.backupridge-segmented__option {
+  margin: 0;
+}
+
+.backupridge-segmented__input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.backupridge-segmented__visual {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.4rem 0.75rem;
+  border-radius: calc(var(--backupridge-radius-md) - 2px);
+  font-size: var(--backupridge-font-small);
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: center;
+  color: var(--backupridge-text-secondary);
+  cursor: pointer;
+  pointer-events: none;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  white-space: nowrap;
+}
+
+.backupridge-segmented__option:hover .backupridge-segmented__visual {
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-segmented__input:checked + .backupridge-segmented__visual {
+  background: var(--backupridge-bg-card);
+  color: var(--backupridge-text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.04);
+}
+
+.backupridge-segmented__option:focus-within .backupridge-segmented__visual {
+  outline: 2px solid var(--backupridge-border-focus);
+  outline-offset: -2px;
+}
+
+/* Time picker shell is transparent (single card surface). */
+.backupridge-time-picker-shell {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+@media screen and (max-width: 600px) {
+  .backupridge-schedule-preset-toolbar__grid {
+    grid-template-columns: 1fr;
+    row-gap: var(--backupridge-space-md);
+  }
+
+  .backupridge-schedule-grid__freq-title {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .backupridge-schedule-grid__when-stack {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .backupridge-schedule-grid__time-title {
+    grid-column: 1;
+    grid-row: 3;
+  }
+
+  .backupridge-schedule-grid__time-stack {
+    grid-column: 1;
+    grid-row: 4;
+  }
+
+  .backupridge-schedule-time-controls {
+    flex-wrap: wrap;
+  }
+
+  .backupridge-schedule-scope-intro {
+    max-width: none;
+  }
+}
+
+.backupridge-schedule-next-run-value {
+  font-size: var(--backupridge-font-body);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  margin-top: var(--backupridge-space-xxs);
+}
+
+.backupridge-schedule-next-run-value.is-disabled {
+  font-weight: 400;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-tertiary);
+}
+
+/* ── Time picker (generic + grouped variant) ── */
+.backupridge-time-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-time-picker__field {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.backupridge-time-picker__field--ampm {
+  margin-inline-start: var(--backupridge-space-xxs);
+}
+
+.backupridge-time-picker__separator {
+  font-weight: 600;
+  font-size: 1rem;
+  line-height: 1;
+  color: var(--backupridge-text-tertiary);
+  align-self: center;
+  padding-block: 0.25rem 0;
+  user-select: none;
+}
+
+.backupridge-time-picker .backupridge-input--narrow {
+  width: auto;
+  min-width: 3.5rem;
+  max-width: 4.5rem;
+}
+
+/* Grouped variant: selects fused into a single control. */
+.backupridge-time-picker--grouped {
+  display: inline-flex;
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  overflow: hidden;
+  background: var(--backupridge-bg-card);
+  gap: 0;
+  align-items: stretch;
+}
+
+.backupridge-time-picker--grouped .backupridge-time-picker__field {
+  display: flex;
+  align-items: stretch;
+}
+
+.backupridge-time-picker--grouped select.backupridge-input--narrow {
+  min-height: 2.5rem;
+  min-width: 3.5rem;
+  max-width: 4rem;
+  padding-inline: var(--backupridge-space-xs) var(--backupridge-space-lg);
+  font-size: var(--backupridge-font-body);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--backupridge-bg-card);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.backupridge-time-picker--grouped select.backupridge-input--narrow:hover {
+  background: var(--backupridge-bg-hover);
+}
+
+.backupridge-time-picker--grouped select.backupridge-input--narrow:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--backupridge-border-focus);
+  position: relative;
+  z-index: 1;
+}
+
+.backupridge-time-picker--grouped .backupridge-time-picker__separator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  margin: 0;
+  border: none;
+  background: transparent;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--backupridge-text-tertiary);
+  align-self: stretch;
+  user-select: none;
+}
+
+.backupridge-time-picker--grouped .backupridge-time-picker__field--ampm {
+  margin-inline-start: 0;
+}
+
+.backupridge-time-picker--grouped .backupridge-time-picker__field--ampm select.backupridge-input--narrow {
+  border-inline-start: 1px solid var(--backupridge-border-light);
+  min-width: 3rem;
+  padding-inline: var(--backupridge-space-xs) var(--backupridge-space-md);
+}
+
+.backupridge-schedule-field--weekday,
+.backupridge-schedule-field--monthday {
+  width: 100%;
+  max-width: 14rem;
+}
+
+/* Nested collapsible (e.g. system cron inside Schedule). */
+.backupridge-collapsible--nested {
+  margin-top: var(--backupridge-space-md);
+  margin-bottom: 0;
+  border-radius: var(--backupridge-radius-sm);
+}
+
+.backupridge-collapsible--nested .backupridge-collapsible__header--sub {
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+}
+
+.backupridge-collapsible--nested .backupridge-collapsible__title--sub {
+  font-size: var(--backupridge-font-body);
+  font-weight: 600;
+  margin: 0;
+}
+
+.backupridge-collapsible--nested .backupridge-collapsible__content {
+  padding-inline: var(--backupridge-space-md);
+}
+
+.backupridge-form-group--schedule-storage.backupridge-field-error {
+  border-radius: var(--backupridge-radius-sm);
+  outline: 1px solid var(--backupridge-error);
+  outline-offset: 2px;
+}
+
+/* ── Header CTA (Upgrade / Activate pill buttons) ── */
+.backupridge-header-cta {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 14px;
+  border-radius: 9999px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-decoration: none;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+  white-space: nowrap;
+}
+
+.backupridge-header-cta--upgrade {
+  background: var(--backupridge-brand-primary);
+  color: #fff;
+}
+
+.backupridge-header-cta--upgrade:hover,
+.backupridge-header-cta--upgrade:focus-visible {
+  background: var(--backupridge-brand-dark);
+  color: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+  text-decoration: none;
+}
+
+.backupridge-gopro-page-intro {
+  max-width: 42rem;
+}
+
+.backupridge-header-cta--activate {
+  background: var(--backupridge-brand-subtle);
+  color: var(--backupridge-brand-primary);
+  border: 1px solid var(--backupridge-brand-light);
+}
+
+.backupridge-header-cta--activate:hover,
+.backupridge-header-cta--activate:focus-visible {
+  background: var(--backupridge-brand-accent);
+  color: var(--backupridge-brand-dark);
+  text-decoration: none;
+}
+
+/* Legacy class kept for settings page inline upgrade link. */
+.backupridge-upgrade-link {
+  color: var(--backupridge-brand-primary);
+  font-weight: 600;
+  text-decoration: none;
+  margin-inline-start: 8px;
+}
+
+.backupridge-upgrade-link:hover {
+  text-decoration: underline;
+}
+
+.backupridge-plugin-link--pro {
+  color: var(--backupridge-brand-primary);
+  font-weight: 600;
+}
+
+.backupridge-modal__title-icon--warning {
+  color: var(--backupridge-warning);
+  margin-inline-end: 8px;
+}
+
+.backupridge-text-small {
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-mt-sm {
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-mt-md {
+  margin-top: var(--backupridge-space-md);
+}
+
+.backupridge-mb-sm {
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-m-0 {
+  margin: 0;
+}
+
+.backupridge-card--narrow {
+  max-width: 600px;
+}
+
+.backupridge-input--wide {
+  width: 100%;
+  max-width: 400px;
+}
+
+.backupridge-input--error {
+  border-color: var(--backupridge-error) !important;
+}
+
+.backupridge-restore-warning-box {
+  background: var(--backupridge-warning-light);
+  border: 1px solid var(--backupridge-warning);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-md);
+  margin: var(--backupridge-space-md) 0;
+}
+
+/* ── Spinner Component ── */
+.backupridge-spinner {
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  vertical-align: middle;
+}
+
+.backupridge-spinner svg {
+  width: 100%;
+  height: 100%;
+  animation: backupridge-spinner-rotate 0.8s linear infinite;
+}
+
+.backupridge-spinner--sm {
+  width: 16px;
+  height: 16px;
+}
+
+.backupridge-spinner--lg {
+  width: 40px;
+  height: 40px;
+}
+
+@keyframes backupridge-spinner-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ── Toggle Switch Component ── */
+.backupridge-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  cursor: pointer;
+  min-height: 44px;
+  box-sizing: border-box;
+}
+
+.backupridge-toggle__input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.backupridge-toggle__track {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  background: var(--backupridge-border);
+  border-radius: var(--backupridge-radius-full);
+  transition: background-color 0.2s ease;
+}
+
+.backupridge-toggle__thumb {
+  position: absolute;
+  inset-inline-start: 2px;
+  top: 2px;
+  width: 16px;
+  height: 16px;
+  background: white;
+  border-radius: 50%;
+  transition: transform 0.2s ease;
+}
+
+.backupridge-toggle__input:checked + .backupridge-toggle__track {
+  background: var(--backupridge-primary);
+}
+
+.backupridge-toggle__input:checked + .backupridge-toggle__track .backupridge-toggle__thumb {
+  transform: translateX(16px);
+}
+
+html[dir="rtl"] .backupridge-toggle__input:checked + .backupridge-toggle__track .backupridge-toggle__thumb {
+  transform: translateX(-16px);
+}
+
+.backupridge-toggle__input:focus + .backupridge-toggle__track {
+  box-shadow: 0 0 0 2px var(--backupridge-border-focus);
+}
+
+.backupridge-toggle__label {
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-primary);
+}
+
+/* ── Tooltip Component ── */
+.backupridge-tooltip {
+  position: absolute;
+  bottom: 100%;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  margin-bottom: 6px;
+  padding: var(--backupridge-space-xxs) var(--backupridge-space-xs);
+  background: var(--backupridge-text-primary);
+  color: var(--backupridge-text-inverse);
+  font-size: var(--backupridge-font-small);
+  border-radius: var(--backupridge-radius-sm);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  z-index: 1000;
+}
+
+.backupridge-tooltip::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  border: 6px solid transparent;
+  border-top-color: var(--backupridge-text-primary);
+}
+
+button:hover .backupridge-tooltip,
+button:focus .backupridge-tooltip {
+  opacity: 1;
+  transform: translateX(-50%) translateY(-4px);
+}
+
+/* ── Dropdown Component ── */
+.backupridge-dropdown {
+  position: relative;
+  display: inline-block;
+}
+
+.backupridge-dropdown__trigger {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  position: relative;
+}
+
+.backupridge-dropdown__trigger::after {
+  content: '';
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-inline-start: 4px;
+  vertical-align: middle;
+  border-inline-start: 4px solid transparent;
+  border-inline-end: 4px solid transparent;
+  border-block-start: 4px solid currentColor;
+  opacity: 0.6;
+}
+
+.backupridge-dropdown__menu {
+  position: absolute;
+  top: 100%;
+  inset-inline-end: 0;
+  margin-top: var(--backupridge-space-xs);
+  min-width: 240px;
+  max-height: min(70vh, 320px);
+  overflow-y: auto;
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  box-shadow: var(--backupridge-elevation-2);
+  padding: var(--backupridge-space-xs) 0;
+  z-index: 1000;
+  opacity: 0;
+  transform: scale(0.95);
+  transition: opacity 0.15s ease-out, transform 0.15s ease-out;
+  pointer-events: none;
+}
+
+.backupridge-dropdown.is-open .backupridge-dropdown__menu {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.backupridge-dropdown__item {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  width: 100%;
+  min-width: 0;
+  padding: var(--backupridge-space-xs) var(--backupridge-space-md);
+  background: transparent;
+  border: none;
+  text-align: start;
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-primary);
+  cursor: pointer;
+  transition: background-color 0.1s ease;
+  white-space: nowrap;
+}
+
+.backupridge-dropdown__item strong {
+  font-weight: 600;
+}
+
+.backupridge-dropdown__item:hover {
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-dropdown__item--danger {
+  color: var(--backupridge-error);
+}
+
+.backupridge-dropdown__item--danger:hover {
+  background: var(--backupridge-error-light);
+}
+
+.backupridge-dropdown__item--muted {
+  color: var(--backupridge-text-secondary);
+  cursor: default;
+  pointer-events: none;
+}
+
+.backupridge-dropdown__item--muted:hover {
+  background: transparent;
+}
+
+.backupridge-dropdown__separator {
+  margin: var(--backupridge-space-xs) 0;
+  border: none;
+  border-top: 1px solid var(--backupridge-border-light);
+  height: 0;
+  padding: 0;
+}
+
+/* ── Import Backup (Upload) Modal ── */
+.backupridge-upload-zone {
+  border: 2px dashed var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-xl);
+  text-align: center;
+  background: var(--backupridge-bg-subtle);
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.backupridge-upload-zone:hover,
+.backupridge-upload-zone.backupridge-upload-zone--drag-over {
+  border-color: var(--backupridge-primary);
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-upload-zone .dashicons {
+  font-size: 48px;
+  width: 48px;
+  height: 48px;
+  color: var(--backupridge-text-secondary);
+  display: block;
+  margin: 0 auto var(--backupridge-space-sm);
+}
+
+.backupridge-upload-zone__hint {
+  font-size: 0.875rem;
+  color: var(--backupridge-text-secondary);
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-upload-file-list {
+  margin-top: var(--backupridge-space-md);
+}
+
+.backupridge-upload-success {
+  border: 1px solid var(--backupridge-success-border);
+  border-radius: var(--backupridge-radius-md);
+  background: var(--backupridge-success-light);
+  color: var(--backupridge-text-primary);
+  padding: var(--backupridge-space-md);
+  margin-top: var(--backupridge-space-md);
+  text-align: center;
+}
+
+.backupridge-upload-success .dashicons {
+  color: var(--backupridge-success);
+  font-size: 32px;
+  width: 32px;
+  height: 32px;
+  margin-bottom: var(--backupridge-space-xs);
+}
+
+.backupridge-upload-success h3 {
+  margin: 0 0 var(--backupridge-space-xs);
+}
+
+.backupridge-upload-success p {
+  margin: 0;
+}
+
+.backupridge-upload-file-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-sm) 0;
+  border-bottom: 1px solid var(--backupridge-border-light);
+}
+
+.backupridge-upload-file-item__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.backupridge-upload-file-item__size {
+  color: var(--backupridge-text-secondary);
+  font-size: 0.875rem;
+}
+
+.backupridge-upload-progress {
+  width: 100%;
+  height: 6px;
+  background: var(--backupridge-bg-code);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.backupridge-upload-progress__bar {
+  height: 100%;
+  background: var(--backupridge-primary);
+  transition: width 0.2s;
+}
+
+/* ── Download file list modal (F-2) ── */
+.backupridge-download-modal-actions {
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-download-file-list {
+  max-height: 60vh;
+  overflow-y: auto;
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-download-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-sm) 0;
+  border-bottom: 1px solid var(--backupridge-border-light);
+}
+
+.backupridge-download-file-row:last-child {
+  border-bottom: none;
+}
+
+.backupridge-download-file-part {
+  flex: 0 0 auto;
+  font-weight: 600;
+  min-width: 3.5em;
+}
+
+.backupridge-download-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.backupridge-download-file-size {
+  color: var(--backupridge-text-secondary);
+  font-size: 0.875rem;
+}
+
+.backupridge-download-file-status {
+  font-size: 0.75rem;
+  padding: 2px 6px;
+  border-radius: var(--backupridge-radius-sm);
+}
+
+.backupridge-download-file-status--local {
+  background: var(--backupridge-success-light);
+  color: var(--backupridge-success);
+}
+
+.backupridge-download-file-status--remote_only {
+  background: var(--backupridge-info-light);
+  color: var(--backupridge-info);
+}
+
+.backupridge-download-file-status--missing {
+  background: var(--backupridge-error-light);
+  color: var(--backupridge-error);
+}
+
+.backupridge-download-total {
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-download-loading,
+.backupridge-download-error {
+  color: var(--backupridge-text-secondary);
+  padding: var(--backupridge-space-md);
+}
+
+.backupridge-download-error {
+  color: var(--backupridge-error);
+}
+
+/* ── Skeleton Loader Component ── */
+.backupridge-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--backupridge-bg-code) 0%,
+    var(--backupridge-border-light) 50%,
+    var(--backupridge-bg-code) 100%
+  );
+  background-size: 200% 100%;
+  animation: backupridge-skeleton-sweep 1.5s ease-in-out infinite;
+  border-radius: var(--backupridge-radius-sm);
+}
+
+@keyframes backupridge-skeleton-sweep {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+/* ── Dashboard loading skeleton ── */
+.backupridge-dashboard-skeleton {
+  padding: var(--backupridge-space-xl) 0;
+  min-height: 280px;
+}
+
+.backupridge-dashboard-skeleton__spinner-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-xl);
+}
+
+.backupridge-dashboard-skeleton__label {
+  margin: 0;
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-dashboard-skeleton__bars {
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-lg);
+  max-width: 800px;
+  margin: 0 auto;
+}
+
+.backupridge-dashboard-skeleton__bar {
+  height: 48px;
+  width: 100%;
+}
+
+.backupridge-dashboard-skeleton__card {
+  padding: var(--backupridge-space-lg);
+  min-height: 120px;
+}
+
+.backupridge-dashboard-skeleton__card-title {
+  height: 24px;
+  width: 40%;
+  max-width: 200px;
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-dashboard-skeleton__line {
+  height: 16px;
+  width: 100%;
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-dashboard-skeleton__line--short {
+  width: 60%;
+}
+
+.backupridge-dashboard-skeleton__table {
+  height: 200px;
+  width: 100%;
+  margin-top: var(--backupridge-space-sm);
+}
+
+/* ── Dashboard content (revealed after load) ── */
+.backupridge-dashboard-content {
+  /* Revealed by JS when data is ready. */
+}
+
+/* ── History card inline empty state ── */
+.backupridge-history-empty-inline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: var(--backupridge-space-xl) var(--backupridge-space-lg);
+  min-height: 200px;
+}
+
+.backupridge-history-empty-inline__icon {
+  margin-bottom: var(--backupridge-space-md);
+  opacity: 0.8;
+}
+
+.backupridge-history-empty-inline__title {
+  margin: 0 0 var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-history-empty-inline__description {
+  margin: 0 0 var(--backupridge-space-md);
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+}
+
+/* ── Table loading row with spinner ── */
+.backupridge-table-loading {
+  vertical-align: middle;
+}
+
+.backupridge-table-loading .backupridge-spinner {
+  margin-inline-end: var(--backupridge-space-sm);
+  vertical-align: middle;
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Form Components
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Form Group Component ── */
+.backupridge-form-group {
+  margin-bottom: var(--backupridge-space-lg);
+}
+
+.backupridge-form-group__label {
+  display: block;
+  font-size: var(--backupridge-font-body);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  margin-bottom: var(--backupridge-space-xs);
+}
+
+.backupridge-form-group__required {
+  color: var(--backupridge-error);
+  margin-inline-start: var(--backupridge-space-xxs);
+}
+
+.backupridge-form-group__control {
+  position: relative;
+}
+
+.backupridge-form-group__help {
+  margin-top: var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-tertiary);
+  line-height: 1.5;
+}
+
+/* Expandable help (e.g. Settings → Resumption & Reliability). */
+.backupridge-help-details {
+  margin-top: var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-tertiary);
+  line-height: 1.5;
+}
+
+.backupridge-help-details summary {
+  cursor: pointer;
+  color: var(--backupridge-primary);
+  font-weight: 500;
+}
+
+.backupridge-help-details summary:hover {
+  text-decoration: underline;
+}
+
+.backupridge-help-details[open] summary {
+  margin-bottom: var(--backupridge-space-xxs);
+}
+
+.backupridge-help-details p {
+  margin: var(--backupridge-space-xs) 0 0;
+  padding-inline-start: var(--backupridge-space-sm);
+  border-inline-start: 2px solid var(--backupridge-border);
+}
+
+.backupridge-form-group__error {
+  margin-top: var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-error);
+  display: block;
+}
+
+.backupridge-form-group__error[hidden] {
+  display: none;
+}
+
+/* ── Input Base Styles ── */
+.backupridge-input {
+  width: 100%;
+  padding: var(--backupridge-space-xs) var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-body);
+  line-height: 1.5;
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-sm);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.backupridge-input:focus {
+  outline: none;
+  border-color: var(--backupridge-border-focus);
+  box-shadow: 0 0 0 1px var(--backupridge-border-focus);
+}
+
+.backupridge-input:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+  background: #f6f7f7;
+}
+
+/* ── Input States ── */
+.backupridge-form-group--error .backupridge-input {
+  border-color: var(--backupridge-error);
+  background: var(--backupridge-error-light);
+}
+
+.backupridge-form-group--error .backupridge-form-group__label {
+  color: var(--backupridge-error);
+}
+
+.backupridge-form-group--success .backupridge-input {
+  border-color: var(--backupridge-success);
+}
+
+.backupridge-form-group--success .backupridge-form-group__label::after {
+  content: '✓';
+  margin-inline-start: var(--backupridge-space-xs);
+  color: var(--backupridge-success);
+  animation: backupridge-checkmark-appear 0.3s ease-out;
+}
+
+@keyframes backupridge-checkmark-appear {
+  0% {
+    opacity: 0;
+    transform: scale(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ── Input Type Variants ── */
+.backupridge-input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+.backupridge-input[type="number"]::-webkit-inner-spin-button,
+.backupridge-input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+textarea.backupridge-input {
+  min-height: 100px;
+  resize: vertical;
+}
+
+select.backupridge-input {
+  padding-inline-end: var(--backupridge-space-xl);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%2350575e' d='M6 9L1 4h10z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: calc(100% - var(--backupridge-space-sm)) center;
+  background-size: 12px;
+  appearance: none;
+}
+
+/* ── Input + Unit Combo ── */
+.backupridge-form-group__input-row {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+}
+
+.backupridge-form-group__input-row .backupridge-input {
+  flex: 1;
+  max-width: 8rem;
+}
+
+.backupridge-form-group__unit {
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+  white-space: nowrap;
+}
+
+.backupridge-input--narrow {
+  width: auto;
+  max-width: 8rem;
+}
+
+.backupridge-input--medium {
+  width: auto;
+  max-width: 16rem;
+}
+
+/* ── Filename template (Pro) ── */
+.backupridge-filename-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-xs);
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-filename-chip {
+  font-size: var(--backupridge-font-small);
+  padding: var(--backupridge-space-xxs) var(--backupridge-space-xs);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-sm);
+  background: var(--backupridge-bg-subtle);
+  color: var(--backupridge-text-primary);
+  cursor: pointer;
+}
+
+.backupridge-filename-chip:hover {
+  background: var(--backupridge-bg-hover);
+  border-color: var(--backupridge-border-focus);
+}
+
+.backupridge-form-group__preview {
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-form-group__preview-label {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  margin-inline-end: var(--backupridge-space-xs);
+}
+
+.backupridge-filename-preview {
+  font-family: Menlo, Consolas, Monaco, "Liberation Mono", monospace;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-primary);
+  word-break: break-all;
+}
+
+.backupridge-filename-preview--invalid {
+  color: var(--backupridge-error);
+}
+
+.backupridge-filename-preview-error {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-error);
+  margin-top: var(--backupridge-space-xxs);
+}
+
+.backupridge-link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: inherit;
+  color: var(--backupridge-primary);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.backupridge-link-button:hover {
+  color: var(--backupridge-primary-hover);
+}
+
+/* ── Checkbox & Radio ── */
+.backupridge-checkbox,
+.backupridge-radio {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-checkbox input[type="checkbox"],
+.backupridge-radio input[type="radio"] {
+  margin: 0;
+  cursor: pointer;
+}
+
+.backupridge-checkbox label,
+.backupridge-radio label {
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-primary);
+  cursor: pointer;
+  margin: 0;
+}
+
+/* ── Collapsible Section Component ── */
+.backupridge-collapsible {
+  margin-bottom: var(--backupridge-space-md);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  background: var(--backupridge-bg-card);
+}
+
+.backupridge-collapsible__header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  box-sizing: border-box;
+  padding: var(--backupridge-space-md) var(--backupridge-space-lg);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  text-align: start;
+  transition: background-color 0.1s ease;
+}
+
+.backupridge-collapsible__header:hover {
+  background: var(--backupridge-bg-code);
+}
+
+.backupridge-collapsible__title {
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+  margin: 0;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-collapsible__badge {
+  display: inline-block;
+  padding: 2px var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-tiny);
+  font-weight: 600;
+  text-transform: uppercase;
+  background: var(--backupridge-bg-code);
+  color: var(--backupridge-text-secondary);
+  border-radius: var(--backupridge-radius-sm);
+  margin-inline-start: var(--backupridge-space-sm);
+}
+
+.backupridge-collapsible__badge--dirty {
+  background: #fff5e6;
+  color: #9a4b00;
+}
+
+.backupridge-collapsible__icon {
+  transition: transform 0.3s ease-in-out;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-collapsible[aria-expanded="true"] .backupridge-collapsible__icon,
+.backupridge-collapsible__header[aria-expanded="true"] .backupridge-collapsible__icon {
+  transform: rotate(180deg);
+}
+
+.backupridge-collapsible__content {
+  padding: 0 var(--backupridge-space-lg) var(--backupridge-space-lg);
+  max-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: max-height 0.3s ease-in-out, opacity 0.3s ease-in-out, padding 0.3s ease-in-out;
+}
+
+/* JS controls max-height/opacity via inline styles; only padding-top needs CSS here.
+   aria-expanded is on the button (.backupridge-collapsible__header), so use the adjacent sibling combinator. */
+.backupridge-collapsible__header[aria-expanded="true"] + .backupridge-collapsible__content {
+  padding-top: var(--backupridge-space-md);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backupridge-collapsible__content {
+    transition: none;
+  }
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Page Layout Components
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Page Wrapper ── */
+.backupridge-wrap {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: var(--backupridge-space-lg);
+}
+
+/*
+ * Prevent overlap: WordPress #wpfooter uses position:fixed by default, causing it
+ * to overlap page content. On our plugin pages, force it into normal document flow.
+ */
+body[class*="wbp"] #wpfooter {
+  position: relative !important;
+}
+
+/* ── Page Header ── */
+.backupridge-page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  background: var(--backupridge-brand-subtle);
+  border-inline-start: 4px solid var(--backupridge-brand-primary);
+  border-radius: var(--backupridge-radius-md);
+}
+
+.backupridge-tab-nav {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+  margin: 0 0 var(--backupridge-space-md);
+  padding-bottom: var(--backupridge-space-xs);
+  border-bottom: 1px solid var(--backupridge-border);
+  overflow-x: auto;
+}
+
+.backupridge-tab-nav__link {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 10px;
+  border-radius: var(--backupridge-radius-sm);
+  color: var(--backupridge-text-secondary);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.backupridge-tab-nav__link:hover {
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-tab-nav__link.is-active {
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-brand-subtle);
+  font-weight: 600;
+}
+
+/* ── Command palette (Ctrl+K / ⌘K) ── */
+.backupridge-command-palette {
+  margin: 0;
+  padding: 0;
+  border: none;
+  max-width: 100vw;
+  max-height: 100vh;
+  background: transparent;
+}
+
+.backupridge-command-palette::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.backupridge-command-palette__panel {
+  width: min(520px, calc(100vw - 2 * var(--backupridge-space-lg)));
+  margin: 10vh auto;
+  padding: var(--backupridge-space-lg);
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  box-shadow: var(--backupridge-elevation-3);
+}
+
+.backupridge-command-palette__title {
+  margin: 0 0 var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+}
+
+.backupridge-command-palette__hint {
+  margin: 0 0 var(--backupridge-space-md);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-command-palette__search {
+  width: 100%;
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-command-palette__results {
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-xxs);
+  max-height: min(50vh, 360px);
+  overflow-y: auto;
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-command-palette__option {
+  display: block;
+  width: 100%;
+  text-align: start;
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  border: 1px solid transparent;
+  border-radius: var(--backupridge-radius-sm);
+  background: var(--backupridge-bg-subtle);
+  color: var(--backupridge-text-primary);
+  font-size: var(--backupridge-font-body);
+  cursor: pointer;
+}
+
+.backupridge-command-palette__option:hover,
+.backupridge-command-palette__option:focus-visible {
+  background: var(--backupridge-bg-hover);
+  border-color: var(--backupridge-border);
+  outline: none;
+}
+
+.backupridge-command-palette__option[aria-selected="true"] {
+  background: var(--backupridge-brand-subtle);
+  border-color: var(--backupridge-brand-primary);
+}
+
+.backupridge-command-palette__empty[hidden] {
+  display: none !important;
+}
+
+.backupridge-command-palette__empty {
+  margin: 0 0 var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-command-palette__footer {
+  margin: 0;
+  display: flex;
+  justify-content: end;
+}
+
+.backupridge-page-title {
+  font-size: var(--backupridge-font-page-title);
+  font-weight: 400;
+  line-height: 1.3;
+  margin: 0;
+  color: var(--backupridge-text-primary);
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-page-title__logo {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+}
+
+.backupridge-page-title .dashicons {
+  font-size: 32px;
+  width: 32px;
+  height: 32px;
+}
+
+.backupridge-page-actions {
+  display: flex;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-page-actions--storage {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.backupridge-storage-at-limit-msg {
+  margin: 0;
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-storage-at-limit-msg--empty {
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-storage-at-limit-link {
+  color: var(--backupridge-brand-primary);
+  font-weight: 600;
+}
+
+.backupridge-storage-at-limit-link:hover {
+  text-decoration: underline;
+}
+
+/* ── Page Content ── */
+.backupridge-page-content {
+  margin-bottom: var(--backupridge-space-lg);
+}
+
+/* ── Page Footer ── */
+.backupridge-page-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
+  margin-top: var(--backupridge-space-md);
+  border-top: 1px solid var(--backupridge-border-light);
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-version {
+  color: var(--backupridge-text-tertiary);
+}
+
+.backupridge-attribution {
+  color: var(--backupridge-text-tertiary);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-support-link {
+  color: var(--backupridge-primary);
+  text-decoration: none;
+  padding-inline-end: var(--backupridge-space-md);
+}
+
+.backupridge-support-link:hover {
+  text-decoration: underline;
+}
+
+/* ── Welcome Notice ── */
+.backupridge-welcome-notice {
+  padding: 0 !important;
+  border-inline-start-color: var(--backupridge-brand-primary) !important;
+  border-inline-start-width: 4px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.08);
+}
+
+.backupridge-welcome-notice__inner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-lg);
+  padding: var(--backupridge-space-lg);
+}
+
+.backupridge-welcome-notice .backupridge-logo-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.backupridge-welcome-notice__content {
+  flex: 1;
+}
+
+.backupridge-welcome-notice__title {
+  margin: 0 0 var(--backupridge-space-xs) 0;
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-welcome-notice__tagline {
+  margin: 0 0 var(--backupridge-space-md) 0;
+  color: var(--backupridge-brand-primary);
+  font-style: italic;
+}
+
+.backupridge-welcome-notice__steps {
+  display: flex;
+  gap: var(--backupridge-space-lg);
+  margin-bottom: var(--backupridge-space-md);
+  flex-wrap: wrap;
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-welcome-notice .backupridge-btn {
+  margin-inline-end: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-xs);
+}
+
+.backupridge-welcome-notice .backupridge-btn:last-child {
+  margin-inline-end: 0;
+}
+
+.backupridge-update-warning-notice {
+  border-inline-start-width: 4px;
+}
+
+.backupridge-update-warning-notice__inner {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-md);
+}
+
+.backupridge-update-warning-notice__inner .backupridge-logo-icon {
+  flex-shrink: 0;
+}
+
+.backupridge-update-warning-notice__inner p {
+  margin: 10px 0;
+}
+
+/* ── About Block ── */
+.backupridge-about {
+  text-align: center;
+}
+
+.backupridge-about__logo {
+  display: block;
+  margin: 0 auto var(--backupridge-space-md);
+}
+
+.backupridge-about__tagline {
+  font-size: var(--backupridge-font-body-large);
+  color: var(--backupridge-brand-primary);
+  font-style: italic;
+  margin: 0 0 var(--backupridge-space-xs) 0;
+}
+
+.backupridge-about__description {
+  color: var(--backupridge-text-secondary);
+  margin: 0 0 var(--backupridge-space-sm) 0;
+}
+
+.backupridge-about__link {
+  color: var(--backupridge-brand-medium);
+  text-decoration: none;
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-about__link:hover {
+  text-decoration: underline;
+}
+
+/* ── Plan Comparison Grid ── */
+.backupridge-plan-compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--backupridge-space-lg);
+  margin: var(--backupridge-space-md) 0 var(--backupridge-space-lg);
+}
+
+.backupridge-plan-compare__col {
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-md);
+}
+
+.backupridge-plan-compare__col--featured {
+  border-top: 3px solid var(--backupridge-brand-primary);
+  background: var(--backupridge-brand-subtle);
+}
+
+.backupridge-plan-compare__name {
+  font-weight: 600;
+  font-size: var(--backupridge-font-card-title);
+  margin-bottom: var(--backupridge-space-xs);
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-plan-compare__col--featured .backupridge-plan-compare__name {
+  color: var(--backupridge-brand-primary);
+}
+
+.backupridge-plan-compare__price {
+  margin: 0 0 var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-body-large);
+  font-weight: 600;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-plan-compare__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.backupridge-plan-compare__item {
+  font-size: var(--backupridge-font-body);
+  padding: 3px 0;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-plan-compare__item--yes::before {
+  content: '✓ ';
+  color: var(--backupridge-success);
+  font-weight: 600;
+}
+
+.backupridge-plan-compare__item--no::before {
+  content: '— ';
+  color: var(--backupridge-text-tertiary);
+}
+
+@media (max-width: 600px) {
+  .backupridge-plan-compare {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ── Status Bar Component ── */
+.backupridge-status-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-inline-start: 4px solid var(--backupridge-success);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-status-bar--empty {
+  border-inline-start-color: var(--backupridge-warning);
+}
+
+.backupridge-status-bar--welcome {
+  border-inline-start-color: var(--backupridge-brand-primary);
+  background: var(--backupridge-brand-subtle);
+}
+
+.backupridge-status-bar--running {
+  border-inline-start-color: var(--backupridge-info);
+}
+
+.backupridge-status-bar__brand-icon {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.backupridge-status-bar__dismiss {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  padding: 10px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: var(--backupridge-radius-sm);
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.backupridge-status-bar__dismiss:hover,
+.backupridge-status-bar__dismiss:focus-visible {
+  color: var(--backupridge-text-primary);
+  background: rgba(0, 0, 0, 0.06);
+}
+
+.backupridge-status-bar__left,
+.backupridge-status-bar__right {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  flex-wrap: wrap;
+}
+
+.backupridge-status-bar__icon {
+  color: var(--backupridge-success);
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+}
+
+.backupridge-status-bar__label {
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-status-bar__value {
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-status-bar__meta {
+  color: var(--backupridge-text-secondary);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-status-bar__separator {
+  color: var(--backupridge-text-tertiary);
+  margin: 0 var(--backupridge-space-xxs);
+}
+
+/* ── Checkbox Group ── */
+.backupridge-checkbox-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-md);
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-exclusion-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-xs);
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-skip-compression-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-xs);
+  margin-top: var(--backupridge-space-sm);
+}
+
+/* ── Backup Now: component groups (Essential / Additional) ── */
+.backupridge-component-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-md);
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-component-group {
+  margin: 0;
+  padding: var(--backupridge-space-md);
+  border-radius: var(--backupridge-radius-md);
+  border: 1px solid var(--backupridge-border);
+  background: var(--backupridge-bg-card);
+}
+
+.backupridge-component-group--essential {
+  border-inline-start: 3px solid var(--backupridge-primary);
+}
+
+.backupridge-component-group--additional {
+  border-inline-start: 3px solid var(--backupridge-text-tertiary);
+  background: var(--backupridge-bg-secondary);
+}
+
+.backupridge-component-group__heading {
+  margin: 0 0 var(--backupridge-space-xxs) 0;
+  font-size: var(--backupridge-font-body-large);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-component-group--additional .backupridge-component-group__heading {
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-component-group__hint {
+  margin: 0 0 var(--backupridge-space-xs) 0;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  line-height: 1.45;
+}
+
+.backupridge-component-group .backupridge-checkbox-group {
+  margin-top: var(--backupridge-space-xs);
+}
+
+.backupridge-component-group .backupridge-checkbox[title] {
+  cursor: help;
+}
+
+/* ── Backup Form ── */
+.backupridge-backup-form {
+  margin-top: var(--backupridge-space-md);
+}
+
+/* ── Active Backup Panel ── */
+.backupridge-card--active-backup {
+  margin-bottom: var(--backupridge-space-md);
+}
+
+/* ── Status Details Grid ── */
+.backupridge-status-details {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--backupridge-space-md);
+  margin: var(--backupridge-space-sm) 0;
+}
+
+.backupridge-status-detail {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-body);
+}
+
+.backupridge-status-detail strong {
+  color: var(--backupridge-text-secondary);
+  font-weight: 600;
+}
+
+.backupridge-status-detail__value {
+  color: var(--backupridge-text-primary);
+}
+
+/* ── Log Viewer (Compact) ── */
+.backupridge-log-viewer--compact {
+  max-height: 100px;
+  overflow-y: auto;
+  background: var(--backupridge-bg-code);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-xs);
+  font-family: Menlo, Consolas, Monaco, "Liberation Mono", monospace;
+  font-size: var(--backupridge-font-mono);
+  line-height: 1.5;
+}
+
+.backupridge-log-viewer--compact .backupridge-log-entry {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-log-viewer--compact .backupridge-log-entry__time {
+  color: var(--backupridge-text-tertiary);
+}
+
+.backupridge-log-viewer--compact .backupridge-log-entry__level {
+  font-weight: 600;
+  margin: 0 var(--backupridge-space-xs);
+}
+
+.backupridge-log-viewer--compact .backupridge-log-entry__level--info {
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-log-viewer--compact .backupridge-log-entry__level--warning {
+  color: var(--backupridge-warning);
+}
+
+.backupridge-log-viewer--compact .backupridge-log-entry__level--error {
+  color: var(--backupridge-error);
+}
+
+.backupridge-log-viewer--compact .backupridge-log-entry__message {
+  color: var(--backupridge-text-primary);
+}
+
+/* F7: Latest log entry highlight */
+.backupridge-log-entry--new {
+  background: var(--backupridge-bg-highlight, rgba(34, 113, 177, 0.08));
+  transition: background 2s ease-out;
+}
+
+/* F18: Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .backupridge-log-entry--new {
+    transition: none;
+  }
+}
+
+/* F10: Simple mode hides technical log entries */
+.backupridge-log-viewer--simple .backupridge-log-entry--technical {
+  display: none;
+}
+
+/* F16: Paused-between-resumptions indicator */
+.backupridge-status-paused {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  padding: var(--backupridge-space-xs) 0;
+  font-style: italic;
+}
+
+/* F17: Announcer is visually hidden; uses .screen-reader-text from WordPress */
+.backupridge-status-announcer.screen-reader-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Active Backup Actions ── */
+.backupridge-active-backup__actions {
+  display: flex;
+  gap: var(--backupridge-space-sm);
+  margin-top: var(--backupridge-space-md);
+  justify-content: flex-end;
+}
+
+/* ── Table Component ── */
+.backupridge-table-container {
+  overflow-x: auto;
+  margin: var(--backupridge-space-md) 0;
+}
+
+.backupridge-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  overflow: hidden;
+}
+
+/* Allow dropdowns in the backup history table to extend below the table. */
+.backupridge-table--history {
+  overflow: visible;
+}
+
+.backupridge-table th {
+  background: var(--backupridge-bg-code);
+  font-weight: 600;
+  text-align: start;
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  border-bottom: 1px solid var(--backupridge-border);
+  font-size: var(--backupridge-font-body-large);
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-table td {
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  border-bottom: 1px solid var(--backupridge-border-light);
+  font-size: var(--backupridge-font-body);
+  vertical-align: middle;
+}
+
+.backupridge-table tr:last-child td {
+  border-bottom: none;
+}
+
+.backupridge-table tr:hover td {
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-backup-name {
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backupridge-status-bar__help-link {
+  display: inline-flex;
+  align-items: center;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-log-backup-label {
+  font-family: var(--backupridge-font-mono);
+}
+
+body.rtl .backupridge-tab-nav {
+  direction: rtl;
+}
+
+.backupridge-backup-note {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  margin-top: var(--backupridge-space-xxs);
+}
+
+.backupridge-text-secondary {
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-text-small {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-backup-meta {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  margin-top: var(--backupridge-space-xxs);
+}
+
+.backupridge-components-summary,
+.backupridge-storage-summary {
+  white-space: nowrap;
+}
+
+.backupridge-cell-duration,
+.backupridge-cell-size,
+.backupridge-table th.backupridge-cell-duration,
+.backupridge-table th.backupridge-cell-size {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.backupridge-table-actions {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+}
+
+/* Responsive action buttons: show mobile dropdown on small screens */
+.backupridge-table-actions__mobile {
+  display: none;
+}
+
+.backupridge-table-actions__desktop {
+  display: flex;
+  gap: 2px;
+}
+
+.backupridge-table--history .backupridge-btn--icon {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 2px;
+}
+
+@media (max-width: 959px) {
+  .backupridge-table-actions__mobile {
+    display: block;
+  }
+
+  .backupridge-table-actions__desktop {
+    display: none;
+  }
+}
+
+/* Advanced schedules (Premium) table and form */
+.backupridge-schedules-table-wrap {
+  margin-top: var(--backupridge-space-md);
+  overflow-x: auto;
+}
+
+.backupridge-schedules-table.widefat {
+  margin: 0;
+}
+
+.backupridge-schedules-table td .backupridge-btn--small {
+  margin-inline-end: var(--backupridge-space-xs);
+}
+
+.backupridge-schedule-form-inline label {
+  margin-inline-end: var(--backupridge-space-md);
+}
+
+.backupridge-schedule-form-inline input[type="number"] {
+  width: 4rem;
+}
+
+.backupridge-btn--icon {
+  padding: var(--backupridge-space-xxs);
+  min-width: 44px;
+  min-height: 44px;
+  width: auto;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: center;
+}
+
+.backupridge-db-tables-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 220px;
+  overflow: auto;
+  padding: var(--backupridge-space-xs) 0;
+}
+
+.backupridge-db-tables-list .backupridge-db-table-chip {
+  font-size: var(--backupridge-font-small);
+  font-family: var(--backupridge-font-mono);
+  max-width: 100%;
+  word-break: break-all;
+}
+
+.backupridge-log-truncate-bar {
+  padding: var(--backupridge-space-sm) 0;
+  border-top: 1px dashed var(--backupridge-border);
+}
+
+.backupridge-btn--icon .dashicons {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+
+/* ── Table Pagination ── */
+.backupridge-table-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: var(--backupridge-space-md);
+  padding-top: var(--backupridge-space-md);
+  border-top: 1px solid var(--backupridge-border-light);
+}
+
+.backupridge-table-pagination__info {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-table-pagination__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+}
+
+.backupridge-table-pagination__pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  justify-content: center;
+}
+
+.backupridge-table-pagination__page-btn.is-current {
+  font-weight: 600;
+  border-color: var(--backupridge-primary);
+  box-shadow: inset 0 0 0 1px var(--backupridge-primary);
+}
+
+.backupridge-table-pagination__ellipsis {
+  padding: 0 4px;
+  color: var(--backupridge-text-tertiary);
+  user-select: none;
+}
+
+.backupridge-table-pagination__controls .backupridge-btn,
+.backupridge-table-pagination__page-btn {
+  min-height: 44px;
+  min-width: 44px;
+  box-sizing: border-box;
+}
+
+/* Delete modal — prominent irreversibility warning (UX 1.6.3) */
+.backupridge-modal__callout {
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+  border: 1px solid var(--backupridge-border-light);
+}
+
+.backupridge-modal__callout--danger {
+  background: color-mix(in srgb, var(--backupridge-danger) 12%, transparent);
+  border-color: color-mix(in srgb, var(--backupridge-danger) 35%, var(--backupridge-border-light));
+}
+
+.backupridge-modal__callout-title {
+  margin: 0 0 var(--backupridge-space-xs);
+  font-weight: 600;
+  font-size: var(--backupridge-font-body);
+}
+
+.backupridge-modal__callout-text {
+  margin: 0;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+/* Settings — active performance preset badge (UX 2.6.2) */
+.backupridge-performance-preset-badge {
+  margin-top: var(--backupridge-space-sm);
+  margin-bottom: 0;
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  font-size: var(--backupridge-font-small);
+  font-weight: 500;
+  color: var(--backupridge-primary-dark, var(--backupridge-primary));
+  background: color-mix(in srgb, var(--backupridge-primary) 10%, var(--backupridge-surface));
+  border: 1px solid color-mix(in srgb, var(--backupridge-primary) 25%, var(--backupridge-border-light));
+  border-radius: var(--backupridge-radius-md);
+}
+
+.backupridge-performance-preset-badge[hidden] {
+  display: none !important;
+}
+
+/* ── Empty State Component ── */
+.backupridge-empty-state {
+  text-align: center;
+  padding: var(--backupridge-space-xxl) var(--backupridge-space-lg);
+}
+
+.backupridge-empty-state__icon {
+  font-size: 48px;
+  width: 48px;
+  height: 48px;
+  color: var(--backupridge-text-tertiary);
+  margin-bottom: var(--backupridge-space-lg);
+}
+
+.backupridge-empty-state__brand-icon {
+  display: block;
+  width: 64px;
+  height: 64px;
+  margin: 0 auto var(--backupridge-space-lg);
+  opacity: 0.5;
+}
+
+.backupridge-empty-state__title {
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  margin: 0 0 var(--backupridge-space-sm) 0;
+}
+
+.backupridge-empty-state__description {
+  font-size: var(--backupridge-font-body);
+  color: var(--backupridge-text-secondary);
+  margin: 0 0 var(--backupridge-space-lg) 0;
+}
+
+/* ── Link Component ── */
+.backupridge-link {
+  color: var(--backupridge-primary);
+  text-decoration: none;
+}
+
+.backupridge-link:hover {
+  text-decoration: underline;
+}
+
+.backupridge-link--strong {
+  font-weight: 600;
+}
+
+/* ── Card Header ── */
+.backupridge-card__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-card__actions {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+}
+
+/* Backup History: primary Quick Restore separated from secondary utilities (UX 1.5.10). */
+.backupridge-card__actions--history-split {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-history-actions__secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  margin-inline-end: auto;
+}
+
+.backupridge-history-actions__quick-restore {
+  flex-shrink: 0;
+}
+
+/* ── Radio Group ── */
+.backupridge-radio-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-md);
+  margin-top: var(--backupridge-space-sm);
+}
+
+/* ── Range Input ── */
+input[type="range"].backupridge-input {
+  width: 100%;
+  height: 6px;
+  padding: 0;
+  border: none;
+  margin: 0;
+  background: var(--backupridge-progress-bg);
+  border-radius: var(--backupridge-radius-full);
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+input[type="range"].backupridge-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  background: var(--backupridge-primary);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+input[type="range"].backupridge-input::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  background: var(--backupridge-primary);
+  border-radius: 50%;
+  cursor: pointer;
+  border: none;
+}
+
+.backupridge-range-labels {
+  --_thumb: 18px;
+  position: relative;
+  margin-top: var(--backupridge-space-xs);
+  height: 1.4em;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-range-labels span {
+  position: absolute;
+  inset-inline-start: calc(var(--_thumb) / 2 + var(--i, 0) * (100% - var(--_thumb)) / 9);
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+/* ── Sticky Save Bar ── */
+.backupridge-settings-save-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 100;
+  background: var(--backupridge-bg-card);
+  border-top: 1px solid var(--backupridge-border);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-lg);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  box-shadow: 0 -2px 4px var(--backupridge-shadow);
+  transform: translateY(100%);
+  transition: transform 0.3s ease;
+  margin-top: var(--backupridge-space-xl);
+}
+
+.backupridge-settings-save-bar.is-visible {
+  transform: translateY(0);
+}
+
+.backupridge-settings-search mark {
+  background: #fff2a8;
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+/* Default local backup path: input + Check path button */
+.backupridge-local-path-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-xs);
+}
+
+.backupridge-local-path-row__input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.backupridge-local-path-row__btn {
+  flex: 0 0 auto;
+  align-self: center;
+}
+
+.backupridge-compression-level-desc {
+  color: var(--backupridge-text-secondary);
+  font-weight: 600;
+}
+
+.backupridge-compression-level-hint {
+  color: var(--backupridge-text-secondary);
+}
+
+/* ── Form Help Warning/Error Variants ── */
+.backupridge-form-group__help--warning {
+  color: var(--backupridge-warning);
+}
+
+.backupridge-form-group__help--error {
+  color: var(--backupridge-error);
+}
+
+.backupridge-form-group__help--success {
+  color: var(--backupridge-success);
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Storage Page Components
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Storage Grid ── */
+.backupridge-storage-grid-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-storage-grid-header__title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--backupridge-text);
+}
+
+.backupridge-storage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: var(--backupridge-space-lg);
+  margin-bottom: var(--backupridge-space-xl);
+}
+
+/* ── Storage Card ── */
+.backupridge-storage-card {
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-lg);
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+  display: flex;
+  flex-direction: column;
+}
+
+.backupridge-storage-card:hover {
+  box-shadow: var(--backupridge-elevation-2);
+  transform: translateY(-2px);
+}
+
+.backupridge-storage-card--error {
+  border-inline-start: 4px solid var(--backupridge-error);
+}
+
+.backupridge-storage-card__header {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-storage-card__icon {
+  flex-shrink: 0;
+  width: 48px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.backupridge-storage-card__icon .dashicons {
+  font-size: 24px;
+  width: 24px;
+  height: 24px;
+  color: var(--backupridge-primary);
+}
+
+.backupridge-storage-card__icon svg {
+  width: 32px;
+  height: 32px;
+  display: block;
+}
+
+.backupridge-storage-card__title-group {
+  flex: 1;
+  min-width: 0;
+}
+
+.backupridge-storage-card__title {
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+  margin: 0 0 var(--backupridge-space-xxs) 0;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-storage-card__actions {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+  flex-shrink: 0;
+}
+
+.backupridge-storage-card__body {
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-storage-card__detail {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+  margin-bottom: var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-body);
+}
+
+.backupridge-storage-card__detail strong {
+  color: var(--backupridge-text-secondary);
+  font-weight: 600;
+}
+
+.backupridge-storage-card__detail span {
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-storage-card__error {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  margin-top: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-xs) var(--backupridge-space-sm);
+  background: var(--backupridge-error-light);
+  border-radius: var(--backupridge-radius-sm);
+  color: var(--backupridge-error);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-storage-card__footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: auto;
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Modal Component
+   ──────────────────────────────────────────────────────────────────────────── */
+
+.backupridge-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}
+
+.backupridge-modal[aria-hidden="false"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.backupridge-modal__backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(2px);
+}
+
+.backupridge-modal__container {
+  position: relative;
+  z-index: 1;
+  background: var(--backupridge-bg-card);
+  border-radius: var(--backupridge-radius-lg);
+  box-shadow: var(--backupridge-elevation-3);
+  max-width: 600px;
+  width: 90%;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  transform: scale(0.95);
+  transition: transform 0.3s ease;
+}
+
+.backupridge-modal[aria-hidden="false"] .backupridge-modal__container {
+  transform: scale(1);
+}
+
+#backupridge-storage-modal .backupridge-modal__container {
+  max-width: 920px;
+}
+
+.backupridge-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--backupridge-space-lg);
+  border-bottom: 1px solid var(--backupridge-border);
+}
+
+.backupridge-modal__title {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+  margin: 0;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-modal__title-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 2rem;
+  height: 2rem;
+}
+
+.backupridge-modal__title-icon .dashicons,
+.backupridge-modal__title-icon svg {
+  width: 1.5rem;
+  height: 1.5rem;
+  font-size: 1.5rem;
+}
+
+.backupridge-radio-group--inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-md);
+}
+
+.backupridge-schedule-grid__time-stack .backupridge-time-picker {
+  margin-top: 0;
+}
+
+.backupridge-schedule-datetime-help {
+  margin-top: 0.5rem;
+  margin-bottom: 0;
+}
+
+.backupridge-modal__close {
+  background: transparent;
+  border: none;
+  padding: var(--backupridge-space-xs);
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  transition: color 0.15s ease;
+}
+
+.backupridge-modal__close:hover {
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-modal__body {
+  padding: var(--backupridge-space-lg);
+  overflow-y: auto;
+  flex: 1;
+}
+
+.backupridge-modal__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-lg);
+  border-top: 1px solid var(--backupridge-border);
+}
+
+.backupridge-delete-select-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--backupridge-primary);
+  cursor: pointer;
+  font-size: var(--backupridge-font-small);
+  text-decoration: underline;
+}
+
+.backupridge-link-btn:hover {
+  color: var(--backupridge-primary-dark, var(--backupridge-primary));
+}
+
+.backupridge-onboarding-stepper {
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-onboarding-stepper__dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-xs);
+  justify-content: center;
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-onboarding-stepper__dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: 0 var(--backupridge-space-xs);
+  border: 1px solid var(--backupridge-border);
+  border-radius: 999px;
+  background: var(--backupridge-bg-card);
+  color: var(--backupridge-text-secondary);
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  cursor: default;
+}
+
+.backupridge-onboarding-stepper__dot.is-active {
+  border-color: var(--backupridge-primary);
+  background: var(--backupridge-primary-light);
+  color: var(--backupridge-primary);
+}
+
+.backupridge-onboarding-stepper__heading {
+  margin: 0 0 var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-card-title);
+  font-weight: 600;
+}
+
+.backupridge-onboarding-stepper__text {
+  margin: 0 0 var(--backupridge-space-sm);
+  color: var(--backupridge-text-secondary);
+  line-height: 1.5;
+}
+
+.backupridge-onboarding-stepper__cta {
+  margin: var(--backupridge-space-sm) 0 0;
+}
+
+.backupridge-onboarding-stepper__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-onboarding-stepper__footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  margin-inline-start: auto;
+}
+
+.backupridge-onboarding-wizard__help {
+  margin-top: var(--backupridge-space-md);
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  line-height: 1.5;
+}
+
+.backupridge-onboarding-wizard__help a {
+  color: var(--backupridge-primary);
+}
+
+.backupridge-modal-step {
+  animation: backupridge-modal-step-fade-in 0.3s ease;
+}
+
+@keyframes backupridge-modal-step-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.backupridge-modal-step__description {
+  margin-bottom: var(--backupridge-space-lg);
+  color: var(--backupridge-text-secondary);
+}
+
+/* ── Provider Type Grid ── */
+.backupridge-provider-type-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--backupridge-space-md);
+}
+
+/* Add Storage modal: four tiles per row on wide viewports, then two, then one. */
+.backupridge-provider-type-grid--modal {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch;
+}
+
+.backupridge-provider-type-grid--modal .backupridge-provider-type-card {
+  padding: var(--backupridge-space-md);
+  min-height: 5.5rem;
+  justify-content: center;
+}
+
+.backupridge-provider-type-grid__full {
+  grid-column: 1 / -1;
+}
+
+.backupridge-provider-type-grid__full .backupridge-modal-step__pro-storage-info--elevated {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+@media screen and (max-width: 1024px) {
+  .backupridge-provider-type-grid--modal {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media screen and (max-width: 600px) {
+  .backupridge-provider-type-grid--modal {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.backupridge-provider-type-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-lg);
+  background: var(--backupridge-bg-card);
+  border: 2px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  cursor: pointer;
+  transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease;
+}
+
+a.backupridge-provider-type-card,
+a.backupridge-provider-type-card:visited {
+  text-decoration: none;
+  color: inherit;
+  box-sizing: border-box;
+}
+
+/* Free tier: Pro-only providers — outbound links (not disabled selectors); opens pricing. */
+a.backupridge-provider-type-card--external-offer {
+  cursor: pointer;
+  background: var(--backupridge-bg-card);
+  border-style: solid;
+  border-width: 2px;
+  border-color: var(--backupridge-brand-medium);
+  box-shadow: 0 1px 2px rgba(29, 35, 39, 0.06);
+  opacity: 1;
+  transform: none;
+  min-height: 6.25rem;
+}
+
+a.backupridge-provider-type-card--external-offer:hover {
+  border-color: var(--backupridge-primary);
+  background: var(--backupridge-primary-light);
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(29, 35, 39, 0.1);
+}
+
+a.backupridge-provider-type-card--external-offer .backupridge-provider-type-card__icon {
+  opacity: 1;
+}
+
+a.backupridge-provider-type-card--external-offer .backupridge-provider-type-card__name {
+  color: var(--backupridge-text-primary);
+  font-weight: 600;
+}
+
+a.backupridge-provider-type-card--external-offer .backupridge-pill--tier {
+  opacity: 1;
+}
+
+.backupridge-provider-type-card__external-hint {
+  margin-top: 2px;
+  font-size: var(--backupridge-font-small);
+  line-height: 1.35;
+  font-weight: 400;
+  color: var(--backupridge-text-tertiary);
+  text-align: center;
+}
+
+.backupridge-provider-type-grid__pro-section-label {
+  margin-top: var(--backupridge-space-xs);
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-provider-type-grid__pro-section-title {
+  margin: 0;
+  padding: 0;
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-modal-step__pro-storage-info-cta-icon {
+  width: 1rem;
+  height: 1rem;
+  font-size: 1rem;
+  flex-shrink: 0;
+}
+
+.backupridge-modal-step__pro-storage-info-foot {
+  margin-top: var(--backupridge-space-md);
+}
+
+.backupridge-modal-step__pro-storage-info-foot .backupridge-btn {
+  gap: var(--backupridge-space-xs);
+}
+
+.backupridge-modal-step__pro-storage-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-sm);
+  margin: 0 0 var(--backupridge-space-md);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  font-size: var(--backupridge-font-small);
+  line-height: 1.45;
+  color: var(--backupridge-text-secondary);
+  background: var(--backupridge-bg-subtle);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-sm);
+}
+
+.backupridge-modal-step__pro-storage-hint-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-modal-step__pro-storage-info--elevated {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-md);
+  margin: 0 0 var(--backupridge-space-lg);
+  padding: var(--backupridge-space-md) var(--backupridge-space-lg);
+  border-radius: var(--backupridge-radius-md);
+  border: 1px solid var(--backupridge-border);
+  background: linear-gradient(165deg, var(--backupridge-brand-subtle) 0%, var(--backupridge-bg-card) 50%);
+  box-shadow: 0 1px 3px rgba(29, 35, 39, 0.06);
+}
+
+.backupridge-modal-step__pro-storage-info--elevated .backupridge-modal-step__pro-storage-info-icon {
+  flex-shrink: 0;
+  margin-top: 4px;
+  width: 1.5rem;
+  height: 1.5rem;
+  font-size: 1.5rem;
+  color: var(--backupridge-brand-primary);
+}
+
+.backupridge-modal-step__pro-storage-info-title {
+  margin: 0 0 var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-body);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-modal-step__pro-storage-info--elevated .backupridge-info-box__content {
+  display: block;
+  flex: 1;
+  min-width: 0;
+}
+
+.backupridge-provider-type-card:not(.backupridge-provider-type-card--external-offer):hover {
+  border-color: var(--backupridge-primary);
+  background: var(--backupridge-primary-light);
+  transform: translateY(-2px);
+}
+
+.backupridge-provider-type-card--unavailable,
+.backupridge-provider-type-card--unavailable:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+  border-style: dashed;
+  border-color: var(--backupridge-border);
+  background: var(--backupridge-bg-subtle);
+  transform: none;
+}
+
+.backupridge-provider-type-card--unavailable:hover,
+.backupridge-provider-type-card--unavailable:disabled:hover {
+  border-color: var(--backupridge-border);
+  background: var(--backupridge-bg-subtle);
+  transform: none;
+}
+
+.backupridge-provider-type-card__unavailable-hint {
+  margin-top: 2px;
+  font-size: var(--backupridge-font-small);
+  line-height: 1.35;
+  font-weight: 400;
+  color: var(--backupridge-text-tertiary);
+  text-align: center;
+}
+
+.backupridge-storage-host-requirements-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-sm);
+  margin: 0 0 var(--backupridge-space-md);
+}
+
+.backupridge-storage-host-requirements-notice__icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-storage-host-requirements-notice__text {
+  margin: 0;
+  font-size: var(--backupridge-font-small);
+  line-height: 1.45;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-provider-type-card:focus {
+  outline: 2px solid var(--backupridge-border-focus);
+  outline-offset: 2px;
+}
+
+.backupridge-provider-type-card__icon {
+  font-size: 32px;
+  width: 32px;
+  height: 32px;
+  color: var(--backupridge-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.backupridge-provider-type-card__icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+/* Brand colors for provider icons (official guidelines: AWS, R2, Google, Dropbox, Microsoft, Backblaze). */
+.backupridge-provider-type-card[data-type="s3"] .backupridge-provider-type-card__icon {
+  color: #FF9900; /* Amazon S3 (AWS) */
+}
+
+.backupridge-provider-type-card[data-type="r2"] .backupridge-provider-type-card__icon {
+  color: #2C9AFF; /* Cloudflare R2 brand color */
+}
+
+.backupridge-provider-type-card[data-type="gdrive"] .backupridge-provider-type-card__icon {
+  color: #4285F4; /* Google Drive brand color */
+}
+
+.backupridge-provider-type-card[data-type="dropbox"] .backupridge-provider-type-card__icon {
+  color: #0061FF; /* Dropbox brand color */
+}
+
+.backupridge-provider-type-card[data-type="onedrive"] .backupridge-provider-type-card__icon {
+  color: #0078D4; /* Microsoft OneDrive brand color */
+}
+
+.backupridge-provider-type-card[data-type="b2"] .backupridge-provider-type-card__icon {
+  color: #E31937; /* Backblaze B2 brand color */
+}
+
+/* FTP/SFTP use multi-color SVG fills; color is fallback for dashicons only. */
+.backupridge-provider-type-card[data-type="ftp"] .backupridge-provider-type-card__icon {
+  color: #2563eb;
+}
+
+.backupridge-provider-type-card[data-type="sftp"] .backupridge-provider-type-card__icon {
+  color: #059669;
+}
+
+.backupridge-provider-type-card__name {
+  font-size: var(--backupridge-font-body);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  text-align: center;
+}
+
+.backupridge-provider-type-card__pill {
+  position: absolute;
+  top: 6px;
+  inset-inline-end: 6px;
+}
+
+/* ── Storage Form ── */
+.backupridge-storage-form {
+  margin-top: var(--backupridge-space-md);
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Log Viewer Page Components
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Logs Layout: fill viewport height, both columns scroll internally ── */
+.backupridge-logs-layout {
+  display: grid;
+  grid-template-columns: clamp(260px, 28vw, 360px) 1fr;
+  grid-template-rows: 1fr;
+  gap: var(--backupridge-space-lg);
+  height: calc(100vh - 200px);
+  min-height: 400px;
+  align-items: stretch;
+}
+
+.backupridge-logs-sidebar {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.backupridge-logs-sidebar .backupridge-card--scrollable {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.backupridge-log-files-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.backupridge-table--logs {
+  table-layout: auto;
+  width: 100%;
+}
+
+.backupridge-table--logs th,
+.backupridge-table--logs td {
+  padding: var(--backupridge-space-xs) var(--backupridge-space-sm);
+  vertical-align: middle;
+}
+
+.backupridge-table--logs th:nth-child(2),
+.backupridge-table--logs td:nth-child(2),
+.backupridge-table--logs th:nth-child(3),
+.backupridge-table--logs td:nth-child(3) {
+  white-space: nowrap;
+}
+
+.backupridge-log-file-actions {
+  display: flex;
+  gap: 2px;
+  flex-wrap: nowrap;
+}
+
+.backupridge-table--logs .backupridge-btn--icon {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+}
+
+.backupridge-logs-viewer {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.backupridge-logs-viewer .backupridge-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.backupridge-logs-viewer .backupridge-log-viewer {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+/* ── Log Viewer: title row + filter toolbar ── */
+.backupridge-log-viewer-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  width: 100%;
+}
+
+.backupridge-log-viewer-header-row .backupridge-card__title {
+  margin: 0;
+  flex: 1;
+  min-width: 120px;
+}
+
+.backupridge-log-line-count {
+  flex-shrink: 0;
+}
+
+/* ── Log Filter Bar (in viewer: filter current log content) ── */
+.backupridge-log-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  margin-bottom: 0;
+  width: 100%;
+}
+
+.backupridge-log-filter-bar .backupridge-input[type="search"],
+.backupridge-log-filter-bar input.backupridge-input[type="search"] {
+  flex: 1;
+  min-width: 120px;
+}
+
+.backupridge-log-match-count {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  white-space: nowrap;
+  align-self: center;
+}
+
+.backupridge-card__header--with-toolbar {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-card__header--with-toolbar .backupridge-log-filter-bar .backupridge-input--sm:not([type="search"]) {
+  flex: 0 1 auto;
+  min-width: 100px;
+}
+
+/* ── Log File Row ── */
+.backupridge-log-file-row {
+  cursor: pointer;
+}
+
+.backupridge-log-file-row:hover {
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-log-file-row.is-active {
+  background: var(--backupridge-primary-light);
+  border-inline-start: 3px solid var(--backupridge-primary);
+}
+
+.backupridge-code {
+  font-family: Menlo, Consolas, Monaco, "Liberation Mono", monospace;
+  font-size: var(--backupridge-font-mono);
+  background: var(--backupridge-bg-code);
+  padding: 2px var(--backupridge-space-xxs);
+  border-radius: var(--backupridge-radius-sm);
+  color: var(--backupridge-text-primary);
+}
+
+/* ── Log Viewer ── */
+.backupridge-log-viewer {
+  min-height: 400px;
+  max-height: 600px;
+  overflow-y: auto;
+  background: var(--backupridge-bg-code);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-md);
+  font-family: Menlo, Consolas, Monaco, "Liberation Mono", monospace;
+  font-size: var(--backupridge-font-mono);
+  line-height: 1.6;
+}
+
+.backupridge-log-entries {
+  color: var(--backupridge-text-primary);
+}
+
+/* ── Empty State Compact ── */
+.backupridge-empty-state--compact {
+  padding: var(--backupridge-space-xl) var(--backupridge-space-lg);
+}
+
+.backupridge-empty-state--compact .backupridge-empty-state__icon {
+  font-size: 32px;
+  width: 32px;
+  height: 32px;
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Notification System
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Inline Notices ── */
+.backupridge-notices {
+  margin-bottom: var(--backupridge-space-lg);
+}
+
+.backupridge-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-sm);
+  border-inline-start: 4px solid;
+  border-radius: var(--backupridge-radius-md);
+  background: var(--backupridge-bg-card);
+  opacity: 0;
+  transform: translateY(-10px);
+  transition: opacity 0.3s ease, transform 0.3s ease;
+}
+
+.backupridge-notice.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.backupridge-notice.is-dismissing {
+  opacity: 0;
+  transform: translateY(-10px);
+}
+
+.backupridge-notice--success {
+  border-inline-start-color: var(--backupridge-success);
+  background: var(--backupridge-success-light);
+}
+
+.backupridge-notice--error {
+  border-inline-start-color: var(--backupridge-error);
+  background: var(--backupridge-error-light);
+}
+
+.backupridge-notice--warning {
+  border-inline-start-color: var(--backupridge-warning);
+  background: var(--backupridge-warning-light);
+}
+
+.backupridge-notice--info {
+  border-inline-start-color: var(--backupridge-info);
+  background: var(--backupridge-info-light);
+}
+
+.backupridge-notice__icon {
+  flex-shrink: 0;
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+}
+
+.backupridge-notice--success .backupridge-notice__icon {
+  color: var(--backupridge-success);
+}
+
+.backupridge-notice--error .backupridge-notice__icon {
+  color: var(--backupridge-error);
+}
+
+.backupridge-notice--warning .backupridge-notice__icon {
+  color: var(--backupridge-warning);
+}
+
+.backupridge-notice--info .backupridge-notice__icon {
+  color: var(--backupridge-info);
+}
+
+.backupridge-notice__message {
+  flex: 1;
+  margin: 0;
+  font-size: var(--backupridge-font-body);
+  line-height: 1.5;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-notice__close {
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  padding: var(--backupridge-space-xxs);
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  transition: color 0.15s ease;
+}
+
+.backupridge-notice__close:hover {
+  color: var(--backupridge-text-primary);
+}
+
+/* ── Warning/Info Boxes ── */
+.backupridge-warning-box,
+.backupridge-info-box {
+  margin-top: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+  padding: var(--backupridge-space-md);
+  border-radius: var(--backupridge-radius-md);
+  border-inline-start: 4px solid;
+}
+
+.backupridge-warning-box {
+  background: var(--backupridge-warning-light);
+  border-inline-start-color: var(--backupridge-warning-border);
+}
+
+.backupridge-info-box {
+  background: var(--backupridge-info-light);
+  border-inline-start-color: var(--backupridge-info);
+}
+
+.backupridge-info-box--dismissable .backupridge-info-box__content {
+  justify-content: space-between;
+}
+
+.backupridge-info-box--dismissable .backupridge-info-box__content h4 {
+  margin-bottom: 0;
+}
+
+.backupridge-info-box__dismiss {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  padding: 2px;
+  border-radius: var(--backupridge-radius-sm);
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.backupridge-info-box__dismiss:hover,
+.backupridge-info-box__dismiss:focus-visible {
+  color: var(--backupridge-text-primary);
+  background: rgba(0, 0, 0, 0.06);
+}
+
+.backupridge-warning-box__content,
+.backupridge-info-box__content {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-warning-box .dashicons,
+.backupridge-info-box .dashicons {
+  flex-shrink: 0;
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+  margin-top: 2px;
+}
+
+.backupridge-warning-box .dashicons {
+  color: var(--backupridge-warning);
+}
+
+.backupridge-info-box .dashicons {
+  color: var(--backupridge-info);
+}
+
+.backupridge-warning-box h4,
+.backupridge-info-box h4 {
+  margin: 0 0 var(--backupridge-space-xs) 0;
+  font-size: var(--backupridge-font-body-large);
+  font-weight: 600;
+}
+
+.backupridge-warning-box p,
+.backupridge-info-box p {
+  margin: 0 0 var(--backupridge-space-xs) 0;
+  font-size: var(--backupridge-font-body);
+  line-height: 1.5;
+}
+
+.backupridge-warning-box p:last-child,
+.backupridge-info-box p:last-child {
+  margin-bottom: 0;
+}
+
+.backupridge-test-results {
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-test-success,
+.backupridge-test-error {
+  padding: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-sm);
+  border-radius: var(--backupridge-radius-sm);
+}
+
+.backupridge-test-success {
+  background: var(--backupridge-success-light);
+  color: var(--backupridge-success);
+}
+
+.backupridge-test-error {
+  background: var(--backupridge-error-light);
+  color: var(--backupridge-error);
+}
+
+.backupridge-test-events,
+.backupridge-test-next-run,
+.backupridge-test-warnings {
+  margin-top: var(--backupridge-space-md);
+}
+
+.backupridge-test-events ul,
+.backupridge-test-warnings ul {
+  margin: var(--backupridge-space-xs) 0 0 0;
+  padding-inline-start: var(--backupridge-space-lg);
+}
+
+.backupridge-test-events li,
+.backupridge-test-warnings li {
+  margin-bottom: var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-body);
+  line-height: 1.5;
+}
+
+/* ── Completion Summary ── */
+.backupridge-completion-summary {
+  margin-top: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+  padding: var(--backupridge-space-lg);
+  background: var(--backupridge-success-light);
+  border: 1px solid var(--backupridge-success-border);
+  border-radius: var(--backupridge-radius-md);
+  animation: backupridge-fade-in 0.3s ease-out;
+}
+
+.backupridge-completion-summary__header {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-completion-summary__icon {
+  flex-shrink: 0;
+}
+
+.backupridge-completion-summary__title {
+  margin: 0;
+  font-size: var(--backupridge-font-card-title);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-completion-summary__content {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--backupridge-space-md);
+}
+
+.backupridge-completion-summary__stat {
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-xxs);
+}
+
+.backupridge-completion-summary__stat-label {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-completion-summary__stat-label--with-help {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--backupridge-space-xxs);
+}
+
+.backupridge-completion-summary__help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0;
+  padding: 2px;
+  border: none;
+  border-radius: var(--backupridge-radius-sm);
+  background: transparent;
+  color: var(--backupridge-text-tertiary);
+  cursor: help;
+  line-height: 1;
+}
+
+.backupridge-completion-summary__help:hover,
+.backupridge-completion-summary__help:focus-visible {
+  color: var(--backupridge-text-secondary);
+  background: var(--backupridge-bg-hover);
+  outline: none;
+}
+
+.backupridge-completion-summary__help .dashicons {
+  width: 16px;
+  height: 16px;
+  font-size: 16px;
+}
+
+.backupridge-completion-summary__stat-value {
+  font-size: var(--backupridge-font-body-large);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+@keyframes backupridge-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ── Failed Backup Alert ── */
+.backupridge-failed-alert {
+  margin-top: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+  padding: var(--backupridge-space-lg);
+  background: var(--backupridge-error-light);
+  border: 1px solid var(--backupridge-error-border);
+  border-radius: var(--backupridge-radius-md);
+  animation: backupridge-fade-in 0.3s ease-out;
+}
+
+.backupridge-failed-alert__content {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+}
+
+.backupridge-failed-alert__icon {
+  flex-shrink: 0;
+  font-size: 24px;
+  width: 24px;
+  height: 24px;
+  color: var(--backupridge-error);
+  margin-top: 2px;
+}
+
+.backupridge-failed-alert__text {
+  flex: 1;
+}
+
+.backupridge-failed-alert__title {
+  display: block;
+  font-size: var(--backupridge-font-card-title);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+  margin-bottom: var(--backupridge-space-xs);
+}
+
+.backupridge-failed-alert__message {
+  margin: 0;
+  font-size: var(--backupridge-font-body);
+  line-height: 1.5;
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-failed-alert__actions {
+  display: flex;
+  gap: var(--backupridge-space-sm);
+  flex-wrap: wrap;
+}
+
+/* ── Toast Notifications ── */
+.backupridge-toast-container {
+  position: fixed;
+  /* Below WordPress admin bar (32px desktop, 46px mobile) */
+  top: 32px;
+  inset-inline-end: var(--backupridge-space-lg);
+  /* Above modals (.backupridge-modal is 100000) so backdrop-filter does not blur toasts */
+  z-index: 100100;
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-sm);
+  pointer-events: none;
+}
+
+@media screen and (max-width: 782px) {
+  .backupridge-toast-container {
+    top: 46px;
+  }
+}
+
+.backupridge-toast {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  min-width: 300px;
+  max-width: 400px;
+  padding: var(--backupridge-space-md);
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  box-shadow: var(--backupridge-elevation-3);
+  pointer-events: auto;
+  opacity: 0;
+  /* Slide off toward inline-end; mirrored for RTL via dir (toast sits inset-inline-end). */
+  transform: translateX(calc(100% + var(--backupridge-space-lg)));
+  transition: opacity 0.3s ease, transform 0.3s ease;
+}
+
+.backupridge-toast.is-visible {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.backupridge-toast.is-dismissing {
+  opacity: 0;
+  transform: translateX(calc(100% + var(--backupridge-space-lg)));
+}
+
+html[dir="rtl"] .backupridge-toast:not(.is-visible) {
+  transform: translateX(calc(-100% - var(--backupridge-space-lg)));
+}
+
+html[dir="rtl"] .backupridge-toast.is-visible {
+  transform: translateX(0);
+}
+
+html[dir="rtl"] .backupridge-toast.is-dismissing {
+  transform: translateX(calc(-100% - var(--backupridge-space-lg)));
+}
+
+.backupridge-toast--success {
+  border-inline-start: 4px solid var(--backupridge-success);
+}
+
+.backupridge-toast--error {
+  border-inline-start: 4px solid var(--backupridge-error);
+}
+
+.backupridge-toast--warning {
+  border-inline-start: 4px solid var(--backupridge-warning);
+}
+
+.backupridge-toast--info {
+  border-inline-start: 4px solid var(--backupridge-info);
+}
+
+.backupridge-toast__icon {
+  flex-shrink: 0;
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+}
+
+.backupridge-toast--success .backupridge-toast__icon {
+  color: var(--backupridge-success);
+}
+
+.backupridge-toast--error .backupridge-toast__icon {
+  color: var(--backupridge-error);
+}
+
+.backupridge-toast--warning .backupridge-toast__icon {
+  color: var(--backupridge-warning);
+}
+
+.backupridge-toast--info .backupridge-toast__icon {
+  color: var(--backupridge-info);
+}
+
+.backupridge-toast__message {
+  flex: 1;
+  font-size: var(--backupridge-font-body);
+  line-height: 1.5;
+  color: var(--backupridge-text-primary);
+}
+
+/* Download progress: icon + message row, then bar (stacked). */
+.backupridge-toast--has-progress {
+  flex-direction: column;
+  align-items: stretch;
+}
+.backupridge-toast__row {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+}
+.backupridge-toast__progress-track {
+  height: 6px;
+  margin-top: var(--backupridge-space-sm);
+  background: var(--backupridge-bg-code);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.backupridge-toast__progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--backupridge-info);
+  border-radius: 3px;
+  transition: width 0.2s ease;
+}
+.backupridge-toast__progress-bar--indeterminate {
+  width: 35%;
+  animation: backupridge-toast-progress-slide 1.4s ease-in-out infinite;
+}
+@keyframes backupridge-toast-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(400%);
+  }
+}
+
+.backupridge-toast__close {
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  padding: var(--backupridge-space-xxs);
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  transition: color 0.15s ease;
+}
+
+.backupridge-toast__close:hover {
+  color: var(--backupridge-text-primary);
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Responsive Design
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* Breakpoint: 782px - 959px (Tablet / Narrow Desktop) */
+@media screen and (max-width: 959px) {
+  /* ── Page Wrapper ── */
+  .backupridge-wrap {
+    padding: var(--backupridge-space-md);
+  }
+
+  /* ── Status Bar ── */
+  .backupridge-status-bar {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--backupridge-space-sm);
+  }
+
+  .backupridge-status-bar__left,
+  .backupridge-status-bar__right {
+    width: 100%;
+  }
+
+  /* ── Checkbox Group ── */
+  .backupridge-checkbox-group {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  /* ── Status Details Grid ── */
+  .backupridge-status-details {
+    grid-template-columns: 1fr;
+  }
+
+  /* ── Log Viewer Compact ── */
+  .backupridge-log-viewer--compact {
+    max-height: 150px;
+  }
+
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Table Row Styling
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* Row hover effect */
+.backupridge-table--history tbody tr:hover {
+  background: var(--backupridge-primary-light);
+}
+
+/* Status indicators (left border) */
+.backupridge-table--history tbody tr.is-running {
+  border-inline-start: 2px solid var(--backupridge-primary);
+  animation: pulse-border 2s ease-in-out infinite;
+}
+
+.backupridge-table--history tbody tr.is-failed {
+  border-inline-start: 2px solid var(--backupridge-error);
+}
+
+.backupridge-table--history tbody tr.is-queued {
+  border-inline-start: 2px solid var(--backupridge-info);
+}
+
+.backupridge-table--history .backupridge-table-loading,
+.backupridge-table--history .backupridge-table-error {
+  text-align: center;
+  padding: var(--backupridge-space-lg);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-table--history .backupridge-table-error {
+  color: var(--backupridge-error, #d63638);
+}
+
+@keyframes pulse-border {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Sortable Table Headers
+   ──────────────────────────────────────────────────────────────────────────── */
+
+.backupridge-sortable {
+  cursor: pointer;
+  user-select: none;
+  position: relative;
+  padding-inline-end: 24px;
+  min-height: 44px;
+  box-sizing: border-box;
+  vertical-align: middle;
+}
+
+.backupridge-sortable:hover {
+  background: var(--backupridge-bg-hover);
+}
+
+.backupridge-sort-indicator {
+  position: absolute;
+  inset-inline-end: 8px;
+  color: var(--backupridge-primary);
+  font-weight: bold;
+}
+
+.backupridge-sortable.is-sorted {
+  color: var(--backupridge-primary);
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Filter Panel
+   ──────────────────────────────────────────────────────────────────────────── */
+
+.backupridge-filter-panel {
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  transition: max-height 0.3s ease-out, opacity 0.3s ease-out;
+  border-top: 1px solid var(--backupridge-border);
+  background: var(--backupridge-bg-subtle);
+}
+
+.backupridge-filter-panel[aria-hidden="false"] {
+  opacity: 1;
+}
+
+.backupridge-filter-panel__content {
+  padding: var(--backupridge-space-lg);
+}
+
+.backupridge-filter-group {
+  margin-bottom: var(--backupridge-space-lg);
+}
+
+.backupridge-filter-group:last-child {
+  margin-bottom: 0;
+}
+
+.backupridge-filter-date-range {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-filter-date-range span {
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-filter-actions {
+  display: flex;
+  gap: var(--backupridge-space-sm);
+  margin-top: var(--backupridge-space-lg);
+  padding-top: var(--backupridge-space-lg);
+  border-top: 1px solid var(--backupridge-border);
+}
+
+/* Filter button active state */
+#backupridge-filter-backups-btn[aria-expanded="true"] {
+  background: var(--backupridge-primary);
+  color: var(--backupridge-text-on-primary);
+}
+
+#backupridge-filter-backups-btn[aria-expanded="true"]:hover {
+  background: var(--backupridge-primary-dark);
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Pagination Per-Page Selector
+   ──────────────────────────────────────────────────────────────────────────── */
+
+.backupridge-table-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--backupridge-space-md);
+  flex-wrap: wrap;
+}
+
+.backupridge-table-pagination__per-page {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+}
+
+.backupridge-table-pagination__label {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-table-pagination__info {
+  flex: 1;
+  text-align: center;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-table-pagination__controls {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Log Modal
+   ──────────────────────────────────────────────────────────────────────────── */
+
+.backupridge-log-modal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--backupridge-space-md);
+  margin-bottom: var(--backupridge-space-md);
+  padding-bottom: var(--backupridge-space-md);
+  border-bottom: 1px solid var(--backupridge-border);
+}
+
+.backupridge-log-modal-filters {
+  display: flex;
+  gap: var(--backupridge-space-sm);
+  flex: 1;
+}
+
+.backupridge-log-viewer--full {
+  min-height: 400px;
+  max-height: 600px;
+  overflow-y: auto;
+  background: var(--backupridge-bg-code);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-md);
+  font-family: var(--backupridge-font-mono);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-log-entry {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+  padding: var(--backupridge-space-xxs) 0;
+  border-bottom: 1px solid var(--backupridge-border-light);
+  line-height: 1.4;
+}
+
+.backupridge-log-entry:last-child {
+  border-bottom: none;
+}
+
+/* Visual break when log timestamps are far apart (e.g. resumption pauses). */
+.backupridge-log-entry--time-gap {
+  border-top: 1px dashed var(--backupridge-border);
+  margin-top: var(--backupridge-space-xs);
+  padding-top: var(--backupridge-space-sm);
+}
+
+.backupridge-log-entry__line {
+  color: var(--backupridge-text-tertiary);
+  min-width: 40px;
+  text-align: end;
+  flex-shrink: 0;
+}
+
+.backupridge-log-entry__time {
+  color: var(--backupridge-text-secondary);
+  min-width: 100px;
+  flex-shrink: 0;
+}
+
+.backupridge-log-entry__level {
+  font-weight: 600;
+  min-width: 80px;
+  flex-shrink: 0;
+}
+
+.backupridge-log-entry__level--info {
+  color: var(--backupridge-info);
+}
+
+.backupridge-log-entry__level--warning {
+  color: var(--backupridge-warning);
+}
+
+.backupridge-log-entry__level--error {
+  color: var(--backupridge-error);
+}
+
+.backupridge-log-entry__level--critical {
+  color: var(--backupridge-error);
+  font-weight: 700;
+}
+
+.backupridge-log-entry__message {
+  color: var(--backupridge-text-primary);
+  flex: 1;
+}
+
+/* Breakpoint: 768px - 959px (Tablet) */
+@media screen and (min-width: 768px) and (max-width: 959px) {
+  /* ── Storage Grid ── */
+  .backupridge-storage-grid {
+    grid-template-columns: 1fr;
+  }
+
+  /* ── Provider Type Grid ── */
+  .backupridge-provider-type-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  /* ── Logs Layout (stacked: viewer first, then sidebar; each section scrolls) ── */
+  .backupridge-logs-layout {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+    height: calc(100vh - 200px);
+    min-height: 500px;
+  }
+
+  .backupridge-logs-sidebar {
+    order: 2;
+    min-height: 200px;
+  }
+
+  .backupridge-logs-viewer {
+    order: 1;
+    min-height: 250px;
+  }
+
+  /* ── Modal ── */
+  .backupridge-modal__container {
+    width: 95%;
+    max-height: 95vh;
+  }
+}
+
+/* Breakpoint: 960px - 1199px (Desktop) */
+@media screen and (min-width: 960px) and (max-width: 1199px) {
+  /* Slightly compressed layout - mostly same as large, but tighter spacing */
+  .backupridge-wrap {
+    padding: var(--backupridge-space-lg);
+  }
+}
+
+/* Breakpoint: ≥ 1200px (Desktop Large) */
+@media screen and (min-width: 1200px) {
+  .backupridge-wrap {
+    max-width: 1200px;
+    margin: 0 auto;
+  }
+}
+
+/* Breakpoint: < 782px (Mobile - WordPress admin sidebar collapsed) */
+@media screen and (max-width: 781px) {
+  /* Further adaptations for very narrow screens */
+  .backupridge-page-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--backupridge-space-md);
+  }
+
+  .backupridge-page-actions {
+    width: 100%;
+  }
+
+  .backupridge-page-actions .backupridge-btn {
+    width: 100%;
+  }
+
+  .backupridge-checkbox-group {
+    grid-template-columns: 1fr;
+  }
+
+  .backupridge-provider-type-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .backupridge-table-container {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .backupridge-table {
+    min-width: 600px;
+  }
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Accessibility (WCAG 2.1 AA)
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Focus Indicators ── */
+*:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--backupridge-bg-card), 0 0 0 4px var(--backupridge-border-focus);
+  border-radius: var(--backupridge-radius-sm);
+}
+
+/* Ensure buttons have visible focus */
+.backupridge-btn:focus-visible {
+  box-shadow: 0 0 0 2px var(--backupridge-bg-card), 0 0 0 4px var(--backupridge-border-focus);
+}
+
+/* Ensure inputs have visible focus */
+.backupridge-input:focus-visible,
+.backupridge-toggle__input:focus-visible + .backupridge-toggle__track {
+  box-shadow: 0 0 0 2px var(--backupridge-bg-card), 0 0 0 4px var(--backupridge-border-focus);
+}
+
+/* Ensure links have visible focus */
+a:focus-visible {
+  box-shadow: 0 0 0 2px var(--backupridge-bg-card), 0 0 0 4px var(--backupridge-border-focus);
+  border-radius: var(--backupridge-radius-sm);
+}
+
+/* ── Skip Links (if needed) ── */
+.backupridge-skip-link {
+  position: absolute;
+  top: -40px;
+  inset-inline-start: 0;
+  background: var(--backupridge-primary);
+  color: var(--backupridge-text-inverse);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  text-decoration: none;
+  z-index: 10000;
+}
+
+.backupridge-skip-link:focus {
+  top: 0;
+}
+
+/* ── Screen Reader Only ── */
+.backupridge-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+/* ── Reduced Motion Support ── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* Disable progress bar stripe animation */
+  .backupridge-progress__fill::after {
+    animation: none !important;
+  }
+
+  /* Disable toast slide-in */
+  .backupridge-toast {
+    transition: opacity 0.01ms !important;
+    transform: none !important;
+  }
+
+  .backupridge-toast.is-visible {
+    transform: none !important;
+  }
+
+  /* Disable collapsible transitions */
+  .backupridge-collapsible__content {
+    transition: none !important;
+  }
+
+  /* Reduce spinner speed */
+  .backupridge-spinner svg {
+    animation-duration: 2s !important;
+  }
+
+  /* Disable phase pulse */
+  .backupridge-phase-timeline__segment.is-current {
+    animation: none !important;
+  }
+
+  /* Disable button press animation */
+  .backupridge-btn:active {
+    transform: none !important;
+  }
+
+  /* Disable card hover transform */
+  .backupridge-storage-card:hover {
+    transform: none !important;
+  }
+
+  /* Disable modal scale animation */
+  .backupridge-modal__container {
+    transform: none !important;
+  }
+
+  /* Disable skeleton loader animation */
+  .backupridge-skeleton {
+    animation: none !important;
+  }
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Animation & Transitions (UDD Section 16)
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* ── Button Press Animation ── */
+.backupridge-btn:active {
+  transform: translateY(1px);
+  transition: transform 0.05s ease;
+}
+
+/* ── Badge Pulse Animation (Running Status) ── */
+.backupridge-badge--running {
+  animation: backupridge-badge-pulse 2s ease-in-out infinite;
+}
+
+@keyframes backupridge-badge-pulse {
+  0%, 100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.05);
+  }
+}
+
+/* ── Number Counter Animation ── */
+.backupridge-counter {
+  transition: all 0.5s ease-out;
+}
+
+/* ── Success Checkmark Animation ── */
+.backupridge-checkmark {
+  animation: backupridge-checkmark-appear 0.3s ease-out;
+}
+
+@keyframes backupridge-checkmark-appear {
+  0% {
+    opacity: 0;
+    transform: scale(0);
+  }
+  50% {
+    transform: scale(1.2);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ── Row Hover Transition ── */
+.backupridge-table tr {
+  transition: background-color 0.1s ease;
+}
+
+/* ── Focus Ring Transition ── */
+*:focus-visible {
+  transition: box-shadow 0.15s ease;
+}
+
+/* ── Modal Overlay Animation ── */
+.backupridge-modal__backdrop {
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+
+.backupridge-modal[aria-hidden="false"] .backupridge-modal__backdrop {
+  opacity: 1;
+}
+
+/* ── Modal Dialog Animation ── */
+.backupridge-modal__container {
+  opacity: 0;
+  transform: scale(0.95);
+  transition: opacity 0.2s ease-out, transform 0.2s ease-out;
+}
+
+.backupridge-modal[aria-hidden="false"] .backupridge-modal__container {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* ── Button Hover Transition ── */
+.backupridge-btn {
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+/* ── Toggle Switch Animation ── */
+.backupridge-toggle__thumb {
+  transition: transform 0.2s ease, background-color 0.2s ease;
+}
+
+.backupridge-toggle__track {
+  transition: background-color 0.2s ease;
+}
+
+/* ── Card Hover Transition ── */
+.backupridge-card,
+.backupridge-storage-card {
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+/* ── Input Focus Transition ── */
+.backupridge-input {
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+/* ── Dropdown Menu Animation ── */
+.backupridge-dropdown__menu {
+  transition: opacity 0.15s ease-out, transform 0.15s ease-out;
+}
+
+/* ── Tooltip Animation ── */
+.backupridge-tooltip {
+  animation: backupridge-tooltip-fade-in 0.2s ease-out;
+}
+
+@keyframes backupridge-tooltip-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ── Notice/Toast Enter Animation ── */
+.backupridge-notice,
+.backupridge-toast {
+  transition: opacity 0.3s ease, transform 0.3s ease;
+}
+
+/* ── Progress Bar Fill Transition ── */
+.backupridge-progress__fill {
+  transition: width 0.5s ease-out;
+}
+
+/* ── Phase Timeline Fill Transition ── */
+.backupridge-phase-timeline__fill {
+  transition: width 0.5s ease-out;
+}
+
+/* ────────────────────────────────────────────────────────────────────────────
+   Progress Bar Component
+   ──────────────────────────────────────────────────────────────────────────── */
+
+/* F1, F5, F8: Section headings for Overall and Phases */
+.backupridge-progress-section {
+  margin-bottom: var(--backupridge-space-xxs);
+}
+
+.backupridge-progress-section__heading {
+  display: block;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  margin-bottom: var(--backupridge-space-xxs);
+}
+
+.backupridge-phase-timeline__heading {
+  display: block;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  margin-bottom: var(--backupridge-space-xxs);
+  margin-top: var(--backupridge-space-xs);
+}
+
+/* F10: Log view mode toggle */
+.backupridge-log-viewer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  margin-top: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-xxs);
+}
+
+.backupridge-log-viewer-actions__label {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-log-view-mode {
+  display: flex;
+  gap: 0;
+}
+
+.backupridge-log-view-mode__btn {
+  min-height: 36px;
+  padding: var(--backupridge-space-xs) var(--backupridge-space-md);
+  font-size: var(--backupridge-font-body);
+  font-weight: 500;
+  border: 1px solid var(--backupridge-border);
+  background: var(--backupridge-bg-card);
+  color: var(--backupridge-text-primary);
+  cursor: pointer;
+}
+
+.backupridge-log-view-mode__btn:first-of-type {
+  border-radius: var(--backupridge-radius-sm) 0 0 var(--backupridge-radius-sm);
+}
+
+.backupridge-log-view-mode__btn:last-of-type {
+  border-radius: 0 var(--backupridge-radius-sm) var(--backupridge-radius-sm) 0;
+}
+
+.backupridge-log-view-mode__btn.is-active {
+  background: var(--backupridge-primary);
+  color: var(--backupridge-text-inverse);
+  border-color: var(--backupridge-primary-active);
+  font-weight: 600;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.08) inset;
+}
+
+.backupridge-filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.25rem;
+  margin-inline-start: var(--backupridge-space-xxs);
+  padding: 0.125rem 0.375rem;
+  border-radius: var(--backupridge-radius-full);
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  line-height: 1.2;
+  background: var(--backupridge-primary);
+  color: var(--backupridge-text-inverse);
+}
+
+.backupridge-schedule-wp-cron-disabled-notice {
+  margin-top: 0;
+}
+
+/* ── Progress Bar Base Container ── */
+.backupridge-progress {
+  position: relative;
+  height: 24px;
+  background: var(--backupridge-progress-bg);
+  border-radius: var(--backupridge-radius-full);
+  overflow: hidden;
+  margin-bottom: var(--backupridge-space-xxs);
+}
+
+.backupridge-progress__fill {
+  position: relative;
+  height: 100%;
+  background: var(--backupridge-progress-fill);
+  border-radius: var(--backupridge-radius-full);
+  transition: width 0.5s ease-out;
+  overflow: hidden;
+}
+
+.backupridge-progress__fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    45deg,
+    transparent,
+    transparent 10px,
+    var(--backupridge-progress-stripe) 10px,
+    var(--backupridge-progress-stripe) 20px
+  );
+  background-size: 28px 28px;
+  animation: backupridge-stripe-scroll 1s linear infinite;
+}
+
+.backupridge-progress--complete .backupridge-progress__fill {
+  background: var(--backupridge-progress-success);
+}
+
+.backupridge-progress--complete .backupridge-progress__fill::after {
+  display: none;
+}
+
+.backupridge-progress--error .backupridge-progress__fill {
+  background: var(--backupridge-progress-error);
+}
+
+.backupridge-progress--error .backupridge-progress__fill::after {
+  display: none;
+}
+
+.backupridge-progress__label {
+  position: absolute;
+  inset-inline-end: var(--backupridge-space-sm);
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: var(--backupridge-font-body);
+  font-weight: 600;
+  color: var(--backupridge-text-inverse);
+  z-index: 1;
+}
+
+.backupridge-progress--low .backupridge-progress__label {
+  color: var(--backupridge-text-primary);
+}
+
+@keyframes backupridge-stripe-scroll {
+  0% {
+    background-position: 0 0;
+  }
+  100% {
+    background-position: 28px 0;
+  }
+}
+
+/* ── Phase Timeline (Layer 2) ── */
+.backupridge-phase-timeline {
+  display: flex;
+  height: 6px;
+  border-radius: var(--backupridge-radius-full);
+  overflow: hidden;
+  margin-top: var(--backupridge-space-xxs);
+  margin-bottom: var(--backupridge-space-xxs);
+  background: var(--backupridge-progress-bg);
+}
+
+.backupridge-phase-timeline__segment {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  opacity: 0.25;
+}
+
+.backupridge-phase-timeline__segment--init {
+  background: var(--backupridge-phase-init);
+}
+
+.backupridge-phase-timeline__segment--db {
+  background: var(--backupridge-phase-db);
+}
+
+.backupridge-phase-timeline__segment--files {
+  background: var(--backupridge-phase-files);
+}
+
+.backupridge-phase-timeline__segment--archive {
+  background: var(--backupridge-phase-archive);
+}
+
+.backupridge-phase-timeline__segment--upload {
+  background: var(--backupridge-phase-upload);
+}
+
+.backupridge-phase-timeline__segment--finalize {
+  background: var(--backupridge-phase-finalize);
+}
+
+.backupridge-phase-timeline__segment.is-completed {
+  opacity: 1;
+  /* Non-color completion cue (also see ✓ on labels). */
+  box-shadow: inset 0 -3px 0 0 rgba(255, 255, 255, 0.92);
+}
+
+.backupridge-phase-timeline__segment.is-current {
+  opacity: 1;
+  animation: backupridge-phase-pulse 1.5s ease-in-out infinite;
+}
+
+.backupridge-phase-timeline__fill {
+  height: 100%;
+  width: 0%;
+  transition: width 0.5s ease-out;
+}
+
+.backupridge-phase-timeline__segment.is-completed .backupridge-phase-timeline__fill {
+  width: 100%;
+}
+
+@keyframes backupridge-phase-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+
+/* ── Phase Labels ── */
+.backupridge-phase-labels {
+  display: flex;
+  justify-content: space-between;
+  margin-top: var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-tiny);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-phase-label {
+  flex: 1;
+  text-align: center;
+}
+
+.backupridge-phase-label.is-completed::before {
+  content: '✓ ';
+  color: var(--backupridge-success);
+}
+
+.backupridge-phase-label.is-current {
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backupridge-progress__fill {
+    transition: none;
+  }
+  
+  .backupridge-progress__fill::after {
+    animation: none;
+  }
+  
+  .backupridge-phase-timeline__segment.is-current {
+    animation: none;
+  }
+  
+  .backupridge-phase-timeline__fill {
+    transition: none;
+  }
+}
+
+/* Restore modal: phase timeline segment colors */
+.backupridge-restore-phase-timeline__segment--snapshot {
+  background: var(--backupridge-phase-init);
+}
+
+.backupridge-restore-phase-timeline__segment--extract {
+  background: var(--backupridge-phase-files);
+}
+
+.backupridge-restore-phase-timeline__segment--db {
+  background: var(--backupridge-phase-db);
+}
+
+.backupridge-restore-phase-timeline__segment--verify {
+  background: var(--backupridge-phase-archive);
+}
+
+.backupridge-restore-phase-timeline__segment--done {
+  background: var(--backupridge-phase-finalize);
+}
+
+.backupridge-restore-progress-wrap {
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-restore-stuck-hint {
+  color: var(--backupridge-warning-text, #856404);
+  background: var(--backupridge-warning-bg, #fff3cd);
+  border: 1px solid var(--backupridge-warning-border, #ffeeba);
+  border-radius: var(--backupridge-radius-sm);
+  padding: var(--backupridge-space-xs) var(--backupridge-space-sm);
+}
+
+.backupridge-restore-completion-summary {
+  margin-top: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-md);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+  background: var(--backupridge-bg-secondary);
+}
+
+.backupridge-restore-completion-summary__header {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-restore-completion-summary__icon {
+  font-size: 32px;
+  width: 32px;
+  height: 32px;
+  color: var(--backupridge-success);
+}
+
+.backupridge-restore-completion-summary--warnings .backupridge-restore-completion-summary__icon {
+  color: var(--backupridge-warning, #dba617);
+}
+
+.backupridge-restore-completion-summary__title {
+  margin: 0;
+  font-size: var(--backupridge-font-h3, 1.125rem);
+}
+
+.backupridge-restore-completion-summary__list {
+  margin: 0 0 var(--backupridge-space-sm);
+  padding-inline-start: 1.25rem;
+}
+
+.backupridge-restore-completion-warnings {
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-restore-completion-warnings__title {
+  font-weight: 600;
+  margin: 0 0 var(--backupridge-space-xxs);
+  color: var(--backupridge-warning-text, #856404);
+}
+
+.backupridge-restore-completion-warnings__list {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-restore-completion-summary__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-sm);
+  margin-top: var(--backupridge-space-md);
+}
+
+/* Schedule modal (Premium) */
+.backupridge-schedule-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+html[dir="rtl"] .backupridge-schedule-modal {
+  justify-content: flex-start;
+}
+
+.backupridge-schedule-modal.is-open {
+  pointer-events: auto;
+  visibility: visible;
+}
+
+.backupridge-schedule-modal__backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.backupridge-schedule-modal.is-open .backupridge-schedule-modal__backdrop {
+  opacity: 1;
+}
+
+.backupridge-schedule-modal__panel {
+  position: relative;
+  width: 100%;
+  max-width: 480px;
+  height: 100%;
+  max-height: 100vh;
+  background: var(--backupridge-bg-card);
+  box-shadow: -4px 0 24px var(--backupridge-shadow-elevated);
+  transform: translateX(100%);
+  transition: transform 0.25s ease;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+html[dir="rtl"] .backupridge-schedule-modal__panel {
+  box-shadow: 4px 0 24px var(--backupridge-shadow-elevated);
+  transform: translateX(-100%);
+}
+
+.backupridge-schedule-modal.is-open .backupridge-schedule-modal__panel {
+  transform: translateX(0);
+}
+
+.backupridge-schedule-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--backupridge-space-md) var(--backupridge-space-lg);
+  border-bottom: 1px solid var(--backupridge-border-light);
+  flex-shrink: 0;
+}
+
+.backupridge-schedule-modal__title {
+  margin: 0;
+  font-size: var(--backupridge-font-section-title);
+  font-weight: 600;
+}
+
+.backupridge-schedule-modal__close {
+  padding: var(--backupridge-space-xs);
+  border: none;
+  background: none;
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  border-radius: 4px;
+}
+
+.backupridge-schedule-modal__close:hover {
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-bg-hover);
+}
+
+.backupridge-schedule-modal__body {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--backupridge-space-lg);
+}
+
+.backupridge-schedule-modal__footer {
+  display: flex;
+  gap: var(--backupridge-space-sm);
+  justify-content: flex-end;
+  padding: var(--backupridge-space-md) var(--backupridge-space-lg);
+  border-top: 1px solid var(--backupridge-border-light);
+  flex-shrink: 0;
+}
+
+.backupridge-schedule-section {
+  margin-bottom: var(--backupridge-space-xl);
+}
+
+.backupridge-schedule-section__title {
+  margin: 0 0 var(--backupridge-space-sm);
+  font-size: var(--backupridge-font-card-title);
+  font-weight: 600;
+}
+
+.backupridge-schedule-overrides {
+  display: flex;
+  flex-direction: column;
+  gap: var(--backupridge-space-sm);
+}
+
+.backupridge-schedule-override {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-sm);
+  background: var(--backupridge-bg-subtle);
+  border-radius: 4px;
+}
+
+.backupridge-schedule-override__toggle {
+  flex-shrink: 0;
+}
+
+.backupridge-schedule-override__label {
+  flex: 1;
+  min-width: 120px;
+  font-size: var(--backupridge-font-body);
+}
+
+.backupridge-schedule-override__global {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-schedule-override__control {
+  width: 100%;
+  margin-top: var(--backupridge-space-xxs);
+}
+
+.backupridge-pill--info {
+  background: var(--backupridge-info-light);
+  color: var(--backupridge-info);
+}
+
+/* ── Dashboard setup checklist strip ── */
+.backupridge-setup-strip {
+  margin: 0 0 var(--backupridge-space-md);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  background: var(--backupridge-bg-alt);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+}
+
+.backupridge-setup-strip__inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--backupridge-space-md);
+}
+
+.backupridge-setup-strip__head {
+  flex: 1 1 200px;
+  min-width: min(100%, 200px);
+}
+
+.backupridge-setup-strip__title {
+  margin: 0 0 var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-body-large);
+  font-weight: 600;
+}
+
+.backupridge-setup-strip__progress {
+  margin: 0;
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-setup-strip__list {
+  flex: 3 1 320px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-sm) var(--backupridge-space-lg);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.backupridge-setup-strip__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  font-size: var(--backupridge-font-small);
+}
+
+.backupridge-setup-strip__check {
+  color: var(--backupridge-border);
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.backupridge-setup-strip__item.is-complete .backupridge-setup-strip__check {
+  color: var(--backupridge-success);
+}
+
+.backupridge-setup-strip__label {
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-setup-strip__cta {
+  font-weight: 600;
+  margin-inline-start: var(--backupridge-space-xs);
+  white-space: nowrap;
+}
+
+.backupridge-setup-strip__dismiss {
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  align-self: flex-start;
+  padding: var(--backupridge-space-xxs);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  border-radius: var(--backupridge-radius-sm);
+}
+
+.backupridge-setup-strip__dismiss:hover,
+.backupridge-setup-strip__dismiss:focus-visible {
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-bg-card);
+}

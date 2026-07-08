@@ -1,0 +1,7498 @@
+# Copyright (C) 2026 Stava Tech
+# This file is distributed under the GPL-2.0-or-later.
+msgid ""
+msgstr ""
+"Project-Id-Version: BackupRidge 1.23.15\n"
+"Report-Msgid-Bugs-To: https://WordPress/support/plugin/backupridge\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"POT-Creation-Date: 2026-04-09T00:00:00+00:00\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"X-Generator: WP-CLI 2.12.0\n"
+"X-Domain: backupridge\n"
+
+#. Plugin Name of the plugin
+
+#: backupridge.php
+
+#: src/Admin/AdminPage.php:259
+
+#: src/Admin/AdminPage.php:260
+
+#: templates/admin/dashboard.php:27
+
+msgid "BackupRidge"
+
+msgstr ""
+
+#. Plugin URI of the plugin
+
+#: backupridge.php
+
+msgid "https://backupridge.com"
+
+msgstr ""
+
+#. Description of the plugin
+
+#: backupridge.php
+
+msgid "Reliable WordPress backup plugin with resumable backups and remote storage"
+
+msgstr ""
+
+#. Author of the plugin
+
+#: backupridge.php
+
+msgid "Stava Tech"
+
+msgstr ""
+
+#. Author URI of the plugin
+
+#: backupridge.php
+
+msgid "https://stavatech.no"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:59
+
+#: src/Admin/AdminPage.php:281
+
+#: src/Admin/AdminPage.php:282
+
+#: src/Admin/AdminPage.php:722
+
+#: templates/admin/partials/tab-navigation.php:18
+
+#: templates/admin/settings.php:17
+
+msgid "Settings"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:70
+
+#: src/Admin/AdminPage.php:316
+
+#: src/Admin/AdminPage.php:317
+
+#: src/functions.php:412
+
+msgid "Go Advanced"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:100
+
+msgid "Welcome to BackupRidge"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:101
+
+#: templates/admin/Advanced.php:174
+
+msgid "Backup on solid ground."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:103
+
+#: templates/admin/dashboard.php:1075
+
+msgid "Run your first backup"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:104
+
+msgid "Set a schedule"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:105
+
+msgid "Add cloud storage"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:107
+
+msgid "Get started"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:108
+
+msgid "Read the docs"
+
+msgstr ""
+
+#. translators: %s: comma-separated storage destination names
+
+#: src/Admin/AdminPage.php:180
+
+#, php-format
+
+msgid "Remote storage may need attention (connection test failed for: %s). Credentials can expire—open Remote Storage to review or reconnect."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:190
+
+#: src/Admin/AdminPage.php:245
+
+msgid "BackupRidge:"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:192
+
+#: src/Admin/AdminPage.php:291
+
+#: src/Admin/AdminPage.php:292
+
+#: src/Admin/AdminPage.php:727
+
+#: templates/admin/partials/tab-navigation.php:19
+
+#: templates/admin/storage.php:17
+
+msgid "Remote Storage"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:195
+
+msgid "Dismiss for 24 hours"
+
+msgstr ""
+
+#. translators: 1: link to dashboard, 2: closing anchor tag
+
+#: src/Admin/AdminPage.php:237
+
+#, php-format
+
+msgid "No backup has been completed in the last 24 hours. Consider %1$screating a backup%2$s before updating."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:271
+
+#: src/Admin/AdminPage.php:272
+
+#: src/Admin/AdminPage.php:717
+
+#: templates/admin/partials/tab-navigation.php:17
+
+msgid "Dashboard"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:301
+
+#: src/Admin/AdminPage.php:302
+
+#: src/Admin/AdminPage.php:732
+
+#: templates/admin/partials/dashboard-history-ssr.php:150
+
+#: templates/admin/partials/tab-navigation.php:20
+
+msgid "Logs"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:326
+
+#: src/Admin/AdminPage.php:327
+
+#: src/Admin/AdminPage.php:742
+
+#: templates/admin/partials/feature-offer.php:45
+
+#: templates/admin/partials/tab-navigation.php:24
+
+#: templates/admin/partials/tab-navigation.php:26
+
+#: templates/admin/Advanced.php:26
+
+#: templates/admin/storage.php:228
+
+msgid "Advanced"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:385
+
+msgid "BackupRidge Advanced"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:387
+
+msgid "BackupRidge Advanced is available on our site with multiple schedules, incremental backups, archive encryption, extra storage connectors, and more. This WordPress edition is fully functional for local and supported remote backups."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:391
+
+#: templates/admin/partials/feature-offer.php:68
+
+#: templates/admin/storage.php:210
+
+msgid "View BackupRidge Advanced"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:737
+
+#: templates/admin/settings.php:38
+
+#: templates/admin/settings.php:295
+
+msgid "Schedule"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:750
+
+msgid "Focus backup form"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:755
+
+msgid "Open setup guide"
+
+msgstr ""
+
+#. translators: 1: jobs table name, 2: logs table name.
+
+#: src/Admin/AdminPage.php:1038
+
+#, php-format
+
+msgid "Dedicated tables are installed: %1$s and %2$s."
+
+msgstr ""
+
+#. translators: 1: table name that exists, 2: expected jobs table, 3: expected logs table.
+
+#: src/Admin/AdminPage.php:1048
+
+#, php-format
+
+msgid "Partial dedicated tables detected (%1$s). Expected both %2$s and %3$s. Verify your database."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1056
+
+msgid "Custom tables are enabled, but dedicated tables were not found. Job data may still be stored in WordPress options until tables are created."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1059
+
+msgid "Job data is currently stored in WordPress options. Turn on the setting above to use dedicated tables when your site runs them."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1149
+
+msgid "Saving..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1150
+
+#: src/Admin/AjaxHandler.php:2965
+
+msgid "Settings saved successfully."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1151
+
+msgid "An error occurred."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1152
+
+#: templates/admin/dashboard.php:763
+
+msgid "Are you sure you want to delete this backup?"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1153
+
+msgid "Are you sure you want to stop this backup?"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1154
+
+msgid "You have unsaved changes. Are you sure you want to leave?"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1155
+
+msgid "Backup started successfully."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1156
+
+msgid "Backup stopped."
+
+msgstr ""
+
+#. translators: Guidance shown after the user cancels a running backup.
+
+#: src/Admin/AdminPage.php:1158
+
+msgid "Backup stopped. When you are ready, start a new backup or review Backup History below."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1159
+
+msgid "Log copied to clipboard."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1160
+
+msgid "No log lines to copy. Load a log or adjust your filters."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1161
+
+msgid "Could not copy to clipboard."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1162
+
+msgid "Copied!"
+
+msgstr ""
+
+#. translators: Label before the name of the selected performance preset (Settings).
+
+#: src/Admin/AdminPage.php:1164
+
+msgid "Currently using:"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1165
+
+msgid "Connection test successful."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1166
+
+msgid "Connection test failed."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1167
+
+#: templates/admin/dashboard.php:419
+
+msgid "Log:"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1168
+
+#: templates/admin/dashboard.php:974
+
+msgid "Loading log..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1169
+
+msgid "Loading backups..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1170
+
+msgid "Failed to load backups."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1171
+
+msgid "Failed to load backup history."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1172
+
+msgid "No log entries match the filter."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1173
+
+#: templates/admin/logs.php:59
+
+msgid "Select a log file to view"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1174
+
+msgid "Failed to load log."
+
+msgstr ""
+
+#. translators: Confirmation before deleting a backup log file from disk.
+
+#: src/Admin/AdminPage.php:1176
+
+msgid "Delete this log file from the server? This cannot be undone."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1177
+
+#: src/Admin/AjaxHandler.php:3739
+
+msgid "Log file deleted."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1178
+
+msgid "No log lines found for this backup."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1179
+
+msgid "Reload this page and try again if you were logged out during restore."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1180
+
+msgid "AJAX functionality not available."
+
+msgstr ""
+
+#. translators: Shown as an info toast when an AJAX request is still pending after 15 seconds.
+
+#: src/Admin/AdminPage.php:1182
+
+msgid "This is taking longer than usual. Please wait…"
+
+msgstr ""
+
+#. translators: Error when a fetch() request aborts due to timeout (Settings and other fetch helpers).
+
+#: src/Admin/AdminPage.php:1184
+
+msgid "Request timed out. Please try again."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1185
+
+msgid "Could not load table list."
+
+msgstr ""
+
+#. translators: Used for aria-label on table name chips (Settings → Database exclusions).
+
+#: src/Admin/AdminPage.php:1187
+
+msgid "Add to exclusions"
+
+msgstr ""
+
+#. translators: 1: number of names returned, 2: total tables in the database.
+
+#: src/Admin/AdminPage.php:1189
+
+#, php-format
+
+msgid "Listing shows %1$d of %2$d table names."
+
+msgstr ""
+
+#. translators: 1: initial line cap, 2: total filtered log lines.
+
+#: src/Admin/AdminPage.php:1191
+
+#, php-format
+
+msgid "Showing first %1$d of %2$d lines for performance. Use the button below to load the rest."
+
+msgstr ""
+
+#. translators: %d: number of log lines.
+
+#: src/Admin/AdminPage.php:1193
+
+#, php-format
+
+msgid "Show all %d lines"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1194
+
+msgid "Failed to refresh log list."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1195
+
+msgid "continuing"
+
+msgstr ""
+
+#. translators: Backup duration when under one second.
+
+#: src/Admin/AdminPage.php:1199
+
+msgid "<1s"
+
+msgstr ""
+
+#. translators: %d: number of seconds
+
+#: src/Admin/AdminPage.php:1201
+
+#, php-format
+
+msgid "%ds"
+
+msgstr ""
+
+#. translators: 1: minutes, 2: seconds
+
+#: src/Admin/AdminPage.php:1203
+
+#: templates/admin/partials/dashboard-history-ssr.php:37
+
+#, php-format
+
+msgid "%1$dm %2$ds"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1206
+
+msgid "Edit"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1207
+
+msgid "Delete"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1208
+
+#: templates/admin/dashboard.php:724
+
+#: templates/admin/dashboard.php:967
+
+#: templates/admin/partials/dashboard-history-ssr.php:165
+
+msgid "Download"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1209
+
+msgid "Restore"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1210
+
+msgid "Stop"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1211
+
+#: templates/admin/dashboard.php:131
+
+#: templates/admin/dashboard.php:711
+
+#: templates/admin/dashboard.php:776
+
+#: templates/admin/dashboard.php:806
+
+#: templates/admin/dashboard.php:929
+
+#: templates/admin/Advanced.php:139
+
+#: templates/admin/Advanced.php:192
+
+#: templates/admin/settings.php:353
+
+#: templates/admin/settings.php:1359
+
+#: templates/admin/settings.php:1379
+
+#: templates/admin/settings.php:1399
+
+#: templates/admin/storage.php:97
+
+#: templates/admin/storage.php:274
+
+msgid "Cancel"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1212
+
+#: templates/admin/dashboard.php:713
+
+#: templates/admin/dashboard.php:740
+
+#: templates/admin/dashboard.php:995
+
+#: templates/admin/partials/tab-navigation.php:56
+
+#: templates/admin/Advanced.php:184
+
+#: templates/admin/settings.php:296
+
+#: templates/admin/settings.php:1319
+
+#: templates/admin/settings.php:1339
+
+#: templates/admin/settings.php:1371
+
+#: templates/admin/settings.php:1391
+
+#: templates/admin/storage.php:120
+
+msgid "Close"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1213
+
+#: templates/admin/dashboard.php:439
+
+msgid "Continue"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1214
+
+#: src/Admin/AjaxHandler.php:1384
+
+msgid "Retry"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1215
+
+#: templates/admin/dashboard.php:443
+
+msgid "Retry (new backup)"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1216
+
+#: templates/admin/dashboard.php:922
+
+msgid "View Log"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1217
+
+#: templates/admin/dashboard.php:618
+
+#: templates/admin/logs.php:43
+
+#: templates/admin/settings.php:281
+
+msgid "Actions"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1218
+
+#: templates/admin/storage.php:280
+
+msgid "Test Connection"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1219
+
+msgid "Type:"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1220
+
+#: templates/admin/storage.php:259
+
+msgid "Path:"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1221
+
+msgid "Connected"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1222
+
+msgid "Unavailable"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1223
+
+msgid "Not tested"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1224
+
+#: templates/admin/partials/dashboard-history-ssr.php:92
+
+msgid "No files"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1225
+
+msgid "No files found in selected components"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1226
+
+msgid "Continue from checkpoint"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1227
+
+msgid "View"
+
+msgstr ""
+
+#. translators: %d: number of archive parts
+
+#: src/Admin/AdminPage.php:1229
+
+#, php-format
+
+msgid "Download All (%d parts)"
+
+msgstr ""
+
+#. translators: %d: part number
+
+#: src/Admin/AdminPage.php:1231
+
+#, php-format
+
+msgid "Download Part %d"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1232
+
+msgid "Part"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1235
+
+msgid "Upload ZIP file"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1236
+
+msgid "Restore from uploaded file"
+
+msgstr ""
+
+#. translators: shown after a restore archive is uploaded
+
+#: src/Admin/AdminPage.php:1238
+
+msgid "File uploaded. You can start restore."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1239
+
+msgid "Loading..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1240
+
+msgid "Preparing download…"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1243
+
+msgid "Restore is taking longer than expected. It may still be running."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1244
+
+msgid "Check your server error log or the JSON status file under wp-content/uploads/backupridge/ (restore-status-*.json)."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1245
+
+msgid "Completed with warnings"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1246
+
+#: templates/admin/dashboard.php:910
+
+msgid "Restore completed successfully"
+
+msgstr ""
+
+#. translators: Shown after restore when the user opted in to a pre-restore database export.
+
+#: src/Admin/AdminPage.php:1248
+
+msgid "A safety copy of your database was saved on the server as a SQL file in the BackupRidge folder. It does not appear in Backup History."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1251
+
+#: templates/admin/storage.php:46
+
+#: templates/admin/storage.php:118
+
+msgid "Add Storage Provider"
+
+msgstr ""
+
+#. translators: %s: provider display name (e.g. Amazon S3).
+
+#: src/Admin/AdminPage.php:1253
+
+#, php-format
+
+msgid "Configure %s"
+
+msgstr ""
+
+#. translators: %s: user-defined storage destination name.
+
+#: src/Admin/AdminPage.php:1255
+
+#, php-format
+
+msgid "Edit %s"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1256
+
+#: src/Admin/SettingsManager.php:961
+
+msgid "Select at least one storage destination for scheduled backups."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1259
+
+#: src/Admin/AdminPage.php:1334
+
+#: templates/admin/settings.php:255
+
+#: templates/admin/settings.php:895
+
+msgid "Dismiss"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1260
+
+msgid "Upload backup archive..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1263
+
+msgid "Initializing"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1264
+
+msgid "Backing up database"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1265
+
+msgid "Backing up files"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1266
+
+msgid "Creating archive"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1267
+
+msgid "Uploading"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1268
+
+msgid "Finalizing"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1269
+
+#: templates/admin/dashboard.php:501
+
+#: templates/admin/partials/dashboard-history-ssr.php:110
+
+msgid "Complete"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1272
+
+msgid "Completed"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1273
+
+msgid "Almost done"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1274
+
+#: templates/admin/dashboard.php:400
+
+#: templates/admin/settings.php:231
+
+msgid "Calculating..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1275
+
+msgid "Based on current speed; may vary."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1276
+
+msgid "ETA will appear once enough data is available."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1277
+
+msgid "Average speed since backup started."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1278
+
+msgid "Frequent resumptions are normal for large backups."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1279
+
+msgid "Backup complete."
+
+msgstr ""
+
+#. translators: 1: phase label, 2: percentage
+
+#: src/Admin/AdminPage.php:1281
+
+#, php-format
+
+msgid "%1$s, %2$d percent complete."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1284
+
+msgid "Session expired. Please log in again."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1285
+
+msgid "A backup is currently running. Leaving this page may interrupt monitoring."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1286
+
+msgid "Connection lost. Retrying…"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1287
+
+msgid "Connection problem. Retrying…"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1290
+
+msgid "Some selected backups could not be deleted."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1291
+
+msgid "Selected backups deleted."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1294
+
+msgid "(invalid time)"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1295
+
+msgid "(pending schedule)"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1296
+
+msgid "Not scheduled"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1297
+
+#: templates/admin/settings.php:233
+
+msgid "Disabled"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1298
+
+msgid "Successful"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1299
+
+msgid "1 archive"
+
+msgstr ""
+
+#. translators: %d: number of archives
+
+#: src/Admin/AdminPage.php:1301
+
+#, php-format
+
+msgid "%d archives"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1304
+
+msgid "Scanning for backups..."
+
+msgstr ""
+
+#. translators: 1: registered count, 2: skipped count
+
+#: src/Admin/AdminPage.php:1306
+
+#, php-format
+
+msgid "Scan complete. Registered %1$d, skipped %2$d."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1307
+
+msgid "Backup queued."
+
+msgstr ""
+
+#. translators: %d: queue position
+
+#: src/Admin/AdminPage.php:1309
+
+#, php-format
+
+msgid "Backup queued (position %d)."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1310
+
+msgid "Continue started"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1311
+
+msgid "Continue failed"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1312
+
+msgid "Retry started"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1313
+
+msgid "Retry failed"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1314
+
+msgid "Stop requested"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1315
+
+msgid "Stop failed"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1316
+
+msgid "Backup started"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1317
+
+msgid "Invalid form data."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1318
+
+#: src/Admin/AjaxHandler.php:539
+
+msgid "Please select at least one component to back up."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1319
+
+msgid "Starting..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1320
+
+msgid "None (store only)"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1321
+
+msgid "Fast"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1322
+
+msgid "Balanced"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1323
+
+msgid "High"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1324
+
+msgid "Maximum"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1325
+
+#: templates/admin/dashboard.php:141
+
+#: templates/admin/dashboard.php:253
+
+msgid "Start Backup"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1326
+
+msgid "Starting backup..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1327
+
+#: templates/admin/dashboard.php:262
+
+msgid "Backup in Progress"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1328
+
+#: templates/admin/dashboard.php:276
+
+msgid "Backup Complete"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1329
+
+#: templates/admin/dashboard.php:432
+
+msgid "Backup Failed"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1330
+
+#: templates/admin/dashboard.php:793
+
+msgid "Stop Backup"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1331
+
+msgid "Progress could not be saved; backup is still running. Status will update shortly."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1332
+
+msgid "Backup stopped by user"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1333
+
+msgid "Stopping..."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1337
+
+msgid "Download:"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1338
+
+msgid "Total:"
+
+msgstr ""
+
+#. translators: 1: first row number, 2: last row number, 3: total count
+
+#: src/Admin/AdminPage.php:1340
+
+#, php-format
+
+msgid "Showing %1$d–%2$d of %3$d backups"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1343
+
+msgid "Download is taking longer than usual. If nothing starts, try \"Download All Individually\"."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1344
+
+msgid "No files available to download."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1345
+
+msgid "All downloads started."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1348
+
+#: templates/admin/dashboard.php:562
+
+#: templates/admin/partials/dashboard-history-ssr.php:103
+
+#: templates/admin/settings.php:214
+
+msgid "Local"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1349
+
+#: templates/admin/storage.php:184
+
+msgid "FTP"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1350
+
+#: templates/admin/storage.php:188
+
+msgid "SFTP"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1351
+
+#: templates/admin/storage.php:176
+
+msgid "Amazon S3"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1352
+
+#: templates/admin/storage.php:180
+
+msgid "Cloudflare R2"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1353
+
+#: src/Admin/AjaxHandler.php:4760
+
+#: src/Storage/OAuthController.php:349
+
+#: src/Storage/OAuthController.php:366
+
+#: src/Storage/OAuthController.php:473
+
+#: src/Storage/OAuthController.php:490
+
+#: templates/admin/storage.php:153
+
+msgid "Google Drive"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1354
+
+#: src/Admin/AjaxHandler.php:4760
+
+#: src/Storage/OAuthController.php:354
+
+#: src/Storage/OAuthController.php:366
+
+#: src/Storage/OAuthController.php:478
+
+#: src/Storage/OAuthController.php:490
+
+#: templates/admin/storage.php:158
+
+msgid "Dropbox"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1355
+
+#: src/Admin/AjaxHandler.php:4760
+
+#: src/Storage/OAuthController.php:351
+
+#: src/Storage/OAuthController.php:366
+
+#: src/Storage/OAuthController.php:475
+
+#: src/Storage/OAuthController.php:490
+
+#: templates/admin/storage.php:163
+
+msgid "OneDrive"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1356
+
+#: templates/admin/storage.php:168
+
+msgid "Backblaze B2"
+
+msgstr ""
+
+#. translators: %d: full days overdue
+
+#: src/Admin/AdminPage.php:1360
+
+#, php-format
+
+msgid "Scheduled backup is overdue by %d days. WP-Cron requires site traffic to run. Consider setting up system cron for reliable backups."
+
+msgstr ""
+
+#. translators: %d: hours overdue
+
+#: src/Admin/AdminPage.php:1362
+
+#, php-format
+
+msgid "Scheduled backup is overdue by %d hours. WP-Cron requires site traffic to run. Consider setting up system cron for reliable backups."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1363
+
+msgid "Backup Overdue"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1364
+
+msgid "View WP-Cron setup instructions"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1367
+
+msgid "(just now)"
+
+msgstr ""
+
+#. translators: %d: minutes
+
+#: src/Admin/AdminPage.php:1369
+
+#, php-format
+
+msgid "(%dm ago)"
+
+msgstr ""
+
+#. translators: %d: hours
+
+#: src/Admin/AdminPage.php:1371
+
+#, php-format
+
+msgid "(%dh ago)"
+
+msgstr ""
+
+#. translators: %d: days
+
+#: src/Admin/AdminPage.php:1373
+
+#, php-format
+
+msgid "(%dd ago)"
+
+msgstr ""
+
+#. translators: %d: hours overdue
+
+#: src/Admin/AdminPage.php:1377
+
+#, php-format
+
+msgid "(overdue by %dh)"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1378
+
+msgid "(overdue)"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1379
+
+msgid "(in <1m)"
+
+msgstr ""
+
+#. translators: %d: minutes
+
+#: src/Admin/AdminPage.php:1381
+
+#, php-format
+
+msgid "(in %dm)"
+
+msgstr ""
+
+#. translators: %d: hours
+
+#: src/Admin/AdminPage.php:1383
+
+#, php-format
+
+msgid "(in %dh)"
+
+msgstr ""
+
+#. translators: %d: days
+
+#: src/Admin/AdminPage.php:1385
+
+#, php-format
+
+msgid "(in %dd)"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1388
+
+#: templates/admin/dashboard.php:150
+
+msgid "Scroll to backup progress"
+
+msgstr ""
+
+#. translators: %d: percentage — archive size as percent of original (uncompressed) size
+
+#: src/Admin/AdminPage.php:1390
+
+#, php-format
+
+msgid "Archive is %d%% of original size"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1393
+
+msgid "Activating license…"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1394
+
+msgid "Select a site to transfer the license from."
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1395
+
+#: templates/admin/Advanced.php:136
+
+msgid "Transfer and activate"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1396
+
+msgid "Deactivating…"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1397
+
+msgid "Transferring license…"
+
+msgstr ""
+
+#: src/Admin/AdminPage.php:1398
+
+msgid "Please enter a license key."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:214
+
+#: src/Admin/AjaxHandler.php:1462
+
+#: src/Admin/AjaxHandler.php:1650
+
+msgid "Invalid security token."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:220
+
+msgid "Unauthorized access."
+
+msgstr ""
+
+#. translators: %s: AJAX action name.
+
+#: src/Admin/AjaxHandler.php:269
+
+#, php-format
+
+msgid "JobQueueManager unavailable during %s. Scheduler bootstrap may have failed."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:273
+
+msgid "Backup queue service unavailable. Please reload and try again."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:320
+
+#: src/Admin/AjaxHandler.php:642
+
+#: src/Admin/AjaxHandler.php:1070
+
+#: src/Admin/AjaxHandler.php:1304
+
+#: src/Admin/AjaxHandler.php:1359
+
+#: src/Admin/AjaxHandler.php:2595
+
+#: src/Admin/AjaxHandler.php:2730
+
+#: src/Admin/AjaxHandler.php:2761
+
+#: src/Admin/AjaxHandler.php:2835
+
+#: src/Admin/AjaxHandler.php:3670
+
+msgid "Missing job_id parameter."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:329
+
+#: src/Admin/AjaxHandler.php:1083
+
+#: src/Admin/AjaxHandler.php:1310
+
+#: src/Admin/AjaxHandler.php:1365
+
+#: src/Admin/AjaxHandler.php:2624
+
+#: src/Admin/AjaxHandler.php:2767
+
+#: src/Restore/RestoreEngine.php:156
+
+#: src/Restore/RestoreEngine.php:158
+
+msgid "Job not found."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:516
+
+msgid "The storage provider type for this destination is not supported. Please remove it or reconfigure."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:560
+
+#: src/Admin/AjaxHandler.php:1395
+
+msgid "An identical backup is already running or queued."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:652
+
+msgid "Backup removed from queue."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:664
+
+msgid "Stopped by user."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:671
+
+#: src/Admin/AjaxHandler.php:680
+
+msgid "Backup stop requested."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1133
+
+#: src/Admin/AjaxHandler.php:3416
+
+#: src/Admin/AjaxHandler.php:3640
+
+#: src/Storage/StorageManager.php:109
+
+msgid "Provider not found."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1143
+
+msgid "Failed to delete file."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1165
+
+msgid "Backup deleted."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1167
+
+msgid "Backup deleted. Some remote files could not be removed:"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1268
+
+msgid "Status poll: triggered resumption attempt (next segment via self-call or cron)."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1277
+
+msgid "Status poll: running one segment in this request (cron/self-call may be unavailable)."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1316
+
+msgid "Only failed or aborted backups can be continued."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1322
+
+msgid "No checkpoint found; use Retry to start a new backup."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1370
+
+msgid "Only failed or aborted backups can be retried."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1465
+
+#: src/Admin/AjaxHandler.php:1548
+
+#: src/Admin/AjaxHandler.php:1654
+
+msgid "Unauthorized."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1474
+
+#: src/Admin/AjaxHandler.php:1555
+
+#: src/Admin/AjaxHandler.php:1661
+
+msgid "Missing job_id."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1479
+
+#: src/Admin/AjaxHandler.php:1561
+
+#: src/Admin/AjaxHandler.php:1692
+
+msgid "Job not found or not complete."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1491
+
+msgid "Archive not found."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1498
+
+msgid "Archive file not available."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1571
+
+msgid "No archives found for this backup."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1587
+
+msgid "No local archive files available for download."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1679
+
+msgid "Could not load file list. Please try again or check the backup."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1714
+
+msgid "Invalid configuration."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1887
+
+msgid "Missing or invalid chunk parameters."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1896
+
+msgid "No chunk file received."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1901
+
+#: src/Admin/AjaxHandler.php:1924
+
+msgid "Upload directory not configured."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:1906
+
+msgid "Invalid file type. Allowed: .zip, .tar, .tar.gz, .gz"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2028
+
+#: src/Admin/AjaxHandler.php:2569
+
+msgid "Imported backup"
+
+msgstr ""
+
+#. translators: %s: imported backup name
+
+#: src/Admin/AjaxHandler.php:2038
+
+#: src/Admin/AjaxHandler.php:2330
+
+#, php-format
+
+msgid "Imported: %s"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2110
+
+msgid "Backup directory not configured."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2130
+
+msgid "No backup datasets found."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2611
+
+#: src/Admin/AjaxHandler.php:2639
+
+msgid "Select at least one component to restore."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2628
+
+msgid "Backup is not complete. Only completed backups can be restored."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2648
+
+#: src/Restore/RestoreEngine.php:526
+
+msgid "Provider ID is required for restore from remote storage."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2652
+
+msgid "Upload path is required for restore from uploaded file."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2738
+
+msgid "Waiting for restore to start..."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2772
+
+#: src/Restore/RestoreEngine.php:162
+
+#: src/Restore/RestoreEngine.php:164
+
+msgid "Backup is not complete."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2782
+
+#: templates/admin/dashboard.php:213
+
+msgid "Local Storage"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2841
+
+msgid "No file uploaded. Use the field name restore_archive."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2847
+
+msgid "Upload directory not available."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2879
+
+msgid "Both old_url and new_url are required."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2886
+
+msgid "URLs are identical; no replacement needed."
+
+msgstr ""
+
+#. translators: %d: number of replacements
+
+#: src/Admin/AjaxHandler.php:2898
+
+#, php-format
+
+msgid "Search and replace completed: %d replacements."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2923
+
+#: src/Admin/AjaxHandler.php:3870
+
+#: src/Admin/AjaxHandler.php:3936
+
+#: src/Admin/SettingsManager.php:470
+
+msgid "Validation failed."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:2986
+
+msgid "Failed to reset settings."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3009
+
+msgid "Settings reset to defaults."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3030
+
+msgid "Invalid notification email."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3033
+
+msgid "BackupRidge test email"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3034
+
+msgid "This is a test email from BackupRidge notifications."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3037
+
+msgid "Failed to send test email."
+
+msgstr ""
+
+#. translators: %s: recipient email address.
+
+#: src/Admin/AjaxHandler.php:3043
+
+#, php-format
+
+msgid "Test email sent to %s."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3073
+
+msgid "Enter a valid HTTP or HTTPS webhook URL."
+
+msgstr ""
+
+#. translators: %s: Error message from HTTP client.
+
+#: src/Admin/AjaxHandler.php:3098
+
+#, php-format
+
+msgid "Webhook request failed: %s"
+
+msgstr ""
+
+#. translators: %d: HTTP status code.
+
+#: src/Admin/AjaxHandler.php:3111
+
+#, php-format
+
+msgid "Webhook endpoint returned HTTP %d."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3121
+
+msgid "Test webhook delivered successfully."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3141
+
+msgid "Path validation is unavailable."
+
+msgstr ""
+
+#. translators: %s: Resolved absolute filesystem path.
+
+#: src/Admin/AjaxHandler.php:3152
+
+#, php-format
+
+msgid "Path is valid and writable: %s"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3162
+
+msgid "Path validation failed."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3165
+
+msgid "That path is not valid."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3168
+
+msgid "Choose a directory under your WordPress installation, wp-content, or uploads."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3171
+
+msgid "The directory could not be created. Check permissions and parent folders."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3174
+
+msgid "That directory is not writable by the web server."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3177
+
+msgid "Could not determine a default backup location."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3304
+
+msgid "Preferences saved."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3375
+
+msgid "List preferences saved."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3387
+
+msgid "Onboarding dismissed."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3404
+
+msgid "Missing provider_id or provider_type parameter."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3422
+
+#: src/Admin/AjaxHandler.php:3486
+
+#: src/Storage/OAuthController.php:309
+
+#: src/Storage/OAuthController.php:414
+
+msgid "Invalid provider type."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3427
+
+msgid "Unsaved provider"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3479
+
+msgid "Missing required fields."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3516
+
+msgid "Only one remote storage destination is allowed with the current site configuration. Remove or edit an existing remote destination before adding another."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3530
+
+msgid "A storage destination with this name already exists."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3568
+
+msgid "Connection test failed. Fix the issue before saving."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3580
+
+msgid "Cannot change provider type when updating."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3615
+
+msgid "Storage provider saved"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3632
+
+msgid "Missing provider_id parameter."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3650
+
+msgid "Storage provider deleted"
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3675
+
+msgid "Invalid job_id parameter."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3728
+
+msgid "Invalid log file identifier."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3733
+
+msgid "Could not delete log file."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3757
+
+#: src/Admin/AjaxHandler.php:4033
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:85
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:179
+
+msgid "Scheduler not available."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3778
+
+msgid "Could not trigger WP-Cron. It may be disabled (DISABLE_WP_CRON) or the server could not reach itself (e.g. in Docker, the plugin will retry using port 80)."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3784
+
+msgid "WP-Cron was triggered. If a backup was overdue, it should run to completion. Refresh the dashboard to see status."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3803
+
+msgid "Cron API key regeneration is not available."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3812
+
+msgid "Cron API key regenerated. Update your crontab or external trigger with the new URL below."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3892
+
+#: src/Admin/AjaxHandler.php:3930
+
+#: src/Admin/AjaxHandler.php:3963
+
+#: src/Admin/AjaxHandler.php:3989
+
+#: src/Admin/AjaxHandler.php:4021
+
+msgid "Schedule ID required."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:3898
+
+#: src/Admin/AjaxHandler.php:3943
+
+#: src/Admin/AjaxHandler.php:3969
+
+#: src/Admin/AjaxHandler.php:3995
+
+msgid "Schedule not found."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4001
+
+msgid "Update failed."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4027
+
+msgid "Schedule not found or disabled."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4047
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:121
+
+msgid "Failed to start backup."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4050
+
+msgid "Backup started."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4140
+
+msgid "Not available in this build."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4145
+
+msgid "License manager is not available."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4199
+
+msgid "License key and source site are required."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4228
+
+msgid "Destination site URL is required."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4234
+
+msgid "No license key is stored on this site."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4259
+
+msgid "License deactivated on this site."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4266
+
+msgid "Invalid license action."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4286
+
+msgid "Could not read database tables."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4709
+
+msgid "E2E token injection is not enabled."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4717
+
+msgid "Invalid E2E secret."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4724
+
+msgid "Missing or invalid provider_type."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4730
+
+msgid "Missing refresh_token."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4811
+
+msgid "Invalid option name."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4851
+
+msgid "Invalid operation."
+
+msgstr ""
+
+#: src/Admin/AjaxHandler.php:4866
+
+msgid "E2E seed fixture not found."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:329
+
+#: templates/admin/settings.php:910
+
+msgid "Low RAM (2–4 GB)"
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:330
+
+msgid "For hosts with 2–4 GB total RAM: small file batches, time-slice handoffs, lower memory pressure (PHP + mysqldump + MySQL share RAM)."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:346
+
+#: templates/admin/settings.php:911
+
+msgid "Slow host"
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:347
+
+msgid "For constrained or slow I/O: longer segments (fewer resumptions) and fewer archive parts to reduce overhead."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:363
+
+#: templates/admin/settings.php:912
+
+msgid "IO-constrained (≤10 MB/s)"
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:364
+
+msgid "For very slow disks: prioritize fewer resumptions and fewer archive parts to maximize throughput."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:380
+
+#: templates/admin/settings.php:913
+
+msgid "Large site / unreliable cron"
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:381
+
+msgid "For 100k+ files or when WP-Cron is unreliable: longer segment interval, higher max resumption attempts. Use with system cron trigger if needed."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:397
+
+#: templates/admin/settings.php:914
+
+msgid "Default"
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:398
+
+msgid "Balanced for most shared and VPS hosting."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:402
+
+#: templates/admin/settings.php:915
+
+msgid "Fast host"
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:403
+
+msgid "For capable servers: larger chunks and buffers, higher compression, fewer checkpoints."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:495
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:230
+
+msgid "Archive max size must be at least 25 MB."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:519
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:129
+
+msgid "Invalid schedule frequency."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:529
+
+msgid "Invalid backup type. Must be files+db, files, or db."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:541
+
+msgid "Invalid schedule start time. Use HH:MM."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:561
+
+msgid "Invalid schedule timing mode."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:576
+
+msgid "Invalid day of week."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:586
+
+msgid "Invalid day of month."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:812
+
+msgid "Compression level must be between 0 and 9."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:881
+
+msgid "Invalid email address."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:889
+
+msgid "Invalid webhook URL. Must be a valid HTTP or HTTPS URL."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:905
+
+msgid "At least one backup component must be selected."
+
+msgstr ""
+
+#: src/Admin/SettingsManager.php:914
+
+msgid "Invalid or empty cron expression."
+
+msgstr ""
+
+#. translators: %s: Path to the backup temporary directory.
+
+#: src/Archive/ArchiveManager.php:151
+
+#, php-format
+
+msgid "No suitable archive handler available for format zip. WordPress includes PclZip by default; if this error appears, the backup temporary directory may not be writable (%s) or the WordPress installation may be incomplete."
+
+msgstr ""
+
+#: src/Archive/ArchiveManager.php:166
+
+msgid "No suitable archive handler available for format tar.gz. PharData extension required."
+
+msgstr ""
+
+#. translators: %s: Archive format
+
+#: src/Archive/ArchiveManager.php:173
+
+#, php-format
+
+msgid "Unsupported archive format: %s"
+
+msgstr ""
+
+#: src/Archive/ArchiveManager.php:400
+
+msgid "Failed to encode manifest JSON"
+
+msgstr ""
+
+#. translators: %s: Manifest file path
+
+#: src/Archive/ArchiveManager.php:410
+
+#, php-format
+
+msgid "Failed to write manifest file: %s"
+
+msgstr ""
+
+#. translators: %s: Binary path
+
+#: src/Archive/BinZipHandler.php:59
+
+#, php-format
+
+msgid "Zip binary is not executable: %s"
+
+msgstr ""
+
+#: src/Archive/BinZipHandler.php:95
+
+#: src/Archive/BinZipHandler.php:144
+
+#: src/Archive/PclZipHandler.php:99
+
+#: src/Archive/PclZipHandler.php:149
+
+#: src/Archive/TarGzHandler.php:111
+
+#: src/Archive/TarGzHandler.php:145
+
+#: src/Archive/ZipArchiveHandler.php:108
+
+#: src/Archive/ZipArchiveHandler.php:145
+
+msgid "Archive is not open"
+
+msgstr ""
+
+#. translators: %1$s: File path, %2$s: Error output
+
+#: src/Archive/BinZipHandler.php:125
+
+#, php-format
+
+msgid "Failed to add file to archive: %1$s. Error: %2$s"
+
+msgstr ""
+
+#. translators: %s: Error output
+
+#: src/Archive/BinZipHandler.php:171
+
+#, php-format
+
+msgid "Failed to add string to archive. Error: %s"
+
+msgstr ""
+
+#: src/Archive/PclZipHandler.php:58
+
+msgid "PclZip class not available. WordPress installation may be incomplete."
+
+msgstr ""
+
+#: src/Archive/PclZipHandler.php:66
+
+msgid "PclZip class not found after requiring WordPress file."
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#. translators: %s: File path
+
+#: src/Archive/PclZipHandler.php:131
+
+#: src/Archive/TarGzHandler.php:127
+
+#: src/Archive/ZipArchiveHandler.php:127
+
+#, php-format
+
+msgid "Failed to add file to archive: %s"
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#. translators: %s: Archive path
+
+#: src/Archive/PclZipHandler.php:173
+
+#: src/Archive/TarGzHandler.php:159
+
+#: src/Archive/ZipArchiveHandler.php:154
+
+#, php-format
+
+msgid "Failed to add string to archive: %s"
+
+msgstr ""
+
+#: src/Archive/TarGzHandler.php:63
+
+msgid "PharData class not available. PHP Phar extension required for TAR.GZ support."
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#: src/Archive/TarGzHandler.php:93
+
+#, php-format
+
+msgid "Failed to open TAR archive: %s"
+
+msgstr ""
+
+#: src/Archive/TarGzHandler.php:192
+
+msgid "Failed to move compressed TAR archive to final path."
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#: src/Archive/TarGzHandler.php:204
+
+#, php-format
+
+msgid "Failed to compress TAR archive: %s"
+
+msgstr ""
+
+#: src/Archive/TarGzHandler.php:355
+
+msgid "Failed to move compressed TAR part to final path."
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#: src/Archive/TarGzHandler.php:390
+
+#, php-format
+
+msgid "Failed to open TAR archive part: %s"
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#: src/Archive/ZipArchiveHandler.php:90
+
+#, php-format
+
+msgid "Failed to open ZIP archive: %s"
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#: src/Archive/ZipArchiveHandler.php:178
+
+#: src/Archive/ZipArchiveHandler.php:220
+
+#, php-format
+
+msgid "Failed to close ZIP archive: %s"
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#: src/Archive/ZipArchiveHandler.php:245
+
+#, php-format
+
+msgid "Failed to open ZIP archive part: %s"
+
+msgstr ""
+
+#. translators: %s: Error message
+
+#: src/Archive/ZipArchiveHandler.php:268
+
+#: src/Archive/ZipArchiveHandler.php:354
+
+#, php-format
+
+msgid "Failed to reopen ZIP archive for append: %s"
+
+msgstr ""
+
+#. translators: %s: Part file path
+
+#: src/Archive/ZipArchiveHandler.php:340
+
+#, php-format
+
+msgid "Archive part file missing; cannot resume: %s"
+
+msgstr ""
+
+#. translators: %s: Directory path
+
+#: src/Core/BackupEngine.php:273
+
+#: src/Core/BackupEngine.php:285
+
+#, php-format
+
+msgid "Failed to create temporary directory: %s"
+
+msgstr ""
+
+#. translators: 1: component name, 2: path, 3: reason (e.g. Permission denied)
+
+#: src/Core/BackupEngine.php:543
+
+#, php-format
+
+msgid "Size estimation skipped for %1$s — %3$s (path: %2$s). Progress bar may be approximate."
+
+msgstr ""
+
+#. translators: 1: component name, 2: error message
+
+#: src/Core/BackupEngine.php:553
+
+#, php-format
+
+msgid "Size estimation skipped for %1$s (%2$s). Progress bar may be approximate."
+
+msgstr ""
+
+#: src/Core/BackupEngine.php:875
+
+#: src/Utils/ShutdownHandler.php:66
+
+msgid "Backup ran out of memory. Try reducing the file batch size in Settings (Resumption & Reliability) or excluding large files."
+
+msgstr ""
+
+#: src/Core/BackupEngine.php:1068
+
+msgid "Archive part transfer or verification failed; resumption scheduled."
+
+msgstr ""
+
+#. translators: 1: number of archive parts with checksums, 2: total parts
+
+#: src/Core/BackupEngine.php:1307
+
+#, php-format
+
+msgid "Finalize: checksums computed for %1$d of %2$d parts (time budget reached)."
+
+msgstr ""
+
+#. translators: %s: site name
+
+#: src/Core/BackupEngine.php:1333
+
+#, php-format
+
+msgid "[%s] Backup Complete"
+
+msgstr ""
+
+#. translators: %s: site name
+
+#: src/Core/BackupEngine.php:1363
+
+#, php-format
+
+msgid "[%s] Backup Failed"
+
+msgstr ""
+
+#. translators: 1: status, 2: job ID, 3: duration in seconds, 4: formatted size
+
+#: src/Core/BackupEngine.php:1392
+
+#, php-format
+
+msgid ""
+
+"Backup Status: %1$s\n"
+
+"Job ID: %2$s\n"
+
+"Duration: %3$d seconds\n"
+
+"Total Size: %4$s\n"
+
+""
+
+msgstr ""
+
+#: src/Core/FilenameTemplate.php:130
+
+msgid "Template must include {id} or {datetime} to ensure unique filenames."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:153
+
+msgid "Every minute"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:157
+
+msgid "Every 2 minutes"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:161
+
+#: templates/admin/settings.php:92
+
+msgid "Every hour"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:165
+
+#: templates/admin/settings.php:93
+
+#: templates/admin/settings.php:311
+
+msgid "Every 2 hours"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:169
+
+#: templates/admin/settings.php:94
+
+#: templates/admin/settings.php:312
+
+msgid "Every 4 hours"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:173
+
+#: templates/admin/settings.php:95
+
+msgid "Every 6 hours"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:177
+
+#: templates/admin/settings.php:96
+
+msgid "Every 8 hours"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:181
+
+#: templates/admin/settings.php:97
+
+#: templates/admin/settings.php:313
+
+msgid "Every 12 hours"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:185
+
+#: templates/admin/settings.php:98
+
+#: templates/admin/settings.php:308
+
+msgid "Daily"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:189
+
+#: templates/admin/settings.php:99
+
+#: templates/admin/settings.php:309
+
+msgid "Weekly"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:193
+
+#: templates/admin/settings.php:100
+
+msgid "Fortnightly"
+
+msgstr ""
+
+#: src/Core/Scheduler.php:197
+
+#: templates/admin/settings.php:101
+
+msgid "Monthly"
+
+msgstr ""
+
+#. translators: %d: seconds since last update
+
+#: src/Core/Scheduler.php:561
+
+#, php-format
+
+msgid "Backup job appears stuck (no activity for %d seconds)."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:583
+
+msgid "Job made no progress after recovery attempt. Marking as failed."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:588
+
+msgid "Job made no progress after recovery attempt."
+
+msgstr ""
+
+#. translators: %d: resumption attempt number
+
+#: src/Core/Scheduler.php:613
+
+#, php-format
+
+msgid "Scheduling resumption attempt #%d."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:712
+
+msgid "Watchdog: progress detected; retry count reset."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:716
+
+msgid "Process terminated or timed out (watchdog)."
+
+msgstr ""
+
+#. translators: 1: retry number, 2: max retries
+
+#: src/Core/Scheduler.php:755
+
+#, php-format
+
+msgid "Watchdog: rescheduling resumption (attempt %1$d of %2$d; self-call or cron may have failed)."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:1489
+
+msgid "WP-Cron is disabled. Use system cron to trigger wp-cron.php for scheduled backups."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:1494
+
+msgid "Scheduled backups are enabled but the main backup event is not scheduled."
+
+msgstr ""
+
+#: src/Core/Scheduler.php:1499
+
+msgid "Next scheduled backup is overdue. WP-Cron runs on page load; ensure traffic or use system cron."
+
+msgstr ""
+
+#. translators: %s: formatted size
+
+#: src/Files/FileBackup.php:254
+
+#, php-format
+
+msgid "Archive part exceeded max size on resume; split to next part (size was %s)."
+
+msgstr ""
+
+#: src/Files/FileBackup.php:377
+
+msgid "Approaching time limit during scan; stopping and scheduling resumption."
+
+msgstr ""
+
+#. translators: %d: number of consecutive runs
+
+#: src/Files/FileBackup.php:423
+
+#, php-format
+
+msgid "Backup checkpoint unchanged for %d consecutive runs; possible stall."
+
+msgstr ""
+
+#: src/Files/FileBackup.php:512
+
+#: src/Files/FileBackup.php:569
+
+msgid "Approaching time limit; stopping and scheduling resumption."
+
+msgstr ""
+
+#: src/Files/FileBackup.php:529
+
+msgid "Memory limit approaching; stopping and scheduling resumption."
+
+msgstr ""
+
+#: src/Advanced/Cron/SystemCronManager.php:80
+
+msgid "WP-Cron has not run recently. System cron may not be configured."
+
+msgstr ""
+
+#: src/Advanced/Cron/SystemCronManager.php:93
+
+msgid "System cron appears to be triggering WP-Cron."
+
+msgstr ""
+
+#. translators: %d: seconds since last run
+
+#: src/Advanced/Cron/SystemCronManager.php:96
+
+#, php-format
+
+msgid "WP-Cron last ran %d seconds ago. System cron may not be configured or may be running less often than expected."
+
+msgstr ""
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:46
+
+msgid "Run a backup (optionally for a Advanced schedule)."
+
+msgstr ""
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:51
+
+msgid "Schedule ID to run (Advanced). If omitted, runs the main scheduled backup."
+
+msgstr ""
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:61
+
+msgid "List all Advanced backup schedules."
+
+msgstr ""
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:68
+
+msgid "Run all Advanced schedules that are due now."
+
+msgstr ""
+
+#. translators: %s: schedule ID
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:96
+
+#, php-format
+
+msgid "Schedule not found or disabled: %s"
+
+msgstr ""
+
+#. translators: %s: job ID
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:126
+
+#, php-format
+
+msgid "Backup started: %s"
+
+msgstr ""
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:145
+
+msgid "No schedules found."
+
+msgstr ""
+
+#. translators: 1: schedule ID, 2: job ID
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:206
+
+#, php-format
+
+msgid "Started schedule %1$s → job %2$s"
+
+msgstr ""
+
+#. translators: %d: number of schedules run
+
+#: src/Advanced/Cron/WpCliScheduleCommand.php:216
+
+#, php-format
+
+msgid "%d schedule run."
+
+msgid_plural "%d schedules run."
+
+msgstr[0] ""
+
+msgstr[1] ""
+
+#: src/Advanced/License/LicenseManager.php:132
+
+#: src/Advanced/License/LicenseManager.php:174
+
+#: src/Advanced/License/LicenseManager.php:250
+
+#: src/Advanced/License/LicenseManager.php:283
+
+msgid "License key is required."
+
+msgstr ""
+
+#: src/Advanced/License/LicenseManager.php:135
+
+msgid "License could not be validated."
+
+msgstr ""
+
+#: src/Advanced/License/LicenseManager.php:178
+
+#: src/Advanced/License/LicenseManager.php:212
+
+msgid "License could not be activated."
+
+msgstr ""
+
+#: src/Advanced/License/LicenseManager.php:211
+
+msgid "License activated successfully."
+
+msgstr ""
+
+#: src/Advanced/License/LicenseManager.php:256
+
+msgid "Could not retrieve license details."
+
+msgstr ""
+
+#: src/Advanced/License/LicenseManager.php:292
+
+#: src/Advanced/License/RemoteLicenseConnector.php:439
+
+msgid "License transfer failed."
+
+msgstr ""
+
+#: src/Advanced/License/RemoteLicenseConnector.php:351
+
+msgid "License details could not be retrieved."
+
+msgstr ""
+
+#: src/Advanced/License/RemoteLicenseConnector.php:409
+
+msgid "Network error during transfer."
+
+msgstr ""
+
+#: src/Advanced/License/RemoteLicenseConnector.php:418
+
+msgid "Transfer failed."
+
+msgstr ""
+
+#: src/Advanced/License/RemoteLicenseConnector.php:426
+
+msgid "Invalid response from server."
+
+msgstr ""
+
+#: src/Advanced/License/RemoteLicenseConnector.php:438
+
+msgid "License transferred successfully."
+
+msgstr ""
+
+#. translators: %d: max number of schedules
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:101
+
+#, php-format
+
+msgid "Maximum number of schedules (%d) reached."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:108
+
+msgid "Schedule name is required."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:111
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:119
+
+msgid "Schedule name must be 100 characters or less."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:116
+
+msgid "Schedule name cannot be empty."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:126
+
+msgid "Frequency is required."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:134
+
+msgid "A valid 5-field cron expression is required when frequency is custom."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:142
+
+msgid "Invalid cron expression. Use 5 fields: minute hour day month weekday."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:150
+
+msgid "Time of day must be HH:MM (00:00 to 23:59)."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:160
+
+msgid "Day of week must be 0 (Sunday) through 6 (Saturday)."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:168
+
+msgid "Backup type is required."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:171
+
+msgid "Backup type must be files+db, files, or db."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:178
+
+msgid "At least one storage destination is required."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:187
+
+msgid "Retention count must be between 1 and 100."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:215
+
+msgid "Invalid settings override."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:223
+
+msgid "Archive format must be zip or tar.gz."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:237
+
+msgid "Exclude files larger than must be 0 or greater."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:252
+
+msgid "Invalid exclusion pattern."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:266
+
+msgid "Invalid database table name in exclusions."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:273
+
+msgid "Incremental backup is not available."
+
+msgstr ""
+
+#: src/Advanced/Scheduling/ScheduleValidator.php:279
+
+msgid "Encryption is not available."
+
+msgstr ""
+
+#: src/Advanced/Verification/IntegrityChecker.php:79
+
+msgid "No checksums stored for this job."
+
+msgstr ""
+
+#. translators: %s: file path
+
+#: src/Advanced/Verification/IntegrityChecker.php:84
+
+#, php-format
+
+msgid "File missing: %s"
+
+msgstr ""
+
+#. translators: %s: file path
+
+#: src/Advanced/Verification/IntegrityChecker.php:89
+
+#, php-format
+
+msgid "Checksum mismatch: %s"
+
+msgstr ""
+
+#. translators: %s: file path
+
+#: src/Restore/ArchiveExtractor.php:88
+
+#, php-format
+
+msgid "Archive not readable: %s"
+
+msgstr ""
+
+#. translators: %s: file path
+
+#: src/Restore/ArchiveExtractor.php:116
+
+#, php-format
+
+msgid "Failed to open archive: %s"
+
+msgstr ""
+
+#. translators: %s: directory path
+
+#: src/Restore/ArchiveExtractor.php:172
+
+#, php-format
+
+msgid "Failed to create directory: %s"
+
+msgstr ""
+
+#. translators: %s: file path
+
+#: src/Restore/ArchiveExtractor.php:196
+
+#, php-format
+
+msgid "Failed to write extracted file: %s"
+
+msgstr ""
+
+#. translators: %s: file path
+
+#: src/Restore/ArchiveExtractor.php:556
+
+#, php-format
+
+msgid "Failed to open bundle archive: %s"
+
+msgstr ""
+
+#. translators: %s: file path
+
+#: src/Restore/ArchiveExtractor.php:584
+
+#, php-format
+
+msgid "Failed to extract bundle entry: %s"
+
+msgstr ""
+
+#. translators: %s: entry name
+
+#: src/Restore/ArchiveExtractor.php:628
+
+#, php-format
+
+msgid "Failed to read archive entry: %s"
+
+msgstr ""
+
+#: src/Restore/RemoteArchiveDownloader.php:78
+
+msgid "No remote archive paths found for this backup and storage."
+
+msgstr ""
+
+#: src/Restore/RemoteArchiveDownloader.php:94
+
+msgid "Storage provider not found."
+
+msgstr ""
+
+#. translators: %s: remote path or filename
+
+#: src/Restore/RemoteArchiveDownloader.php:127
+
+#, php-format
+
+msgid "Failed to download archive: %s"
+
+msgstr ""
+
+#: src/Restore/RemoteArchiveDownloader.php:139
+
+msgid "Downloaded file is not readable for checksum verification."
+
+msgstr ""
+
+#. translators: %s: filename
+
+#: src/Restore/RemoteArchiveDownloader.php:148
+
+#, php-format
+
+msgid "Checksum verification failed for downloaded file: %s"
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:147
+
+msgid "Creating a safety copy of your database before restore…"
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:148
+
+msgid "Preparing restore…"
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:199
+
+msgid "Pre-restore database snapshot and restore audit context saved."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:201
+
+msgid "Restore audit context saved (no pre-restore database snapshot)."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:204
+
+msgid "Extracting files..."
+
+msgstr ""
+
+#. translators: %d: approximate progress within the unpack step (0–100).
+
+#: src/Restore/RestoreEngine.php:251
+
+#, php-format
+
+msgid "Unpacking your backup files. Please wait—this can take a while. The screen may not update for a bit. (%d%% of this step.)"
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:265
+
+#: src/Restore/RestoreEngine.php:1050
+
+msgid "Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen—please wait and keep this tab open."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:275
+
+msgid "No database SQL file found in the backup archive."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:280
+
+msgid "Database SQL file in the backup archive is empty."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:288
+
+msgid "Checking for URL changes..."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:295
+
+msgid "Restore complete."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:475
+
+msgid "Restore started."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:529
+
+msgid "Remote download is not available."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:531
+
+msgid "Downloading archives from remote storage..."
+
+msgstr ""
+
+#. translators: 1: current file number, 2: total file count
+
+#: src/Restore/RestoreEngine.php:542
+
+#, php-format
+
+msgid "Downloading file %1$d of %2$d..."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:554
+
+msgid "Uploaded archive path is missing or not readable."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:556
+
+msgid "Validating uploaded archive..."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:586
+
+msgid "Local archives not found. This backup is available on remote storage. Use the restore modal to select a remote source."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:588
+
+msgid "Local archives were deleted and no remote copies are available. You can restore from an uploaded ZIP file."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:980
+
+msgid "Restore verification: no posts were found in the database."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:985
+
+msgid "Restore verification: site title (blogname) is empty."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:993
+
+msgid "Restore verification: no active plugins are reported."
+
+msgstr ""
+
+#. translators: %s: comma-separated table prefix fragments detected on core-like tables.
+
+#: src/Restore/RestoreEngine.php:1029
+
+#, php-format
+
+msgid "Restore verification: tables use a different prefix than the current site (%s). The database may still be mapped to the wrong tables."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:1047
+
+msgid "Finishing your database update. Almost done—please keep this window open."
+
+msgstr ""
+
+#. translators: %d: approximate progress within the database step (1–99).
+
+#: src/Restore/RestoreEngine.php:1062
+
+#, php-format
+
+msgid "Applying your site database from the backup. This often takes several minutes on larger sites. The page may look frozen—please wait and keep this tab open. (%d%% of this step.)"
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:1129
+
+msgid "Database connection not available."
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:1239
+
+msgid "Unknown SQL error."
+
+msgstr ""
+
+#. translators: 1: number of errors, 2: first error message
+
+#: src/Restore/RestoreEngine.php:1276
+
+#, php-format
+
+msgid "Database import completed with %1$d SQL error(s). First error: %2$s"
+
+msgstr ""
+
+#: src/Restore/RestoreEngine.php:1746
+
+msgid "URL search-and-replace skipped: URLs unchanged."
+
+msgstr ""
+
+#. translators: 1: number of URL pairs, 2: total replacements
+
+#: src/Restore/RestoreEngine.php:1762
+
+#, php-format
+
+msgid "URL search-and-replace completed: %1$d pair(s), %2$d replacements."
+
+msgstr ""
+
+#: src/Restore/SqlStatementReader.php:63
+
+msgid "SQL file is missing or not readable."
+
+msgstr ""
+
+#: src/Restore/SqlStatementReader.php:72
+
+msgid "Could not open SQL file for reading."
+
+msgstr ""
+
+#: src/Restore/SqlStatementReader.php:104
+
+msgid "SQL restore input buffer exceeded a safety limit."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:96
+
+msgid "Invalid upload or file not received."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:103
+
+msgid "Only ZIP and TAR archive files are allowed."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:111
+
+msgid "Invalid file type. Please upload a ZIP or TAR archive."
+
+msgstr ""
+
+#. translators: 1: file size, 2: max allowed size
+
+#: src/Restore/UploadedArchiveHandler.php:120
+
+#, php-format
+
+msgid "File too large (%1$s). Maximum allowed: %2$s."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:148
+
+msgid "Failed to save uploaded file."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:156
+
+msgid "Uploaded file is not a valid archive or is corrupted."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:224
+
+msgid "File exceeds maximum allowed size."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:226
+
+msgid "File was only partially uploaded."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:228
+
+msgid "No file was uploaded."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:230
+
+msgid "Server is missing a temporary folder."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:232
+
+msgid "Failed to write file to disk."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:234
+
+msgid "A server extension stopped the upload."
+
+msgstr ""
+
+#: src/Restore/UploadedArchiveHandler.php:236
+
+msgid "Unknown upload error."
+
+msgstr ""
+
+#. translators: %s: field name
+
+#: src/Storage/AbstractProvider.php:147
+
+#, php-format
+
+msgid "Missing required configuration field: %s"
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:293
+
+#: src/Storage/OAuthController.php:398
+
+msgid "Missing state or code."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:299
+
+#: src/Storage/OAuthController.php:404
+
+msgid "Invalid or expired state."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:315
+
+msgid "Missing pending OAuth data."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:326
+
+msgid "Failed to obtain tokens."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:360
+
+#: src/Storage/OAuthController.php:484
+
+msgid "Authorization successful."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:382
+
+#: src/Storage/OAuthController.php:506
+
+msgid "Authorization successful. Name this provider and save."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:419
+
+msgid "Remote auth not configured."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:441
+
+msgid "Could not reach auth server."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:446
+
+msgid "Auth server returned an error."
+
+msgstr ""
+
+#: src/Storage/OAuthController.php:450
+
+msgid "Invalid response from auth server."
+
+msgstr ""
+
+#: src/Storage/Providers/SftpProvider.php:255
+
+msgid "SFTP provider requires either password or private_key"
+
+msgstr ""
+
+#: src/Storage/StorageManager.php:118
+
+msgid "Provider is disabled."
+
+msgstr ""
+
+#: src/Storage/StorageManager.php:136
+
+msgid "Upload complete."
+
+msgstr ""
+
+#: src/Storage/StorageManager.php:190
+
+msgid "Connection failed. Please check your credentials and settings."
+
+msgstr ""
+
+#: src/Storage/StorageManager.php:208
+
+msgid "Connection succeeded but file upload test failed."
+
+msgstr ""
+
+#: src/Storage/StorageManager.php:230
+
+msgid "Upload succeeded but file listing returned no objects. For S3/MinIO, ensure the bucket policy or IAM user allows s3:ListBucket (list objects) on the bucket or prefix, not only s3:PutObject."
+
+msgstr ""
+
+#: src/Storage/StorageManager.php:231
+
+msgid "Upload succeeded but file listing verification failed. The uploaded test file was not found in the listing (path or prefix may differ)."
+
+msgstr ""
+
+#: src/Storage/StorageManager.php:240
+
+msgid "Connection test passed successfully."
+
+msgstr ""
+
+#: src/Utils/HostCapabilityDetector.php:271
+
+msgid "0 (no limit)"
+
+msgstr ""
+
+#. translators: 1: option name, 2: number of attempts
+
+#: src/Utils/OptionPersistence.php:112
+
+#, php-format
+
+msgid "Failed to persist option %1$s after %2$d attempts."
+
+msgstr ""
+
+#. translators: 1: resumption number. Extended at max attempts so backup can continue.
+
+#: src/Utils/ResumptionManager.php:288
+
+#, php-format
+
+msgid "Resumption #%1$d extended (at max attempts). Continuing immediately (self-call; WP-Cron fallback if needed)."
+
+msgstr ""
+
+#. translators: 1: resumption number.
+
+#: src/Utils/ResumptionManager.php:294
+
+#, php-format
+
+msgid "Resumption #%1$d scheduled. Continuing immediately (self-call; WP-Cron fallback if needed)."
+
+msgstr ""
+
+#. translators: 1: error message. Next segment will rely on WP-Cron.
+
+#: src/Utils/ResumptionManager.php:361
+
+#, php-format
+
+msgid "Self-call failed (next segment will rely on WP-Cron): %1$s"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:22
+
+#: templates/admin/logs.php:12
+
+#: templates/admin/Advanced.php:22
+
+#: templates/admin/settings.php:12
+
+#: templates/admin/storage.php:12
+
+msgid "Skip to content"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:40
+
+msgid "Loading dashboard"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:45
+
+msgid "Loading dashboard…"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:70
+
+msgid "Welcome to BackupRidge!"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:71
+
+#: templates/admin/dashboard.php:580
+
+#: templates/admin/dashboard.php:659
+
+msgid "Create your first backup to start protecting your site."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:72
+
+msgid "Open setup guide →"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:74
+
+msgid "Dismiss welcome"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:83
+
+msgid "No backup has been created yet."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:84
+
+msgid "Create your first backup now to protect your site."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:85
+
+msgid "Start Backup →"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:93
+
+msgid "Last Backup:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:95
+
+msgid "(relative time updates with JavaScript)"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:97
+
+#: templates/admin/Advanced.php:96
+
+msgid "Status:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:100
+
+msgid "Size:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:107
+
+msgid "Next:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:108
+
+msgid "Schedule depends on WP-Cron. On low-traffic sites, configure system cron for reliability."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:108
+
+msgid "Learn about WP-Cron reliability and system cron setup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:122
+
+msgid "Backup in progress"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:148
+
+msgid "A backup is currently in progress. Please wait for it to complete before starting a new backup."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:158
+
+msgid "What to back up:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:160
+
+#: templates/admin/dashboard.php:766
+
+msgid "Select all"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:161
+
+#: templates/admin/settings.php:202
+
+msgid "Database only"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:162
+
+#: templates/admin/settings.php:198
+
+#: templates/admin/settings.php:325
+
+msgid "Files only"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:166
+
+msgid "Essential"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:167
+
+msgid "Most sites need these on every backup."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:169
+
+msgid "All WordPress database tables (posts, users, settings, and plugin data)."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:171
+
+#: templates/admin/dashboard.php:362
+
+#: templates/admin/dashboard.php:530
+
+#: templates/admin/dashboard.php:857
+
+#: templates/admin/dashboard.php:901
+
+#: templates/admin/partials/dashboard-history-ssr.php:45
+
+#: templates/admin/settings.php:509
+
+#: templates/admin/settings.php:783
+
+msgid "Database"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:173
+
+msgid "Installed themes under wp-content/themes."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:175
+
+#: templates/admin/dashboard.php:534
+
+#: templates/admin/dashboard.php:858
+
+#: templates/admin/partials/dashboard-history-ssr.php:46
+
+#: templates/admin/settings.php:485
+
+msgid "Themes"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:177
+
+msgid "Regular plugins under wp-content/plugins (not must-use plugins)."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:179
+
+#: templates/admin/dashboard.php:538
+
+#: templates/admin/dashboard.php:859
+
+#: templates/admin/partials/dashboard-history-ssr.php:47
+
+#: templates/admin/settings.php:489
+
+msgid "Plugins"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:181
+
+msgid "Media library and uploads under wp-content/uploads."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:183
+
+#: templates/admin/dashboard.php:546
+
+#: templates/admin/dashboard.php:861
+
+#: templates/admin/partials/dashboard-history-ssr.php:49
+
+#: templates/admin/settings.php:497
+
+msgid "Uploads"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:188
+
+msgid "Additional"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:189
+
+msgid "Optional paths for a fuller site copy. Hover a label for details."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:191
+
+msgid "Must-use plugins under wp-content/mu-plugins (always loaded; not listed in the Plugins screen)."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:193
+
+#: templates/admin/dashboard.php:542
+
+#: templates/admin/dashboard.php:860
+
+#: templates/admin/partials/dashboard-history-ssr.php:48
+
+#: templates/admin/settings.php:493
+
+msgid "Must-Use Plugins"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:195
+
+msgid "Other files under wp-content not covered above (caches, vendor folders, custom directories, languages, etc.)."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:197
+
+#: templates/admin/dashboard.php:862
+
+#: templates/admin/partials/dashboard-history-ssr.php:50
+
+#: templates/admin/settings.php:501
+
+msgid "Other wp-content"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:199
+
+msgid "WordPress root, wp-admin, and wp-includes. May duplicate code you can re-download; include if you want a full tree for restore."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:201
+
+#: templates/admin/dashboard.php:863
+
+#: templates/admin/partials/dashboard-history-ssr.php:51
+
+#: templates/admin/settings.php:505
+
+msgid "WordPress core"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:209
+
+msgid "Where to store:"
+
+msgstr ""
+
+#. translators: %s: URL to the Remote Storage admin screen.
+
+#: templates/admin/dashboard.php:222
+
+#, php-format
+
+msgid "Add remote storage in Settings → <a class=\"backupridge-dashboard-storage-help-link\" href=\"%s\">Remote Storage</a>."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:238
+
+msgid "Note (optional):"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:246
+
+msgid "e.g., Before plugin update"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:270
+
+msgid "Estimated total size of the selected components (database and files) before compression, based on what was scanned."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:271
+
+msgid "Size of the generated backup archive on disk (single file or combined size of split parts), after compression."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:281
+
+msgid "Original size:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:295
+
+msgid "Archive size:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:308
+
+msgid "Compression:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:312
+
+msgid "Files Processed:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:316
+
+msgid "Duration:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:320
+
+msgid "Archive Parts:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:328
+
+msgid "Based on estimated workload per phase."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:328
+
+msgid "Overall"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:337
+
+msgid "Phases"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:361
+
+msgid "Setup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:363
+
+msgid "Files"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:364
+
+#: templates/admin/settings.php:583
+
+msgid "Archive"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:365
+
+#: templates/admin/dashboard.php:712
+
+#: templates/admin/settings.php:1052
+
+msgid "Upload"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:366
+
+#: templates/admin/dashboard.php:1113
+
+msgid "Finish"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:373
+
+msgid "Phase:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:374
+
+msgid "Initializing..."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:377
+
+msgid "Current:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:381
+
+msgid "Total files across all components in this backup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:381
+
+msgid "Files:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:385
+
+msgid "Total data across all components"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:385
+
+msgid "Data (total):"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:391
+
+msgid "Speed:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:395
+
+msgid "Elapsed:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:399
+
+msgid "ETA:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:403
+
+msgid "Resumptions:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:411
+
+msgid "Paused between resumptions — progress will update when the next segment runs."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:420
+
+msgid "Log view mode"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:421
+
+msgid "Simple"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:422
+
+msgid "Technical"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:437
+
+msgid "Resume this backup from last checkpoint (same job)."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:441
+
+msgid "Start a new backup with same options."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:447
+
+msgid "View Full Log"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:456
+
+#: templates/admin/dashboard.php:810
+
+msgid "Cancel Backup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:459
+
+msgid "View Full Log →"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:468
+
+msgid "Backup History"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:470
+
+msgid "Backup history actions"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:471
+
+msgid "Import, discover, and filter"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:474
+
+#: templates/admin/dashboard.php:689
+
+msgid "Import Backup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:478
+
+msgid "Discover local backups"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:482
+
+msgid "Filter"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:483
+
+msgid "Active filters"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:488
+
+msgid "Quick Restore"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:497
+
+#: templates/admin/dashboard.php:615
+
+#: templates/admin/settings.php:280
+
+msgid "Status"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:505
+
+#: templates/admin/partials/dashboard-history-ssr.php:112
+
+msgid "Running"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:509
+
+#: templates/admin/partials/dashboard-history-ssr.php:114
+
+msgid "Failed"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:513
+
+#: templates/admin/partials/dashboard-history-ssr.php:116
+
+msgid "Stopped"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:518
+
+msgid "Date Range"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:520
+
+msgid "From date"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:521
+
+msgid "to"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:522
+
+msgid "To date"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:526
+
+#: templates/admin/dashboard.php:604
+
+#: templates/admin/settings.php:331
+
+msgid "Components"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:550
+
+msgid "Other"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:554
+
+msgid "Core"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:559
+
+#: templates/admin/dashboard.php:613
+
+#: templates/admin/settings.php:337
+
+msgid "Storage"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:561
+
+msgid "All Storage"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:567
+
+msgid "Apply Filters"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:570
+
+msgid "Clear"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:579
+
+#: templates/admin/dashboard.php:657
+
+msgid "Your ridge is clear"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:583
+
+#: templates/admin/dashboard.php:663
+
+msgid "Create First Backup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:588
+
+msgid "Select All"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:589
+
+msgid "Deselect All"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:590
+
+msgid "Delete Selected"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:597
+
+msgid "Select all backups"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:598
+
+#: templates/admin/settings.php:276
+
+#: templates/admin/settings.php:302
+
+msgid "Name"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:600
+
+#: templates/admin/logs.php:41
+
+msgid "Date"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:603
+
+msgid "Type"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:606
+
+msgid "Duration"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:610
+
+#: templates/admin/logs.php:42
+
+msgid "Size"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:634
+
+msgid "Show:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:644
+
+msgid "← Previous"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:646
+
+msgid "Go to page"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:648
+
+msgid "Next →"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:670
+
+msgid "No backups match your filters"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:672
+
+msgid "Try adjusting your filter criteria or clear the filters to see all backups."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:676
+
+msgid "Clear Filters"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:690
+
+#: templates/admin/dashboard.php:725
+
+#: templates/admin/dashboard.php:753
+
+#: templates/admin/dashboard.php:795
+
+#: templates/admin/dashboard.php:825
+
+#: templates/admin/dashboard.php:945
+
+#: templates/admin/storage.php:86
+
+msgid "Close dialog"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:697
+
+msgid "Drop backup files here or"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:698
+
+msgid "Select Files"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:699
+
+msgid "Accepts: .zip, .tar.gz, .tar"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:703
+
+msgid "Backup uploaded"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:704
+
+msgid "Your backup is ready. You can restore it now or upload another backup set."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:709
+
+msgid "Restore now"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:710
+
+msgid "Upload another"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:733
+
+msgid "Download All"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:751
+
+#: templates/admin/dashboard.php:780
+
+msgid "Delete Backup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:759
+
+msgid "This permanently removes the backup from your site."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:760
+
+msgid "This action cannot be undone. Download anything you need to keep first."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:768
+
+msgid "None"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:801
+
+msgid "Are you sure you want to stop the current backup?"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:823
+
+msgid "Restore Backup"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:831
+
+msgid "Restore from:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:833
+
+msgid "Select a backup or upload a file"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:835
+
+msgid "— Select a backup —"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:839
+
+msgid "Or click Restore on any backup row to choose a source (local, remote, or upload)."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:845
+
+msgid "Restore source:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:848
+
+msgid "Backup archive"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:850
+
+msgid "Upload a backup archive (.zip or .tar) to restore from."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:854
+
+msgid "Restore components:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:866
+
+msgid "Restoring the database may sign you out when it finishes. Log in again with the admin username and password from this backup."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:870
+
+msgid "This will overwrite your current site data."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:874
+
+msgid "Before starting, save a safety copy of the current database on the server (SQL file). On large sites this can take a long time."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:877
+
+msgid "Safety SQL files are stored in your BackupRidge folder on the server (pre-restore-*.sql). They are not listed in Backup History."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:881
+
+msgid "Type RESTORE to confirm:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:883
+
+msgid "The button below is disabled until you type RESTORE exactly."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:887
+
+msgid "Restore progress"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:891
+
+msgid "Restore phases"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:899
+
+msgid "Prepare"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:900
+
+msgid "Extract"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:902
+
+msgid "Verify"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:903
+
+msgid "Done"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:912
+
+msgid "Restored components:"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:915
+
+msgid "Warnings"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:920
+
+msgid "Open Site"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:921
+
+msgid "Reload page"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:933
+
+msgid "Start Restore"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:944
+
+msgid "Backup Log"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:952
+
+#: templates/admin/logs.php:64
+
+msgid "Filter by level"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:953
+
+#: templates/admin/logs.php:65
+
+msgid "All Levels"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:954
+
+#: templates/admin/logs.php:66
+
+msgid "Info"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:955
+
+#: templates/admin/logs.php:67
+
+msgid "Warning"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:956
+
+#: templates/admin/logs.php:68
+
+msgid "Error"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:957
+
+#: templates/admin/logs.php:69
+
+msgid "Critical"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:959
+
+msgid "Search logs..."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:959
+
+msgid "Search logs"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:963
+
+msgid "Copy"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:994
+
+msgid "Get started with BackupRidge"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1001
+
+msgid "Setup steps"
+
+msgstr ""
+
+#. translators: %s: step number 1–4.
+
+#: templates/admin/dashboard.php:1019
+
+#, php-format
+
+msgid "Step %s"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1036
+
+msgid "Welcome"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1037
+
+msgid "Let’s set up backups in a few quick steps. You can leave anytime and return from the Dashboard."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1047
+
+msgid "Schedule backups"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1048
+
+msgid "Automate backups on a schedule so your site stays protected without manual runs."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1050
+
+msgid "Open schedule in Settings"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1061
+
+msgid "Remote storage"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1062
+
+msgid "Store copies off-site (FTP, cloud, and more) so backups survive server issues."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1064
+
+msgid "Open Remote Storage"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1076
+
+msgid "When you finish this guide, we’ll scroll to the backup form so you can start immediately."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1085
+
+#: templates/admin/partials/footer.php:15
+
+msgid "Documentation"
+
+msgstr ""
+
+#. translators: %s: "Documentation" link.
+
+#: templates/admin/dashboard.php:1090
+
+#, php-format
+
+msgid "Prefer reading? See %s for a full walkthrough."
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1105
+
+msgid "Back"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1107
+
+msgid "Skip"
+
+msgstr ""
+
+#: templates/admin/dashboard.php:1112
+
+#: templates/admin/dashboard.php:1114
+
+msgid "Next"
+
+msgstr ""
+
+#: templates/admin/logs.php:17
+
+msgid "Log Viewer"
+
+msgstr ""
+
+#: templates/admin/logs.php:33
+
+msgid "Log Files"
+
+msgstr ""
+
+#: templates/admin/logs.php:37
+
+#: templates/admin/settings.php:524
+
+msgid "Log files"
+
+msgstr ""
+
+#: templates/admin/logs.php:40
+
+msgid "Backup"
+
+msgstr ""
+
+#: templates/admin/logs.php:62
+
+msgid "Filter current log"
+
+msgstr ""
+
+#: templates/admin/logs.php:63
+
+msgid "Search in log..."
+
+msgstr ""
+
+#: templates/admin/logs.php:63
+
+msgid "Search in current log"
+
+msgstr ""
+
+#: templates/admin/logs.php:72
+
+msgid "Copy to clipboard"
+
+msgstr ""
+
+#: templates/admin/logs.php:75
+
+msgid "Scroll to bottom"
+
+msgstr ""
+
+#: templates/admin/logs.php:86
+
+msgid "Select a log file from the list to view its contents."
+
+msgstr ""
+
+#. translators: %d: second count
+
+#: templates/admin/partials/dashboard-history-ssr.php:32
+
+#, php-format
+
+msgid "%d s"
+
+msgid_plural "%d s"
+
+msgstr[0] ""
+
+msgstr[1] ""
+
+#. translators: %s: backup job display name
+
+#: templates/admin/partials/dashboard-history-ssr.php:42
+
+#, php-format
+
+msgid "Download backup archive for %s"
+
+msgstr ""
+
+#: templates/admin/partials/dashboard-history-ssr.php:62
+
+msgid "Scheduled"
+
+msgstr ""
+
+#: templates/admin/partials/dashboard-history-ssr.php:62
+
+msgid "Manual"
+
+msgstr ""
+
+#: templates/admin/partials/dashboard-history-ssr.php:77
+
+msgid "< 1 s"
+
+msgstr ""
+
+#: templates/admin/partials/dashboard-history-ssr.php:118
+
+msgid "Queued"
+
+msgstr ""
+
+#: templates/admin/partials/dashboard-history-ssr.php:120
+
+msgid "Pending"
+
+msgstr ""
+
+#: templates/admin/partials/dashboard-history-ssr.php:132
+
+msgid "Requires JavaScript for bulk actions."
+
+msgstr ""
+
+#. translators: %d: archive part number (1-based).
+
+#: templates/admin/partials/dashboard-history-ssr.php:167
+
+#, php-format
+
+msgid "Download part %d"
+
+msgstr ""
+
+#: templates/admin/partials/feature-offer.php:47
+
+msgid "Coming soon"
+
+msgstr ""
+
+#: templates/admin/partials/feature-offer.php:56
+
+msgid "Planned for BackupRidge Advanced"
+
+msgstr ""
+
+#: templates/admin/partials/feature-offer.php:56
+
+msgid "Included with Advanced"
+
+msgstr ""
+
+#. translators: %s: plugin version number
+
+#: templates/admin/partials/footer.php:13
+
+#, php-format
+
+msgid "BackupRidge v%s"
+
+msgstr ""
+
+#: templates/admin/partials/footer.php:14
+
+msgid "Built in Norway by Stava Tech"
+
+msgstr ""
+
+#: templates/admin/partials/footer.php:16
+
+msgid "Support"
+
+msgstr ""
+
+#: templates/admin/partials/footer.php:17
+
+msgid "What's new"
+
+msgstr ""
+
+#: templates/admin/partials/tab-navigation.php:29
+
+msgid "BackupRidge pages"
+
+msgstr ""
+
+#: templates/admin/partials/tab-navigation.php:43
+
+msgid "Quick navigation"
+
+msgstr ""
+
+#: templates/admin/partials/tab-navigation.php:44
+
+msgid "Keyboard shortcut: Ctrl+K or ⌘K. Type to filter."
+
+msgstr ""
+
+#: templates/admin/partials/tab-navigation.php:45
+
+msgid "Filter commands"
+
+msgstr ""
+
+#: templates/admin/partials/tab-navigation.php:51
+
+msgid "Type to filter…"
+
+msgstr ""
+
+#: templates/admin/partials/tab-navigation.php:54
+
+msgid "No matching commands."
+
+msgstr ""
+
+#: templates/admin/Advanced.php:36
+
+msgid "Ready for more?"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:37
+
+msgid "Compare Advanced and Agency for multiple schedules, incremental backups, encryption, extra destinations, and cloud connectors."
+
+msgstr ""
+
+#: templates/admin/Advanced.php:40
+
+msgid "Standard"
+
+msgstr ""
+
+#. translators: Shown as the price for the Standard plan in the in-plugin comparison table.
+
+#: templates/admin/Advanced.php:44
+
+msgid "$0"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:48
+
+msgid "Full site backups"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:49
+
+msgid "Scheduled backups"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:50
+
+msgid "One-click restore"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:51
+
+msgid "1 cloud destination"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:52
+
+#: templates/admin/Advanced.php:67
+
+#: templates/admin/settings.php:465
+
+msgid "Incremental backups"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:53
+
+msgid "Encryption"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:54
+
+msgid "Advanced scheduling"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:58
+
+msgid "Advanced / Agency"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:66
+
+msgid "Everything in Standard"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:68
+
+msgid "Unlimited destinations"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:69
+
+msgid "Backup encryption"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:70
+
+msgid "Custom cron"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:71
+
+msgid "Verification & reporting"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:72
+
+msgid "Priority support"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:77
+
+msgid "View Plans & Pricing"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:84
+
+msgid "License"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:86
+
+msgid "Enter your license key to enable Advanced features: incremental backups, advanced scheduling, cloud storage (Google Drive, Dropbox, OneDrive, Backblaze B2), backup encryption, verification, reporting, and server-side cron triggers."
+
+msgstr ""
+
+#: templates/admin/Advanced.php:91
+
+msgid "Plan:"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:99
+
+msgid "Active"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:100
+
+msgid "Expired"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:100
+
+msgid "Inactive"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:112
+
+msgid "License key"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:114
+
+msgid "Enter your license key"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:117
+
+msgid "Activate"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:123
+
+msgid "License is at site limit"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:124
+
+msgid "This license is already active on the maximum number of sites. Select a site to transfer from:"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:128
+
+msgid "Transfer from site:"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:131
+
+msgid "Select a site..."
+
+msgstr ""
+
+#: templates/admin/Advanced.php:147
+
+#: templates/admin/Advanced.php:162
+
+msgid "Transfer License"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:149
+
+msgid "Transfer this license to another site. The license will be deactivated on this site and activated on the new site."
+
+msgstr ""
+
+#: templates/admin/Advanced.php:154
+
+msgid "New Site URL"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:156
+
+msgid "https://example.com"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:158
+
+msgid "Enter the full URL of the site where you want to activate this license."
+
+msgstr ""
+
+#: templates/admin/Advanced.php:167
+
+#: templates/admin/Advanced.php:193
+
+msgid "Deactivate"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:175
+
+msgid "Built in Norway by Stava Tech."
+
+msgstr ""
+
+#: templates/admin/Advanced.php:183
+
+msgid "Deactivate License"
+
+msgstr ""
+
+#: templates/admin/Advanced.php:189
+
+msgid "Deactivate your license on this site? You can reactivate it later."
+
+msgstr ""
+
+#: templates/admin/settings.php:31
+
+msgid "Search settings"
+
+msgstr ""
+
+#: templates/admin/settings.php:32
+
+msgid "Search by section, field, or help text..."
+
+msgstr ""
+
+#: templates/admin/settings.php:47
+
+msgid "WP-Cron is disabled on this site"
+
+msgstr ""
+
+#: templates/admin/settings.php:49
+
+msgid "The DISABLE_WP_CRON constant is set, so WordPress will not run scheduled events from web traffic alone. Use the system cron URL in this section, or run wp-cron.php from your server's task scheduler, so scheduled backups can run reliably."
+
+msgstr ""
+
+#: templates/admin/settings.php:61
+
+msgid "Enable automatic backups"
+
+msgstr ""
+
+#: templates/admin/settings.php:67
+
+msgid "Schedule format"
+
+msgstr ""
+
+#: templates/admin/settings.php:69
+
+msgid "Show advanced schedule mode"
+
+msgstr ""
+
+#: templates/admin/settings.php:74
+
+msgid "Preset"
+
+msgstr ""
+
+#: templates/admin/settings.php:78
+
+#: templates/admin/settings.php:180
+
+#: templates/admin/settings.php:318
+
+msgid "Cron expression"
+
+msgstr ""
+
+#: templates/admin/settings.php:89
+
+#: templates/admin/settings.php:277
+
+#: templates/admin/settings.php:306
+
+msgid "Frequency"
+
+msgstr ""
+
+#: templates/admin/settings.php:106
+
+msgid "Start time"
+
+msgstr ""
+
+#: templates/admin/settings.php:110
+
+msgid "Hour"
+
+msgstr ""
+
+#: templates/admin/settings.php:113
+
+msgid "Minute"
+
+msgstr ""
+
+#: templates/admin/settings.php:115
+
+msgid "AM / PM"
+
+msgstr ""
+
+#: templates/admin/settings.php:116
+
+msgid "AM"
+
+msgstr ""
+
+#: templates/admin/settings.php:117
+
+msgid "PM"
+
+msgstr ""
+
+#: templates/admin/settings.php:119
+
+msgid "Time format"
+
+msgstr ""
+
+#: templates/admin/settings.php:120
+
+msgid "24H"
+
+msgstr ""
+
+#: templates/admin/settings.php:121
+
+msgid "12H"
+
+msgstr ""
+
+#: templates/admin/settings.php:127
+
+#: templates/admin/settings.php:152
+
+msgid "Day"
+
+msgstr ""
+
+#: templates/admin/settings.php:132
+
+msgid "Monday"
+
+msgstr ""
+
+#: templates/admin/settings.php:133
+
+msgid "Tuesday"
+
+msgstr ""
+
+#: templates/admin/settings.php:134
+
+msgid "Wednesday"
+
+msgstr ""
+
+#: templates/admin/settings.php:135
+
+msgid "Thursday"
+
+msgstr ""
+
+#: templates/admin/settings.php:136
+
+msgid "Friday"
+
+msgstr ""
+
+#: templates/admin/settings.php:137
+
+msgid "Saturday"
+
+msgstr ""
+
+#: templates/admin/settings.php:138
+
+msgid "Sunday"
+
+msgstr ""
+
+#. translators: %d: day of month (29, 30, or 31).
+
+#: templates/admin/settings.php:160
+
+#, php-format
+
+msgid "%d (or last day)"
+
+msgstr ""
+
+#: templates/admin/settings.php:173
+
+msgid "Uses your WordPress timezone. For weekly or monthly schedules, choose the calendar day in the last field. If a month has fewer days than selected, the backup runs on the last day of that month."
+
+msgstr ""
+
+#: templates/admin/settings.php:184
+
+msgid "Five fields: minute, hour, day of month, month, day of week. Uses your WordPress timezone."
+
+msgstr ""
+
+#: templates/admin/settings.php:190
+
+msgid "Back up:"
+
+msgstr ""
+
+#: templates/admin/settings.php:194
+
+msgid "Files + Database"
+
+msgstr ""
+
+#: templates/admin/settings.php:210
+
+msgid "Storage:"
+
+msgstr ""
+
+#: templates/admin/settings.php:227
+
+msgid "Next scheduled run:"
+
+msgstr ""
+
+#: templates/admin/settings.php:241
+
+msgid "Run scheduled backup now"
+
+msgstr ""
+
+#: templates/admin/settings.php:245
+
+msgid "Test WP-Cron"
+
+msgstr ""
+
+#: templates/admin/settings.php:248
+
+msgid "If the next backup is overdue, click \"Run scheduled backup now\" to trigger it. Use \"Test WP-Cron\" to verify cron is working."
+
+msgstr ""
+
+#: templates/admin/settings.php:254
+
+msgid "Cron Test Results"
+
+msgstr ""
+
+#: templates/admin/settings.php:263
+
+#: templates/admin/settings.php:273
+
+msgid "Backup schedules"
+
+msgstr ""
+
+#: templates/admin/settings.php:267
+
+msgid "Create multiple schedules (e.g. daily full, weekly DB-only). Each can have its own frequency, backup type, and storage."
+
+msgstr ""
+
+#: templates/admin/settings.php:270
+
+msgid "Add Schedule"
+
+msgstr ""
+
+#: templates/admin/settings.php:278
+
+msgid "Next run"
+
+msgstr ""
+
+#: templates/admin/settings.php:279
+
+msgid "Last run"
+
+msgstr ""
+
+#: templates/admin/settings.php:300
+
+msgid "Basic"
+
+msgstr ""
+
+#: templates/admin/settings.php:310
+
+msgid "Hourly"
+
+msgstr ""
+
+#: templates/admin/settings.php:314
+
+msgid "Custom (cron)"
+
+msgstr ""
+
+#: templates/admin/settings.php:322
+
+msgid "Backup type"
+
+msgstr ""
+
+#: templates/admin/settings.php:324
+
+msgid "Files + DB"
+
+msgstr ""
+
+#: templates/admin/settings.php:326
+
+msgid "DB only"
+
+msgstr ""
+
+#: templates/admin/settings.php:342
+
+msgid "Retention (keep last N)"
+
+msgstr ""
+
+#: templates/admin/settings.php:347
+
+msgid "Customize backup settings"
+
+msgstr ""
+
+#: templates/admin/settings.php:348
+
+msgid "Override global settings for this schedule. Leave off to use global values."
+
+msgstr ""
+
+#: templates/admin/settings.php:354
+
+#: templates/admin/storage.php:284
+
+msgid "Save"
+
+msgstr ""
+
+#: templates/admin/settings.php:367
+
+msgid "Multiple backup schedules"
+
+msgstr ""
+
+#: templates/admin/settings.php:368
+
+msgid "Run more than one automatic job—each with its own timetable, scope, and storage."
+
+msgstr ""
+
+#: templates/admin/settings.php:370
+
+msgid "Separate schedules for different workloads (for example daily files and weekly database-only)."
+
+msgstr ""
+
+#: templates/admin/settings.php:371
+
+msgid "Optional custom cron expressions when you need exact timing."
+
+msgstr ""
+
+#: templates/admin/settings.php:372
+
+msgid "Per-schedule components, storage targets, and retention."
+
+msgstr ""
+
+#: templates/admin/settings.php:386
+
+msgid "WP-Cron Limitation:"
+
+msgstr ""
+
+#: templates/admin/settings.php:387
+
+msgid "WP-Cron only runs when your site receives visitors. For reliable backups on production sites, we recommend setting up system cron."
+
+msgstr ""
+
+#: templates/admin/settings.php:390
+
+msgid "View setup instructions"
+
+msgstr ""
+
+#: templates/admin/settings.php:399
+
+msgid "System cron (resumption trigger)"
+
+msgstr ""
+
+#: templates/admin/settings.php:405
+
+msgid "If you use DISABLE_WP_CRON or your host blocks loopback, run this URL every 1–2 minutes from system cron. Each call runs one backup segment in the same request (no loopback needed). The request may take up to 2–3 minutes; use a long timeout (e.g. 300s) so it is not killed."
+
+msgstr ""
+
+#: templates/admin/settings.php:411
+
+msgid "Copy URL"
+
+msgstr ""
+
+#: templates/admin/settings.php:414
+
+msgid "Example crontab (run every minute; 300s timeout so the in-request segment can finish):"
+
+msgstr ""
+
+#: templates/admin/settings.php:420
+
+msgid "Copy crontab"
+
+msgstr ""
+
+#: templates/admin/settings.php:423
+
+msgid "If the key was exposed or you need to rotate it, regenerate it. The previous URL will stop working; update your crontab with the new URL."
+
+msgstr ""
+
+#: templates/admin/settings.php:427
+
+msgid "Regenerate API key"
+
+msgstr ""
+
+#: templates/admin/settings.php:438
+
+msgid "Backup Scope"
+
+msgstr ""
+
+#: templates/admin/settings.php:452
+
+msgid "Enable incremental backups"
+
+msgstr ""
+
+#: templates/admin/settings.php:455
+
+msgid "Only back up files that changed since the last backup. Reduces time and storage when few files change."
+
+msgstr ""
+
+#: templates/admin/settings.php:466
+
+msgid "After the first full backup, only changed files are included—ideal for large sites."
+
+msgstr ""
+
+#: templates/admin/settings.php:468
+
+msgid "Shorter runs when only part of the site changes."
+
+msgstr ""
+
+#: templates/admin/settings.php:469
+
+msgid "Less disk use and less to upload to remote storage."
+
+msgstr ""
+
+#: templates/admin/settings.php:470
+
+msgid "Complements long retention and frequent schedules."
+
+msgstr ""
+
+#: templates/admin/settings.php:481
+
+msgid "Components:"
+
+msgstr ""
+
+#: templates/admin/settings.php:517
+
+msgid "Custom exclusion patterns:"
+
+msgstr ""
+
+#: templates/admin/settings.php:520
+
+msgid "Add common exclusion patterns"
+
+msgstr ""
+
+#: templates/admin/settings.php:528
+
+msgid "WP cache"
+
+msgstr ""
+
+#: templates/admin/settings.php:532
+
+msgid "WP upgrade"
+
+msgstr ""
+
+#: templates/admin/settings.php:536
+
+msgid "node_modules"
+
+msgstr ""
+
+#: templates/admin/settings.php:540
+
+msgid ".git"
+
+msgstr ""
+
+#: templates/admin/settings.php:544
+
+msgid ".svn"
+
+msgstr ""
+
+#: templates/admin/settings.php:548
+
+msgid "vendor"
+
+msgstr ""
+
+#: templates/admin/settings.php:561
+
+msgid "PCRE regular expressions, one per line. Defaults include common cache and VCS paths; clear and save to keep no custom patterns."
+
+msgstr ""
+
+#: templates/admin/settings.php:567
+
+msgid "Exclude files larger than:"
+
+msgstr ""
+
+#: templates/admin/settings.php:571
+
+#: templates/admin/settings.php:603
+
+#: templates/admin/settings.php:1068
+
+msgid "MB"
+
+msgstr ""
+
+#: templates/admin/settings.php:574
+
+msgid "Enter 0 to include files of any size (no limit). Any number greater than 0 skips individual files larger than that many megabytes."
+
+msgstr ""
+
+#: templates/admin/settings.php:589
+
+msgid "Archive format:"
+
+msgstr ""
+
+#: templates/admin/settings.php:592
+
+msgid "ZIP"
+
+msgstr ""
+
+#: templates/admin/settings.php:593
+
+msgid "TAR.GZ"
+
+msgstr ""
+
+#: templates/admin/settings.php:599
+
+msgid "Maximum archive size:"
+
+msgstr ""
+
+#: templates/admin/settings.php:606
+
+msgid "Archives larger than this will be split into multiple parts. Minimum: 25 MB."
+
+msgstr ""
+
+#: templates/admin/settings.php:612
+
+msgid "Compression level:"
+
+msgstr ""
+
+#: templates/admin/settings.php:621
+
+msgid "Current value:"
+
+msgstr ""
+
+#: templates/admin/settings.php:625
+
+msgid "0 = fastest (store), 9 = smallest archive (slowest)."
+
+msgstr ""
+
+#: templates/admin/settings.php:632
+
+msgid "Skip compression for:"
+
+msgstr ""
+
+#: templates/admin/settings.php:636
+
+msgid "Already-compressed files are stored without compression to save time. Add extensions below or type a comma-separated list."
+
+msgstr ""
+
+#: templates/admin/settings.php:638
+
+msgid "Add file extension to skip list"
+
+msgstr ""
+
+#. translators: %s: file extension
+
+#: templates/admin/settings.php:643
+
+#, php-format
+
+msgid "Add .%s"
+
+msgstr ""
+
+#: templates/admin/settings.php:661
+
+msgid "Backup filename template:"
+
+msgstr ""
+
+#: templates/admin/settings.php:665
+
+msgid "Use placeholders: {site}, {date}, {time}, {datetime}, {id} (required for uniqueness). Advanced: {type}, {wp-version}, {seq}, {schedule}, {weekday}."
+
+msgstr ""
+
+#: templates/admin/settings.php:667
+
+msgid "Insert placeholder"
+
+msgstr ""
+
+#: templates/admin/settings.php:669
+
+#: templates/admin/settings.php:694
+
+msgid "Preview:"
+
+msgstr ""
+
+#: templates/admin/settings.php:675
+
+msgid "Reset to default"
+
+msgstr ""
+
+#: templates/admin/settings.php:683
+
+msgid "Backup filename prefix:"
+
+msgstr ""
+
+#: templates/admin/settings.php:686
+
+msgid "Default (Backupridge)"
+
+msgstr ""
+
+#: templates/admin/settings.php:687
+
+msgid "Site URL (hostname)"
+
+msgstr ""
+
+#: templates/admin/settings.php:688
+
+msgid "Site name"
+
+msgstr ""
+
+#: templates/admin/settings.php:691
+
+msgid "Filename format: prefix_YYYYMMDD_HHMMSS.zip (or _001, _002 for multi-part)."
+
+msgstr ""
+
+#: templates/admin/settings.php:703
+
+msgid "Advanced backup filename templates"
+
+msgstr ""
+
+#: templates/admin/settings.php:704
+
+msgid "Optional full template control adds flexible naming beyond a fixed prefix—ideal when you need consistent patterns across sites or schedules."
+
+msgstr ""
+
+#: templates/admin/settings.php:706
+
+msgid "Edit a full filename template with placeholders and a live preview as you type."
+
+msgstr ""
+
+#: templates/admin/settings.php:707
+
+msgid "Use core tokens such as {site}, {date}, {time}, {datetime}, and required {id} for unique archive names."
+
+msgstr ""
+
+#: templates/admin/settings.php:708
+
+msgid "Unlock Advanced tokens like {type}, {wp-version}, {seq}, {schedule}, and {weekday} on Advanced."
+
+msgstr ""
+
+#: templates/admin/settings.php:728
+
+#: templates/admin/settings.php:741
+
+msgid "Encrypt backup archives"
+
+msgstr ""
+
+#: templates/admin/settings.php:731
+
+msgid "Encrypt backup archives with AES-256 for additional security."
+
+msgstr ""
+
+#: templates/admin/settings.php:742
+
+msgid "Optional AES-256 encryption adds protection for archives at rest and in transit."
+
+msgstr ""
+
+#: templates/admin/settings.php:744
+
+msgid "Encrypt full backup archives with AES-256."
+
+msgstr ""
+
+#: templates/admin/settings.php:745
+
+msgid "Helps safeguard sensitive sites if storage is ever exposed."
+
+msgstr ""
+
+#: templates/admin/settings.php:746
+
+msgid "Works with your existing local and remote storage workflow."
+
+msgstr ""
+
+#: templates/admin/settings.php:760
+
+msgid "Default local backup location"
+
+msgstr ""
+
+#: templates/admin/settings.php:763
+
+msgid "Current path:"
+
+msgstr ""
+
+#: templates/admin/settings.php:769
+
+msgid "Check path"
+
+msgstr ""
+
+#: templates/admin/settings.php:774
+
+msgid "Leave empty to use the default (wp-content/backupridge). Set a full path to use a different directory."
+
+msgstr ""
+
+#: templates/admin/settings.php:789
+
+msgid "Export method:"
+
+msgstr ""
+
+#: templates/admin/settings.php:792
+
+msgid "Auto (recommended)"
+
+msgstr ""
+
+#: templates/admin/settings.php:793
+
+msgid "mysqldump"
+
+msgstr ""
+
+#: templates/admin/settings.php:794
+
+msgid "PHP"
+
+msgstr ""
+
+#: templates/admin/settings.php:797
+
+msgid "Auto tries mysqldump first, falls back to PHP if unavailable."
+
+msgstr ""
+
+#: templates/admin/settings.php:803
+
+msgid "Advanced database export tuning"
+
+msgstr ""
+
+#: templates/admin/settings.php:809
+
+msgid "Rows per chunk:"
+
+msgstr ""
+
+#: templates/admin/settings.php:812
+
+msgid "Number of table rows per SELECT query during PHP-based export."
+
+msgstr ""
+
+#: templates/admin/settings.php:818
+
+msgid "INSERT buffer size:"
+
+msgstr ""
+
+#: templates/admin/settings.php:822
+
+msgid "KB"
+
+msgstr ""
+
+#: templates/admin/settings.php:825
+
+msgid "Size of the INSERT statement buffer before flushing to file."
+
+msgstr ""
+
+#: templates/admin/settings.php:833
+
+msgid "Table exclusions:"
+
+msgstr ""
+
+#: templates/admin/settings.php:837
+
+msgid "Comma-separated table names to always exclude from backup."
+
+msgstr ""
+
+#: templates/admin/settings.php:841
+
+msgid "List database tables"
+
+msgstr ""
+
+#: templates/admin/settings.php:844
+
+msgid "Click a table name to append it to the exclusions field. Remove names from the field to include those tables again."
+
+msgstr ""
+
+#. translators: %d: max table names returned when the database has many tables.
+
+#: templates/admin/settings.php:847
+
+#, php-format
+
+msgid "If your database has many tables, only the first %d names are listed here."
+
+msgstr ""
+
+#: templates/admin/settings.php:859
+
+msgid "Resumption & Reliability"
+
+msgstr ""
+
+#: templates/admin/settings.php:860
+
+#: templates/admin/settings.php:1053
+
+#: templates/admin/settings.php:1243
+
+#: templates/admin/settings.php:1244
+
+msgid "Advanced"
+
+msgstr ""
+
+#: templates/admin/settings.php:864
+
+msgid "Shared hosting and performance"
+
+msgstr ""
+
+#: templates/admin/settings.php:866
+
+msgid "Tune how BackupRidge splits work across requests so long backups finish reliably on your host."
+
+msgstr ""
+
+#: templates/admin/settings.php:869
+
+msgid "About defaults and shared hosting"
+
+msgstr ""
+
+#: templates/admin/settings.php:871
+
+msgid "Defaults are conservative so backups work on shared hosting and restricted environments (e.g. low PHP time limits, slow I/O). Use \"Auto-detect host\" to probe your server and apply optimal settings, or choose a preset below."
+
+msgstr ""
+
+#: templates/admin/settings.php:877
+
+msgid "Host auto-detection:"
+
+msgstr ""
+
+#: templates/admin/settings.php:881
+
+msgid "Auto-detect host capabilities"
+
+msgstr ""
+
+#: templates/admin/settings.php:884
+
+msgid "Checks PHP limits, memory, loopback, and extensions. Review the results and save."
+
+msgstr ""
+
+#: templates/admin/settings.php:887
+
+msgid "What the probe checks"
+
+msgstr ""
+
+#: templates/admin/settings.php:889
+
+msgid "Probes PHP execution limits, memory, loopback connectivity, and available extensions. Results fill the fields below — review and save. Values are for the current web request and may differ from php.ini if the server (e.g. PHP-FPM) overrides them; max_execution_time 0 means no limit."
+
+msgstr ""
+
+#: templates/admin/settings.php:894
+
+msgid "Detected Host Capabilities"
+
+msgstr ""
+
+#: templates/admin/settings.php:904
+
+msgid "Performance preset:"
+
+msgstr ""
+
+#: templates/admin/settings.php:908
+
+msgid "— Choose a preset —"
+
+msgstr ""
+
+#: templates/admin/settings.php:909
+
+msgid "Auto-detect (recommended)"
+
+msgstr ""
+
+#: templates/admin/settings.php:918
+
+msgid "Apply a preset to fill the performance-related fields below. You can then adjust and save."
+
+msgstr ""
+
+#: templates/admin/settings.php:924
+
+msgid "Show manual controls"
+
+msgstr ""
+
+#: templates/admin/settings.php:927
+
+msgid "Advanced tuning options for experienced users."
+
+msgstr ""
+
+#: templates/admin/settings.php:933
+
+msgid "File batch size:"
+
+msgstr ""
+
+#: templates/admin/settings.php:937
+
+msgid "files per batch"
+
+msgstr ""
+
+#: templates/admin/settings.php:940
+
+msgid "Files processed per batch before checking time. Lower on shared hosting; higher on capable servers."
+
+msgstr ""
+
+#: templates/admin/settings.php:943
+
+msgid "Memory notes"
+
+msgstr ""
+
+#: templates/admin/settings.php:945
+
+msgid "On hosts with 2–4 GB total RAM, use 75–150 to reduce system memory pressure (PHP memory limit applies only to this process; database export and other services use additional RAM)."
+
+msgstr ""
+
+#: templates/admin/settings.php:951
+
+msgid "Max run time per request (time-slice):"
+
+msgstr ""
+
+#: templates/admin/settings.php:955
+
+msgid "seconds (0 = off)"
+
+msgstr ""
+
+#: templates/admin/settings.php:958
+
+msgid "Stop this request after N seconds and continue in a new one (avoids PHP timeouts). Use 0 to rely only on the resumption interval."
+
+msgstr ""
+
+#: templates/admin/settings.php:961
+
+msgid "Time-slice details"
+
+msgstr ""
+
+#: templates/admin/settings.php:963
+
+msgid "Each request gets a fresh time limit. Recommended 60 seconds on shared hosting when using a time-slice."
+
+msgstr ""
+
+#: templates/admin/settings.php:970
+
+msgid "Initial resumption interval:"
+
+msgstr ""
+
+#: templates/admin/settings.php:974
+
+#: templates/admin/settings.php:993
+
+#: templates/admin/settings.php:1003
+
+#: templates/admin/settings.php:1029
+
+#: templates/admin/settings.php:1039
+
+#: templates/admin/settings.php:1098
+
+msgid "seconds"
+
+msgstr ""
+
+#: templates/admin/settings.php:977
+
+msgid "Wait time before the first resume after a slice ends."
+
+msgstr ""
+
+#: templates/admin/settings.php:980
+
+msgid "When to raise this"
+
+msgstr ""
+
+#: templates/admin/settings.php:982
+
+msgid "Try 180–300 seconds on slow hosts or when cron is unreliable (fewer, longer segments). See documentation for troubleshooting."
+
+msgstr ""
+
+#: templates/admin/settings.php:989
+
+msgid "Minimum resumption interval:"
+
+msgstr ""
+
+#: templates/admin/settings.php:999
+
+msgid "Maximum resumption interval:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1009
+
+msgid "Maximum resumption attempts:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1013
+
+msgid "How many resume cycles before extending the counter. Large sites often need hundreds."
+
+msgstr ""
+
+#: templates/admin/settings.php:1016
+
+msgid "How the limit behaves"
+
+msgstr ""
+
+#: templates/admin/settings.php:1018
+
+msgid "Large sites may need 200–500+ attempts. At the limit, resumption is extended (same count) so the backup can continue; this setting does not cause the job to fail. Stuck jobs are detected and failed by the stale-job monitor. Max 2000."
+
+msgstr ""
+
+#: templates/admin/settings.php:1025
+
+msgid "Overlap detection window:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1035
+
+msgid "Stale job threshold:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1042
+
+msgid "Time of inactivity before a job is considered stuck."
+
+msgstr ""
+
+#: templates/admin/settings.php:1064
+
+msgid "Upload chunk size:"
+
+msgstr ""
+
+#. translators: 1: Maximum recommended chunk size in MB (integer), 2: PHP upload_max_filesize, 3: PHP post_max_size
+
+#: templates/admin/settings.php:1075
+
+#, php-format
+
+msgid "Import Backup sends each chunk over admin-ajax. This server can use up to %1$d MB per chunk (PHP upload_max_filesize %2$s, post_max_size %3$s). Values above this are lowered when you save."
+
+msgstr ""
+
+#: templates/admin/settings.php:1087
+
+msgid "Maximum upload retries:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1094
+
+msgid "Retry delay:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1108
+
+msgid "Delete local after upload"
+
+msgstr ""
+
+#: templates/admin/settings.php:1111
+
+msgid "Enable only if you have reliable remote storage."
+
+msgstr ""
+
+#: templates/admin/settings.php:1120
+
+msgid "Retention"
+
+msgstr ""
+
+#: templates/admin/settings.php:1126
+
+msgid "Keep recent backups:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1130
+
+msgid "Older backups beyond this count will be automatically deleted."
+
+msgstr ""
+
+#: templates/admin/settings.php:1136
+
+msgid "Log retention:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1140
+
+msgid "days"
+
+msgstr ""
+
+#: templates/admin/settings.php:1149
+
+msgid "Notifications"
+
+msgstr ""
+
+#: templates/admin/settings.php:1155
+
+msgid "Notification email:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1160
+
+msgid "Send Test Email"
+
+msgstr ""
+
+#: templates/admin/settings.php:1164
+
+msgid "Leave empty to use the site admin email."
+
+msgstr ""
+
+#: templates/admin/settings.php:1174
+
+msgid "Email on success"
+
+msgstr ""
+
+#: templates/admin/settings.php:1184
+
+msgid "Email on failure"
+
+msgstr ""
+
+#: templates/admin/settings.php:1194
+
+msgid "Enable webhook notifications"
+
+msgstr ""
+
+#: templates/admin/settings.php:1200
+
+msgid "Webhook URL:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1205
+
+msgid "Send Test Webhook"
+
+msgstr ""
+
+#: templates/admin/settings.php:1209
+
+msgid "JSON status payloads will be POSTed to this URL after each backup."
+
+msgstr ""
+
+#: templates/admin/settings.php:1223
+
+msgid "Advanced webhooks"
+
+msgstr ""
+
+#: templates/admin/settings.php:1224
+
+msgid "Go beyond a single URL: multiple endpoints, richer events, and automation-friendly payloads."
+
+msgstr ""
+
+#: templates/admin/settings.php:1226
+
+msgid "Multiple endpoints and routing for different teams or systems."
+
+msgstr ""
+
+#: templates/admin/settings.php:1227
+
+msgid "Finer-grained events and payload customization."
+
+msgstr ""
+
+#: templates/admin/settings.php:1228
+
+msgid "Delivery reliability helpers such as retries and signing."
+
+msgstr ""
+
+#: templates/admin/settings.php:1254
+
+msgid "Use custom database tables"
+
+msgstr ""
+
+#: templates/admin/settings.php:1262
+
+msgid "Recommended for high-traffic sites. Stores job data in dedicated tables instead of wp_options."
+
+msgstr ""
+
+#: templates/admin/settings.php:1265
+
+msgid "Changing this setting on an existing installation may require data migration."
+
+msgstr ""
+
+#: templates/admin/settings.php:1275
+
+msgid "Delete all data on uninstall"
+
+msgstr ""
+
+#: templates/admin/settings.php:1278
+
+msgid "When enabled, all backup files, settings, and logs will be permanently deleted when the plugin is uninstalled."
+
+msgstr ""
+
+#: templates/admin/settings.php:1284
+
+msgid "Download rate limit (KB/s):"
+
+msgstr ""
+
+#: templates/admin/settings.php:1288
+
+msgid "KB/s (0 = unlimited)"
+
+msgstr ""
+
+#: templates/admin/settings.php:1291
+
+msgid "Limit download speed to avoid saturating shared hosting bandwidth. Set to 0 for unlimited. Recommended: 5120 (5 MB/s) for shared hosting, 0 for VPS/dedicated."
+
+msgstr ""
+
+#: templates/admin/settings.php:1302
+
+#: templates/admin/settings.php:1338
+
+#: templates/admin/settings.php:1360
+
+msgid "Reset to Defaults"
+
+msgstr ""
+
+#: templates/admin/settings.php:1306
+
+msgid "Save Settings"
+
+msgstr ""
+
+#: templates/admin/settings.php:1317
+
+msgid "Unsaved changes"
+
+msgstr ""
+
+#: templates/admin/settings.php:1324
+
+msgid "You have unsaved changes. Discard them and leave?"
+
+msgstr ""
+
+#: templates/admin/settings.php:1327
+
+msgid "Stay"
+
+msgstr ""
+
+#: templates/admin/settings.php:1328
+
+msgid "Discard"
+
+msgstr ""
+
+#: templates/admin/settings.php:1346
+
+msgid "This will reset ALL settings to their factory defaults and save immediately."
+
+msgstr ""
+
+#: templates/admin/settings.php:1348
+
+msgid "Your current configuration will be lost, including:"
+
+msgstr ""
+
+#: templates/admin/settings.php:1350
+
+msgid "Schedule settings (frequency, backup type)"
+
+msgstr ""
+
+#: templates/admin/settings.php:1351
+
+msgid "Backup scope and exclusion patterns"
+
+msgstr ""
+
+#: templates/admin/settings.php:1352
+
+msgid "Archive, database, and performance tuning"
+
+msgstr ""
+
+#: templates/admin/settings.php:1353
+
+msgid "Notification preferences"
+
+msgstr ""
+
+#: templates/admin/settings.php:1355
+
+msgid "Storage provider connections will NOT be affected."
+
+msgstr ""
+
+#: templates/admin/settings.php:1356
+
+msgid "This action cannot be undone."
+
+msgstr ""
+
+#: templates/admin/settings.php:1370
+
+msgid "Confirm dangerous setting"
+
+msgstr ""
+
+#: templates/admin/settings.php:1376
+
+msgid "Delete local after upload removes local backup files after successful upload. Keep this disabled unless your remote storage is fully reliable."
+
+msgstr ""
+
+#: templates/admin/settings.php:1380
+
+#: templates/admin/settings.php:1400
+
+msgid "Enable"
+
+msgstr ""
+
+#: templates/admin/settings.php:1390
+
+msgid "Confirm destructive setting"
+
+msgstr ""
+
+#: templates/admin/settings.php:1396
+
+msgid "Delete all data on uninstall permanently removes all backup files, logs, and settings when the plugin is removed."
+
+msgstr ""
+
+#: templates/admin/storage.php:31
+
+msgid "Remote Storage requires JavaScript to manage providers on this page."
+
+msgstr ""
+
+#: templates/admin/storage.php:40
+
+msgid "No remote storage configured"
+
+msgstr ""
+
+#: templates/admin/storage.php:42
+
+msgid "Add a remote storage provider to automatically upload backups off-site."
+
+msgstr ""
+
+#: templates/admin/storage.php:59
+
+msgid "Multiple remote destinations"
+
+msgstr ""
+
+#: templates/admin/storage.php:60
+
+msgid "Unlimited remote destinations are available in BackupRidge Advanced—mirror or diversify off-site copies."
+
+msgstr ""
+
+#: templates/admin/storage.php:62
+
+msgid "Connect multiple providers (for example S3 plus FTP/SFTP, or multiple buckets)."
+
+msgstr ""
+
+#: templates/admin/storage.php:63
+
+msgid "Send the same backup to more than one remote destination."
+
+msgstr ""
+
+#: templates/admin/storage.php:64
+
+msgid "Combine with Advanced scheduling and encryption when you need them."
+
+msgstr ""
+
+#: templates/admin/storage.php:84
+
+msgid "Remove Storage Provider"
+
+msgstr ""
+
+#: templates/admin/storage.php:92
+
+msgid "Remove this storage provider?"
+
+msgstr ""
+
+#: templates/admin/storage.php:101
+
+msgid "Remove"
+
+msgstr ""
+
+#: templates/admin/storage.php:128
+
+msgid "Select a storage provider:"
+
+msgstr ""
+
+#: templates/admin/storage.php:154
+
+msgid "Advanced feature: Google Drive — not available in Standard; opens pricing in a new tab"
+
+msgstr ""
+
+#: templates/admin/storage.php:159
+
+msgid "Advanced feature: Dropbox — not available in Standard; opens pricing in a new tab"
+
+msgstr ""
+
+#: templates/admin/storage.php:164
+
+msgid "Advanced feature: OneDrive — not available in Standard; opens pricing in a new tab"
+
+msgstr ""
+
+#: templates/admin/storage.php:169
+
+msgid "Advanced feature: Backblaze B2 — not available in Standard; opens pricing in a new tab"
+
+msgstr ""
+
+#: templates/admin/storage.php:198
+
+msgid "Cloud connectors in Advanced"
+
+msgstr ""
+
+#: templates/admin/storage.php:200
+
+msgid "OAuth sign-in for Google Drive, Dropbox, and OneDrive requires BackupRidge Advanced with an active license. The Standard plugin includes Amazon S3-compatible storage, Cloudflare R2, FTP, and SFTP."
+
+msgstr ""
+
+#: templates/admin/storage.php:203
+
+msgid "Backblaze B2 is also a Advanced connector. All of these help when your files already live in those ecosystems."
+
+msgstr ""
+
+#: templates/admin/storage.php:205
+
+msgid "Advanced storage providers"
+
+msgstr ""
+
+#: templates/admin/storage.php:206
+
+msgid "Dedicated connectors for Google Drive, Dropbox, OneDrive, and Backblaze B2"
+
+msgstr ""
+
+#: templates/admin/storage.php:207
+
+msgid "OAuth sign-in where supported—no manual keys in typical setups"
+
+msgstr ""
+
+#: templates/admin/storage.php:245
+
+msgid "Name:"
+
+msgstr ""
+
+#: templates/admin/storage.php:250
+
+msgid "A friendly name to identify this storage provider."
+
+msgstr ""
+
+#: templates/admin/storage.php:263
+
+msgid "Remote directory path where backups will be stored."
+
+msgstr ""
+
+#: templates/admin/storage.php:266
+
+msgid "Use an absolute path starting with \"/\". Relative paths and \"..\" segments are not allowed."
+
+msgstr ""
+
+#: templates/admin/storage.php:277
+
+msgid "← Back"
+
+msgstr ""
+

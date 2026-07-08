@@ -1,0 +1,109 @@
+<?php
+/**
+ * Log Viewer Page Template
+ *
+ * @package BackupRidge
+ */
+
+defined( 'ABSPATH' ) || exit;
+?>
+
+<div class="wrap backupridge-wrap">
+	<a class="backupridge-skip-link" href="#backupridge-page-content"><?php esc_html_e( 'Skip to content', 'backupridge' ); ?></a>
+	<!-- Page Header -->
+	<header class="backupridge-page-header">
+		<h1 class="backupridge-page-title">
+			<?php backupridge_render_logo_icon(); ?>
+			<?php esc_html_e( 'Log Viewer', 'backupridge' ); ?>
+			<?php backupridge_render_tier_badge(); ?>
+		</h1>
+		<?php backupridge_render_header_cta(); ?>
+	</header>
+	<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/tab-navigation.php'; ?>
+
+	<!-- Inline Notices -->
+	<div class="backupridge-notices" role="alert" aria-live="polite"></div>
+
+	<!-- Page Content -->
+	<div id="backupridge-page-content" class="backupridge-page-content">
+		<div class="backupridge-logs-layout">
+			<!-- Left Column: Log File List -->
+			<div class="backupridge-logs-sidebar">
+				<div class="backupridge-card backupridge-card--scrollable">
+					<h2 class="backupridge-card__title"><?php esc_html_e( 'Log Files', 'backupridge' ); ?></h2>
+
+					<!-- Log File Table (scrollable list); tabindex for keyboard j/k when focused (see backupridge-logs.js). -->
+					<div class="backupridge-log-files-list" id="backupridge-log-files-region" tabindex="0" role="region" aria-label="<?php esc_attr_e( 'Log file list', 'backupridge' ); ?>">
+						<p class="backupridge-sr-only"><?php esc_html_e( 'Use arrow keys or j and k to move between log files when this list is focused.', 'backupridge' ); ?></p>
+						<table class="backupridge-table backupridge-table--logs" aria-label="<?php esc_attr_e( 'Log files', 'backupridge' ); ?>">
+							<thead>
+								<tr>
+									<th><?php esc_html_e( 'Backup', 'backupridge' ); ?></th>
+									<th><?php esc_html_e( 'Size', 'backupridge' ); ?></th>
+									<th><?php esc_html_e( 'Actions', 'backupridge' ); ?></th>
+								</tr>
+							</thead>
+							<tbody id="backupridge-log-files-tbody">
+								<!-- Populated from backupridgeAdmin.logFiles on load -->
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</div>
+
+			<!-- Right Column: Log Viewer Panel -->
+			<div class="backupridge-logs-viewer">
+				<div class="backupridge-card">
+					<div class="backupridge-card__header backupridge-card__header--with-toolbar">
+						<div class="backupridge-log-viewer-header-row">
+							<h2 class="backupridge-card__title" id="backupridge-log-viewer-title">
+								<?php esc_html_e( 'Select a log file to view', 'backupridge' ); ?>
+							</h2>
+							<span id="backupridge-log-line-count" class="backupridge-badge backupridge-badge--info backupridge-badge--sm backupridge-log-line-count" style="display: none;" aria-live="polite"></span>
+						</div>
+						<!-- Filter current log content (search and level apply to the open log only) -->
+						<div class="backupridge-log-filter-bar" aria-label="<?php esc_attr_e( 'Filter current log', 'backupridge' ); ?>">
+							<input type="search" id="backupridge-log-search" class="backupridge-input backupridge-input--sm" placeholder="<?php esc_attr_e( 'Search in log...', 'backupridge' ); ?>" aria-label="<?php esc_attr_e( 'Search in current log', 'backupridge' ); ?>">
+							<select id="backupridge-log-level-filter" class="backupridge-input backupridge-input--sm" aria-label="<?php esc_attr_e( 'Filter by level', 'backupridge' ); ?>">
+								<option value=""><?php esc_html_e( 'All Levels', 'backupridge' ); ?></option>
+								<option value="info"><?php esc_html_e( 'Info', 'backupridge' ); ?></option>
+								<option value="warning"><?php esc_html_e( 'Warning', 'backupridge' ); ?></option>
+								<option value="error"><?php esc_html_e( 'Error', 'backupridge' ); ?></option>
+								<option value="critical"><?php esc_html_e( 'Critical', 'backupridge' ); ?></option>
+							</select>
+							<span id="backupridge-log-match-count" class="backupridge-log-match-count" style="display: none;" aria-live="polite"></span>
+							<button type="button" id="backupridge-log-copy-btn" class="backupridge-btn backupridge-btn--icon backupridge-btn--sm" aria-label="<?php esc_attr_e( 'Copy to clipboard', 'backupridge' ); ?>" title="<?php esc_attr_e( 'Copy to clipboard', 'backupridge' ); ?>" data-backupridge-copy-icon="1">
+								<span class="dashicons dashicons-clipboard" aria-hidden="true"></span>
+							</button>
+							<button type="button" id="backupridge-log-scroll-bottom-btn" class="backupridge-btn backupridge-btn--icon backupridge-btn--sm" aria-label="<?php esc_attr_e( 'Scroll to bottom', 'backupridge' ); ?>" title="<?php esc_attr_e( 'Scroll to bottom', 'backupridge' ); ?>">
+								<span class="dashicons dashicons-arrow-down-alt" aria-hidden="true"></span>
+							</button>
+						</div>
+					</div>
+
+					<!-- Log Viewer Content -->
+					<div class="backupridge-log-viewer" id="backupridge-log-viewer-content">
+						<!-- Empty State -->
+						<div class="backupridge-empty-state backupridge-empty-state--compact">
+							<span class="backupridge-empty-state__icon dashicons dashicons-list-view" aria-hidden="true"></span>
+							<p class="backupridge-empty-state__description">
+								<?php esc_html_e( 'Select a log file from the list to view its contents.', 'backupridge' ); ?>
+							</p>
+						</div>
+
+						<!-- Log Entries (Hidden Initially) -->
+						<div class="backupridge-log-entries" id="backupridge-log-entries" style="display: none;">
+							<!-- Log entries will be injected here -->
+						</div>
+					</div>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- Toast Container -->
+	<div class="backupridge-toast-container" role="status" aria-live="polite"></div>
+
+	<!-- Page Footer -->
+	<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/footer.php'; ?>
+</div>

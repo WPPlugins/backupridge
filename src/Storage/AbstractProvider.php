@@ -1,0 +1,178 @@
+<?php
+/**
+ * Abstract Storage Provider
+ *
+ * Base class for all storage providers. Defines the contract and common functionality.
+ *
+ * @package BackupRidge
+ * @since   1.0.0
+ */
+
+namespace BackupRidge\Storage;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Class AbstractProvider
+ *
+ * All storage providers SHALL extend this class and implement the abstract methods.
+ *
+ * @since 1.0.0
+ */
+abstract class AbstractProvider {
+
+	/**
+	 * Provider configuration array.
+	 *
+	 * @since 1.0.0
+	 * @var array<string, mixed>
+	 */
+	protected array $config;
+
+	/**
+	 * Constructor.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $config Provider configuration.
+	 */
+	public function __construct( array $config ) {
+		$this->config = $config;
+		if ( isset( $this->config['remote_path'] ) && \is_string( $this->config['remote_path'] ) && \function_exists( 'backupridge_normalize_storage_remote_path' ) ) {
+			$raw = (string) $this->config['remote_path'];
+			if ( '' !== trim( $raw ) ) {
+				$this->config['remote_path'] = \backupridge_normalize_storage_remote_path( $raw, $raw );
+			}
+		}
+	}
+
+	/**
+	 * Test the connection to the remote storage.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool True if connection is successful.
+	 */
+	abstract public function test_connection(): bool;
+
+	/**
+	 * Upload a file to the remote storage.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $local_path  Local file path.
+	 * @param string $remote_path Remote file path.
+	 * @return bool True on success.
+	 */
+	abstract public function upload_file( string $local_path, string $remote_path ): bool;
+
+	/**
+	 * Download a file from the remote storage.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $remote_path Remote file path.
+	 * @param string $local_path  Local file path to write to.
+	 * @return bool True on success.
+	 */
+	abstract public function download_file( string $remote_path, string $local_path ): bool;
+
+	/**
+	 * Delete a file from the remote storage.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $remote_path Remote file path.
+	 * @return bool True on success.
+	 */
+	abstract public function delete_file( string $remote_path ): bool;
+
+	/**
+	 * List files at a remote path.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $path Remote path to list (empty string for root).
+	 * @return array<int, array<string, mixed>> Array of file info arrays.
+	 */
+	abstract public function list_files( string $path = '' ): array;
+
+	/**
+	 * Get storage quota information.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array{used: int, total: int}|null Quota info or null if unsupported.
+	 */
+	abstract public function get_quota(): ?array;
+
+	/**
+	 * Whether this provider supports chunked/multipart uploads.
+	 *
+	 * Override in subclasses that implement MultipartUploadInterface.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool False by default.
+	 */
+	public function supports_chunked_upload(): bool {
+		return false;
+	}
+
+	/**
+	 * Build a full remote path for a given filename.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $filename The filename to append.
+	 * @return string Full remote path.
+	 */
+	public function get_remote_path( string $filename ): string {
+		$base = rtrim( $this->config['remote_path'] ?? '/backups', '/' );
+		return $base . '/' . $filename;
+	}
+
+	/**
+	 * Validate that all required configuration fields are present.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, string> $required_fields List of required field names.
+	 * @return void
+	 *
+	 * @throws \InvalidArgumentException If a required field is missing or empty.
+	 */
+	protected function validate_config( array $required_fields ): void {
+		foreach ( $required_fields as $field ) {
+			if ( ! isset( $this->config[ $field ] ) || '' === $this->config[ $field ] ) {
+				// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception messages caught by AjaxHandler and returned as JSON; never echoed directly.
+				if ( 'refresh_token' === $field ) {
+					throw new \InvalidArgumentException(
+						\__( 'Authorization required. Click the Connect button to sign in with your cloud account before saving or testing the connection.', 'backupridge' )
+					);
+				}
+				throw new \InvalidArgumentException(
+					sprintf(
+						/* translators: %s: field name */
+						\__( 'Missing required configuration field: %s', 'backupridge' ),
+						$field
+					)
+				);
+				// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+			}
+		}
+	}
+
+	/**
+	 * Get a configuration value with an optional default.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $key     Configuration key.
+	 * @param mixed  $default Default value if key is not set.
+	 * @return mixed Configuration value.
+	 */
+	protected function get_config( string $key, mixed $default = null ): mixed {
+		return $this->config[ $key ] ?? $default;
+	}
+}

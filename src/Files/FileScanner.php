@@ -1,0 +1,92 @@
+<?php
+/**
+ * File scanner for backup operations
+ *
+ * Recursively scans directories and collects file information.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Files;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Scans directories recursively and collects file information
+ *
+ *
+ * @since 1.0.0
+ */
+class FileScanner {
+
+	/**
+	 * Exclusion manager instance
+	 *
+	 * @var ExclusionManager
+	 */
+	private ExclusionManager $exclusions;
+
+	/**
+	 * Constructor
+	 *
+	 * @param ExclusionManager $exclusions Exclusion manager instance.
+	 */
+	public function __construct( ExclusionManager $exclusions ) {
+		$this->exclusions = $exclusions;
+	}
+
+	/**
+	 * Scan a directory recursively and return sorted file list
+	 *
+	 * @param string                $directory Directory path to scan.
+	 * @param ExclusionManager|null $override Optional exclusion manager (e.g. from job settings_snapshot via with_settings). When null, uses constructor instance.
+	 * @return array{files: array<int, array{path: string, size: int}>, total_bytes: int} Scan results.
+	 */
+	public function scan( string $directory, ?ExclusionManager $override = null ): array {
+		$files       = [];
+		$total_bytes = 0;
+		$directory   = rtrim( wp_normalize_path( $directory ), '/' );
+		$exclusions  = $override ?? $this->exclusions;
+
+		try {
+			$iterator = new \RecursiveIteratorIterator(
+				new \RecursiveDirectoryIterator(
+					$directory,
+					\RecursiveDirectoryIterator::SKIP_DOTS
+				),
+				\RecursiveIteratorIterator::LEAVES_ONLY
+			);
+
+			foreach ( $iterator as $item ) {
+				// LEAVES_ONLY already ensures we only get files, but verify for safety.
+				if ( ! $item->isFile() ) {
+					continue;
+				}
+
+				$path = wp_normalize_path( $item->getPathname() );
+				// Use resolved size so symlinks count target size (matches bytes written to archive).
+				$size = (int) @filesize( $path );
+
+				if ( $exclusions->is_excluded( $path, $size ) ) {
+					continue;
+				}
+
+				if ( ! $item->isReadable() ) {
+					// Log warning and skip.
+					do_action( 'backupridge_file_scan_warning', $path, 'File not readable' );
+					continue;
+				}
+
+				$files[]      = [ 'path' => $path, 'size' => $size ];
+				$total_bytes += $size;
+			}
+		} catch ( \UnexpectedValueException $e ) {
+			do_action( 'backupridge_file_scan_warning', $directory, $e->getMessage() );
+		}
+
+		usort( $files, fn( $a, $b ) => strcmp( $a['path'], $b['path'] ) );
+
+		return [ 'files' => $files, 'total_bytes' => $total_bytes ];
+	}
+}

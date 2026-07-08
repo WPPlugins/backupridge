@@ -1,0 +1,533 @@
+<?php
+/**
+ * Task manager for backup jobs
+ *
+ * Manages job creation, state transitions, and persistence.
+ *
+ * @package BackupRidge
+ */
+
+namespace BackupRidge\Core;
+
+use BackupRidge\Utils\OptionPersistence;
+
+/**
+ * Task manager class
+ */
+class TaskManager {
+	/**
+	 * Valid state transitions
+	 *
+	 * @var array<string, array<string>>
+	 */
+	private const VALID_TRANSITIONS = [
+		'queued'                  => [ 'pending', 'aborted' ],
+		'pending'                 => [ 'running', 'aborted' ],
+		'running'                 => [ 'complete', 'complete_with_warnings', 'failed', 'aborted' ],
+		'failed'                  => [ 'running', 'queued' ],
+		'complete'                => [],
+		'complete_with_warnings'  => [],
+		'aborted'                 => [],
+	];
+
+	/**
+	 * Create a new backup job
+	 *
+	 *
+	 * @param array<string, mixed> $data Job data.
+	 * @return array<string, mixed> Created job array.
+	 */
+	public function create_job( array $data ): array {
+		// Uniqueness: backupridge-YYYYMMDD-HHMMSS; append -1, -2, … if another job exists for the same second.
+		$base   = 'backupridge-' . \gmdate( 'Ymd-His' );
+		$job_id = $base;
+		$n      = 0;
+		while ( false !== \get_option( 'backupridge_job_' . $job_id, false ) ) {
+			++$n;
+			$job_id = $base . '-' . (string) $n;
+		}
+
+		$settings         = \get_option( 'backupridge_settings', [] );
+		$initial_interval = (int) ( $settings['resume_interval_initial'] ?? 120 );
+		$initial_interval = max( 60, min( 900, $initial_interval ) );
+
+		// Token used to authenticate non-logged-in loopback requests to resume a backup.
+		// WordPress nonces are user-specific, so resumptions that run as nopriv (self-call, cron) need a job-scoped token.
+		$resume_token = \function_exists( 'wp_generate_password' )
+			? \wp_generate_password( 24, false, false )
+			: \bin2hex( \random_bytes( 16 ) );
+
+		$snapshot = ( ! empty( $data['settings_snapshot'] ) && is_array( $data['settings_snapshot'] ) )
+			? $data['settings_snapshot']
+			: $settings;
+
+		$backup_start_time = \time();
+		$template_engine   = new FilenameTemplate();
+		$backup_name_stem  = null;
+
+
+		if ( null === $backup_name_stem ) {
+			$prefix_key       = $snapshot['filename_prefix'] ?? $settings['filename_prefix'] ?? 'backupridge';
+			$prefix           = $template_engine->resolve_prefix( $prefix_key, null, null );
+			$backup_name_stem = $template_engine->build_backup_stem( $prefix, $backup_start_time );
+		}
+
+		// Unguessable archive-filename component (C-1). Backups live under a web-accessible
+		// uploads path; a random suffix makes archive URLs non-enumerable even where the
+		// directory deny rules do not apply (e.g. nginx ignores .htaccess). Baked into
+		// backup_name_stem (the on-disk filename stem, used consistently by archiving,
+		// download matching, and orphan cleanup) but kept out of backup_name so the
+		// dashboard label stays clean.
+		$archive_secret    = \bin2hex( \random_bytes( 8 ) );
+		$display_name      = $backup_name_stem;
+		$backup_name_stem .= '-' . $archive_secret;
+
+		$job = [
+			'id'                   => $job_id,
+			'type'                 => $data['type'] ?? 'manual',
+			'status'               => $data['status'] ?? 'pending',
+			'current_phase'         => 'init',
+			'backup_components'    => $data['backup_components'] ?? [],
+			'remote_destinations'  => $data['remote_destinations'] ?? [],
+			'schedule_id'          => $data['schedule_id'] ?? null,
+			'note'                 => $data['note'] ?? '',
+			'resume_token'         => $resume_token,
+			'created_at'            => \time(),
+			'updated_at'            => \time(),
+			'resumption_count'      => 0,
+			'resume_interval'       => $initial_interval,
+			'settings_snapshot'    => $snapshot,
+			'backup_name_stem'     => $backup_name_stem,
+			'archive_secret'       => $archive_secret,
+			'backup_start_time'    => $backup_start_time,
+			'backup_name'          => $display_name,
+		];
+
+		if ( array_key_exists( 'scheduled_for', $data ) ) {
+			$job['scheduled_for'] = $data['scheduled_for'];
+		}
+		if ( array_key_exists( 'queued_at', $data ) ) {
+			$job['queued_at'] = $data['queued_at'];
+		}
+		if ( array_key_exists( 'source_fingerprint', $data ) ) {
+			$job['source_fingerprint'] = $data['source_fingerprint'];
+		}
+
+		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
+		\do_action( 'backupridge_backup_started', $job_id, $job );
+
+		return $job;
+	}
+
+	/**
+	 * Get a job by ID
+	 *
+	 * Bypasses the options object cache before reading so callers always see the
+	 * latest persisted state. Without this, two dispatchers racing to start the
+	 * same job in the same second (e.g. a direct AJAX/queue start and a
+	 * WP-Cron/any-request resumption trigger) can each read a request-local
+	 * cached copy of the job option from before the other's write, so the
+	 * post-lock-acquisition re-read (BackupEngine::execute()) fails to see that
+	 * the job already completed and re-runs it from `init` (#297).
+	 *
+	 * @param string $job_id Job ID.
+	 * @return array<string, mixed>|null Job array or null if not found.
+	 */
+	public function get_job( string $job_id ): ?array {
+		$option_name = 'backupridge_job_' . $job_id;
+		\wp_cache_delete( $option_name, 'options' );
+		$job = \get_option( $option_name, null );
+		return is_array( $job ) ? $job : null;
+	}
+
+	/**
+	 * Update a job
+	 *
+	 * @param string               $job_id Job ID.
+	 * @param array<string, mixed> $data   Data to update.
+	 * @return void
+	 */
+	public function update_job( string $job_id, array $data ): void {
+		$job = $this->get_job( $job_id );
+		if ( null === $job ) {
+			return;
+		}
+
+		$job               = array_merge( $job, $data );
+		$job['updated_at'] = \time();
+
+		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
+	}
+
+	/**
+	 * Transition job status
+	 *
+	 *
+	 * @param string      $job_id       Job ID.
+	 * @param string      $new_status   New status.
+	 * @param string|null $error_message Optional error message when transitioning to 'failed'.
+	 * @return void
+	 * @throws \RuntimeException If transition is invalid.
+	 */
+	public function transition_status( string $job_id, string $new_status, ?string $error_message = null ): void {
+		$job = $this->get_job( $job_id );
+		if ( null === $job ) {
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic; caught before any output.
+			throw new \RuntimeException( "Job not found: {$job_id}" );
+		}
+
+		$old_status = $job['status'] ?? 'pending';
+		if ( ! $this->is_valid_transition( $old_status, $new_status ) ) {
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic; caught before any output.
+			throw new \RuntimeException( "Invalid transition: {$old_status} → {$new_status}" );
+		}
+
+		$job['status']     = $new_status;
+		$job['updated_at'] = \time();
+		if ( 'failed' === $new_status && null !== $error_message ) {
+			$job['error_message'] = $error_message;
+		}
+
+		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
+		\do_action( 'backupridge_backup_status_changed', $job_id, $old_status, $new_status );
+	}
+
+	/**
+	 * List all jobs with pagination
+	 *
+	 *
+	 * @param int $page     Page number (1-based).
+	 * @param int $per_page Items per page.
+	 * @return array<string,mixed> Array with 'jobs', 'total', 'page', 'per_page'.
+	 */
+	public function list_jobs( int $page = 1, int $per_page = 20 ): array {
+		global $wpdb;
+
+		// Get all job option names.
+		$jobs = [];
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prefix scan on wp_options has no WP API equivalent; caching would return stale job lists during active backup runs.
+		$results = $wpdb->get_results(
+			"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE 'backupridge_job_%'",
+			ARRAY_A
+		);
+
+		foreach ( $results as $row ) {
+			$job_id = str_replace( 'backupridge_job_', '', $row['option_name'] );
+			$job    = $this->get_job( $job_id );
+			if ( $job ) {
+				$jobs[] = $job;
+			}
+		}
+
+		// Sort by created_at descending.
+		usort(
+			$jobs,
+			function ( $a, $b ) {
+				return ( $b['created_at'] ?? 0 ) <=> ( $a['created_at'] ?? 0 );
+			}
+		);
+
+		$total = count( $jobs );
+		$start = ( $page - 1 ) * $per_page;
+		$jobs  = array_slice( $jobs, $start, $per_page );
+
+		return [
+			'jobs'     => $jobs,
+			'total'    => $total,
+			'page'     => $page,
+			'per_page' => $per_page,
+		];
+	}
+
+	/**
+	 * Resolve the incremental mode of a job as a canonical role.
+	 *
+	 * `backup_type` is overloaded (#346): scheduling uses it for scope
+	 * (`files+db`|`files`|`db`) while older jobs also stored the incremental mode
+	 * (`full`|`incremental`) under it. The canonical field is now `incremental_role`
+	 * (`full`|`differential`). This shim reads the new field when present and falls
+	 * back to the legacy `backup_type` mode for jobs persisted before the rename, so
+	 * retention, restore, and the history UI never have to branch on job age.
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return string 'full' or 'differential'.
+	 */
+	public static function get_incremental_role( array $job ): string {
+		$role = isset( $job['incremental_role'] ) ? (string) $job['incremental_role'] : '';
+		if ( 'full' === $role || 'differential' === $role ) {
+			return $role;
+		}
+
+		// Legacy shim: pre-#346 jobs stored the mode under backup_type.
+		$legacy = isset( $job['backup_type'] ) ? (string) $job['backup_type'] : '';
+		return 'incremental' === $legacy ? 'differential' : 'full';
+	}
+
+	/**
+	 * Whether a job is a differential (incremental) backup, via the canonical role (#346).
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return bool
+	 */
+	public static function is_differential_job( array $job ): bool {
+		return 'differential' === self::get_incremental_role( $job );
+	}
+
+	/**
+	 * Get backup_name_stem values for complete "full" baseline jobs that a surviving
+	 * differential still depends on, so retention never prunes a baseline out from under it.
+	 *
+	 * Differential model (#344/#341): a restore needs exactly two archives — the baseline
+	 * and the chosen differential — so retention only has to protect the *current baseline
+	 * of each stream* while a differential in that same stream still points at it via
+	 * `incremental_baseline_id`. Differentials are independently prunable; a baseline becomes
+	 * eligible for pruning once a newer baseline supersedes it and its dependents are gone.
+	 *
+	 * Precise per-stream protection is used for jobs tagged with `incremental_baseline_id`
+	 * (post-#341). Pre-#341 legacy increments (no baseline id) fall back to the original
+	 * time-ordered "protect the nearest earlier full" heuristic (#328) — over-protecting at
+	 * worst, which is always safe. Consumers: Scheduler (retention), StorageManager (remote
+	 * prune), BackupListAjaxHandler (manual delete, #343).
+	 *
+	 * @since 1.29.0
+	 *
+	 * @return array<int, string> Baseline stems that must not be pruned while a dependent exists.
+	 */
+	public function get_protected_baseline_stems(): array {
+		$result = $this->list_jobs( 1, 1000 );
+		$jobs   = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+
+		$complete   = [];
+		$stem_by_id = [];
+		foreach ( $jobs as $job ) {
+			if ( ! is_array( $job ) ) {
+				continue;
+			}
+			$status = $job['status'] ?? '';
+			if ( 'complete' !== $status && 'complete_with_warnings' !== $status ) {
+				continue;
+			}
+			$stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$stem = $job['backup_name'];
+			}
+			if ( '' === $stem ) {
+				continue;
+			}
+			$id = isset( $job['id'] ) ? (string) $job['id'] : '';
+			if ( '' !== $id ) {
+				$stem_by_id[ $id ] = $stem;
+			}
+			$complete[] = [
+				'id'          => $id,
+				'stem'        => $stem,
+				'time'        => (int) ( $job['backup_start_time'] ?? $job['created_at'] ?? 0 ),
+				'role'        => self::get_incremental_role( $job ),
+				'baseline_id' => isset( $job['incremental_baseline_id'] ) ? (string) $job['incremental_baseline_id'] : '',
+			];
+		}
+
+		$protected = [];
+
+		// Precise per-stream protection: a surviving differential protects exactly the
+		// baseline job it points at (#341). A baseline whose id equals its own baseline_id
+		// (a full run tags itself) does not self-protect — only a *differential* dependent does.
+		foreach ( $complete as $entry ) {
+			if ( 'differential' !== $entry['role'] || '' === $entry['baseline_id'] ) {
+				continue;
+			}
+			if ( isset( $stem_by_id[ $entry['baseline_id'] ] ) ) {
+				$protected[ $stem_by_id[ $entry['baseline_id'] ] ] = true;
+			}
+		}
+
+		// Legacy fallback for pre-#341 increments that carry no baseline id: protect the
+		// nearest earlier full in time order, as before (#328).
+		$has_legacy = false;
+		foreach ( $complete as $entry ) {
+			if ( 'differential' === $entry['role'] && '' === $entry['baseline_id'] ) {
+				$has_legacy = true;
+				break;
+			}
+		}
+		if ( $has_legacy ) {
+			usort(
+				$complete,
+				static function ( array $a, array $b ): int {
+					return $a['time'] <=> $b['time'];
+				}
+			);
+			$current_baseline = null;
+			foreach ( $complete as $entry ) {
+				if ( 'differential' === $entry['role'] && '' === $entry['baseline_id'] ) {
+					if ( null !== $current_baseline ) {
+						$protected[ $current_baseline ] = true;
+					}
+					continue;
+				}
+				if ( 'full' === $entry['role'] ) {
+					$current_baseline = $entry['stem'];
+				}
+			}
+		}
+
+		return array_keys( $protected );
+	}
+
+	/**
+	 * Count surviving (complete) differentials that depend on a baseline job (#343).
+	 *
+	 * Under the differential model a differential's only chain dependency is the baseline it
+	 * points at via `incremental_baseline_id`. The manual-delete guard uses this to warn
+	 * before deleting a baseline that still has dependents.
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param string $baseline_job_id Baseline job id.
+	 * @return int Number of complete differentials pointing at the baseline.
+	 */
+	public function count_dependent_differentials( string $baseline_job_id ): int {
+		if ( '' === $baseline_job_id ) {
+			return 0;
+		}
+		$result = $this->list_jobs( 1, 1000 );
+		$jobs   = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+
+		$count = 0;
+		foreach ( $jobs as $job ) {
+			if ( ! is_array( $job ) ) {
+				continue;
+			}
+			$status = $job['status'] ?? '';
+			if ( 'complete' !== $status && 'complete_with_warnings' !== $status ) {
+				continue;
+			}
+			if ( 'differential' !== self::get_incremental_role( $job ) ) {
+				continue;
+			}
+			$job_baseline_id = isset( $job['incremental_baseline_id'] ) ? (string) $job['incremental_baseline_id'] : '';
+			if ( $job_baseline_id === $baseline_job_id ) {
+				++$count;
+			}
+		}
+		return $count;
+	}
+
+	/**
+	 * Get active jobs (pending or running) updated within the given seconds.
+	 *
+	 * Used for overlap detection: skip starting a new backup if another is active within the window.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $seconds Only include jobs whose updated_at is within this many seconds.
+	 * @return array<int, array<string, mixed>> List of job arrays.
+	 */
+	public function get_active_jobs_updated_within( int $seconds ): array {
+		global $wpdb;
+
+		$cutoff = \time() - $seconds;
+		$jobs   = [];
+		$names  = [];
+
+		if ( isset( $wpdb ) && $wpdb && method_exists( $wpdb, 'get_results' ) ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prefix scan on wp_options has no WP API equivalent; caching would return stale job lists during active backup runs.
+			$results = $wpdb->get_results(
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE 'backupridge_job_%'",
+				ARRAY_A
+			);
+			foreach ( $results as $row ) {
+				$names[] = $row['option_name'];
+			}
+		} elseif ( class_exists( 'OptionsStore' ) && method_exists( 'OptionsStore', 'get_keys_with_prefix' ) ) {
+			$names = \OptionsStore::get_keys_with_prefix( 'backupridge_job_' );
+		}
+
+		foreach ( $names as $option_name ) {
+			$job_id = str_replace( 'backupridge_job_', '', $option_name );
+			$job    = $this->get_job( $job_id );
+			if ( null === $job ) {
+				continue;
+			}
+			$status = $job['status'] ?? '';
+			if ( ! in_array( $status, [ 'pending', 'running' ], true ) ) {
+				continue;
+			}
+			$updated = (int) ( $job['updated_at'] ?? 0 );
+			if ( $updated < $cutoff ) {
+				continue;
+			}
+			$jobs[] = $job;
+		}
+
+		return $jobs;
+	}
+
+	/**
+	 * List jobs filtered by one or more statuses, FIFO order for queue.
+	 *
+	 * Sorted by queued_at ASC when present, else created_at ASC.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string> $statuses Statuses to include (e.g. [ 'queued' ]).
+	 * @param int           $limit    Maximum number of jobs to return (default 500).
+	 * @return array<int, array<string, mixed>> List of job arrays.
+	 */
+	public function list_jobs_by_status( array $statuses, int $limit = 500 ): array {
+		$result   = $this->list_jobs( 1, $limit );
+		$jobs     = $result['jobs'] ?? [];
+		$filtered = array_filter(
+			$jobs,
+			function ( $job ) use ( $statuses ) {
+				$s = $job['status'] ?? '';
+				return in_array( $s, $statuses, true );
+			}
+		);
+		usort(
+			$filtered,
+			function ( $a, $b ) {
+				$qa = $a['queued_at'] ?? $a['created_at'] ?? 0;
+				$qb = $b['queued_at'] ?? $b['created_at'] ?? 0;
+				return $qa <=> $qb;
+			}
+		);
+		return array_values( $filtered );
+	}
+
+	/**
+	 * Delete a job
+	 *
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	public function delete_job( string $job_id ): void {
+		$job = $this->get_job( $job_id );
+		\delete_option( 'backupridge_job_' . $job_id );
+		\delete_option( 'backupridge_checkpoints_' . $job_id );
+		\delete_option( 'backupridge_status_' . $job_id );
+
+		// Clear the pending resumption event. Args must match exactly: [ job_id, count ].
+		$rc = is_array( $job ) ? (int) ( $job['resumption_count'] ?? 0 ) : 0;
+		\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
+	}
+
+	/**
+	 * Check if transition is valid
+	 *
+	 * @param string $from Current status.
+	 * @param string $to   New status.
+	 * @return bool True if valid.
+	 */
+	private function is_valid_transition( string $from, string $to ): bool {
+		return isset( self::VALID_TRANSITIONS[ $from ] ) &&
+			in_array( $to, self::VALID_TRANSITIONS[ $from ], true );
+	}
+}

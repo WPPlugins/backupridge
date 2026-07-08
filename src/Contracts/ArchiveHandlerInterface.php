@@ -1,0 +1,107 @@
+<?php
+/**
+ * Archive handler interface
+ *
+ * Defines the contract for archive handlers.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Contracts;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Interface for archive handlers
+ *
+ *
+ * @since 1.0.0
+ */
+interface ArchiveHandlerInterface {
+
+	/**
+	 * Open an archive file for writing
+	 *
+	 * @param string $file_path Path to the archive file.
+	 * @return void
+	 */
+	public function open( string $file_path ): void;
+
+	/**
+	 * Add a file to the archive
+	 *
+	 * @param string $source_path   Path to the source file.
+	 * @param string $archive_path  Path within the archive.
+	 * @param bool   $compress      Whether to compress the file.
+	 * @return void
+	 */
+	public function add_file( string $source_path, string $archive_path, bool $compress = true ): void;
+
+	/**
+	 * Add string content to the archive
+	 *
+	 * @param string $content       Content to add.
+	 * @param string $archive_path Path within the archive.
+	 * @param bool   $compress     Whether to compress the content.
+	 * @return void
+	 */
+	public function add_string( string $content, string $archive_path, bool $compress = true ): void;
+
+	/**
+	 * Close the archive
+	 *
+	 * @return void
+	 */
+	public function close(): void;
+
+	/**
+	 * Get the total size of the archive(s)
+	 *
+	 * @return int Size in bytes.
+	 */
+	public function get_size(): int;
+
+	/**
+	 * Current part file size on disk (for split checks; uses the same path as end_batch size check).
+	 *
+	 * @return int Size in bytes.
+	 */
+	public function get_current_part_disk_size(): int;
+
+	/**
+	 * Get the number of archive parts
+	 *
+	 * @return int Number of parts.
+	 */
+	public function get_part_count(): int;
+
+	/**
+	 * Get paths to all archive parts
+	 *
+	 * @return string[] Array of file paths.
+	 */
+	public function get_all_part_paths(): array;
+
+	/**
+	 * End-of-batch callback for close-then-check splitting
+	 *
+	 * Called periodically (e.g., every 50 files) to close the archive, check its
+	 * compressed size on disk, and either reopen for append or open a new part.
+	 *
+	 * @return void
+	 */
+	public function end_batch(): void;
+
+	/**
+	 * Reopen the archive for resumption after a timeout or new request
+	 *
+	 * When the backup resumes in a new request, the handler is a fresh instance.
+	 * This method restores the handler state to the given part so appending can continue.
+	 *
+	 * @param string $base_path   Base archive path (same as passed to open() for part 1).
+	 * @param int    $part_number Current part number (1-based) to reopen for append.
+	 * @return void
+	 */
+	public function reopen_for_resumption( string $base_path, int $part_number ): void;
+}

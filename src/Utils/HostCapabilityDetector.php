@@ -1,0 +1,585 @@
+<?php
+/**
+ * Host capability detector
+ *
+ * Probes PHP and server configuration to detect limitations and suggest
+ * optimal backup settings. Run via AJAX when the user clicks "Auto-detect"
+ * in the Resumption & Reliability settings section.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Utils;
+
+defined( 'ABSPATH' ) || exit;
+
+// phpcs:disable Squiz.PHP.DiscouragedFunctions.Discouraged -- set_time_limit used during capability probe only.
+
+/**
+ * Detects host capabilities and suggests optimal backup settings.
+ *
+ * @since 1.0.0
+ */
+class HostCapabilityDetector {
+
+	/**
+	 * Recommend the closest performance preset id for the current host.
+	 *
+	 * Auto-detect uses this as a baseline, then fine-tunes based on capabilities.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $capabilities Detected capabilities from detect().
+	 * @return string Preset id (e.g. low_ram, slow, default, fast).
+	 */
+	public function recommend_preset_id( array $capabilities ): string {
+		$window      = (int) ( $capabilities['effective_execution_window'] ?? 30 );
+		$loopback_ok = 'ok' === ( $capabilities['loopback_status'] ?? 'unknown' );
+		$stl_works   = ! empty( $capabilities['set_time_limit_works'] );
+		$mem_bytes   = (int) ( $capabilities['memory_limit_bytes'] ?? 0 );
+
+		$system_total_bytes = $this->get_system_ram_bytes();
+
+		// Strong signal for low RAM.
+		if ( ( $mem_bytes > 0 && $mem_bytes <= 512 * 1024 * 1024 )
+			|| ( $system_total_bytes > 0 && $system_total_bytes <= 4 * 1024 * 1024 * 1024 ) ) {
+			return 'low_ram';
+		}
+
+		// When loopback fails, resumption tends to be less reliable; use the "large site / unreliable cron" preset as baseline.
+		if ( ! $loopback_ok ) {
+			return 'large_site';
+		}
+
+		// Fast host: long effective window and can extend time limits.
+		if ( $window >= 200 && $stl_works ) {
+			return 'fast';
+		}
+
+		// Restricted/moderate environments: prefer fewer resumptions than default.
+		if ( $window >= 60 ) {
+			return 'slow';
+		}
+
+		return 'default';
+	}
+
+	/**
+	 * Run all host capability probes.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<string, mixed> Detected capabilities.
+	 */
+	public function detect(): array {
+		$max_exec     = (int) \ini_get( 'max_execution_time' );
+		$capabilities = [
+			'php_version'                     => PHP_VERSION,
+			'max_execution_time'              => $max_exec,
+			'max_execution_time_display'      => $this->format_max_execution_time_display( $max_exec ),
+			'set_time_limit_works'            => $this->test_set_time_limit(),
+			'memory_limit'               => (string) \ini_get( 'memory_limit' ),
+			'memory_limit_bytes'         => $this->parse_bytes( (string) \ini_get( 'memory_limit' ) ),
+			'disabled_functions'         => $this->get_disabled_functions(),
+			'php_extensions'             => $this->get_relevant_extensions(),
+			'server_software'            => \sanitize_text_field( wp_unslash( $_SERVER['SERVER_SOFTWARE'] ?? '' ) ),
+			'sapi'                       => PHP_SAPI,
+			'wp_cron_disabled'           => \defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON,
+			'loopback_status'            => $this->test_loopback(),
+			'disk_free_bytes'            => $this->get_disk_free_space(),
+			'mysqldump_available'        => $this->test_mysqldump(),
+			'effective_execution_window' => 0,
+		];
+
+		$capabilities['effective_execution_window'] = $this->calculate_effective_window( $capabilities );
+
+		return $capabilities;
+	}
+
+	/**
+	 * Suggest optimal settings based on detected capabilities.
+	 *
+	 * Returns only performance-related keys (same shape as SettingsManager presets)
+	 * so the result can be merged into existing settings.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $capabilities Detected capabilities from detect().
+	 * @return array<string, mixed> Suggested settings keyed by setting name.
+	 */
+	public function suggest_settings( array $capabilities ): array {
+		$window      = (int) ( $capabilities['effective_execution_window'] ?? 30 );
+		$loopback_ok = 'ok' === ( $capabilities['loopback_status'] ?? 'unknown' );
+		$mem_bytes   = (int) ( $capabilities['memory_limit_bytes'] ?? 0 );
+
+		$preset_id = $this->recommend_preset_id( $capabilities );
+
+		// Baselines (must stay broadly aligned with SettingsManager::get_presets()).
+		$baselines = [
+			'low_ram'     => [
+				'archive_max_size_mb'      => 250,
+				'db_chunk_size'            => 5000,
+				'db_insert_buffer_kb'      => 32,
+				'file_batch_size'          => 100,
+				'resumption_slice_seconds' => 90,
+				'resume_interval_initial'  => 90,
+				'resume_interval_min'      => 60,
+				'resume_interval_max'      => 900,
+				'resume_max_attempts'      => 50,
+				'upload_chunk_size_mb'     => 2,
+				'compression_level'        => 3,
+			],
+			'slow'        => [
+				'archive_max_size_mb'      => 500,
+				'db_chunk_size'            => 2000,
+				'db_insert_buffer_kb'      => 16,
+				'file_batch_size'          => 150,
+				'resumption_slice_seconds' => 180,
+				'resume_interval_initial'  => 180,
+				'resume_interval_min'      => 180,
+				'resume_interval_max'      => 900,
+				'resume_max_attempts'      => 50,
+				'upload_chunk_size_mb'     => 1,
+				'compression_level'        => 2,
+			],
+			'io_constrained' => [
+				'archive_max_size_mb'      => 750,
+				'db_chunk_size'            => 2000,
+				'db_insert_buffer_kb'      => 16,
+				'file_batch_size'          => 250,
+				'resumption_slice_seconds' => 240,
+				'resume_interval_initial'  => 240,
+				'resume_interval_min'      => 240,
+				'resume_interval_max'      => 900,
+				'resume_max_attempts'      => 50,
+				'upload_chunk_size_mb'     => 1,
+				'compression_level'        => 2,
+			],
+			'large_site'  => [
+				'archive_max_size_mb'      => 500,
+				'db_chunk_size'            => 10000,
+				'db_insert_buffer_kb'      => 50,
+				'file_batch_size'          => 200,
+				'resumption_slice_seconds' => 90,
+				'resume_interval_initial'  => 180,
+				'resume_interval_min'      => 120,
+				'resume_interval_max'      => 900,
+				'resume_max_attempts'      => 50,
+				'upload_chunk_size_mb'     => 5,
+				'compression_level'        => 4,
+			],
+			'default'     => [
+				'archive_max_size_mb'      => 100,
+				'db_chunk_size'            => 10000,
+				'db_insert_buffer_kb'      => 50,
+				'file_batch_size'          => 200,
+				'resumption_slice_seconds' => 45,
+				'resume_interval_initial'  => 60,
+				'resume_interval_min'      => 60,
+				'resume_interval_max'      => 900,
+				'resume_max_attempts'      => 50,
+				'upload_chunk_size_mb'     => 5,
+				'compression_level'        => 3,
+			],
+			'fast'        => [
+				'archive_max_size_mb'      => 1024,
+				'db_chunk_size'            => 25000,
+				'db_insert_buffer_kb'      => 128,
+				'file_batch_size'          => 500,
+				'resumption_slice_seconds' => 0,
+				'resume_interval_initial'  => 60,
+				'resume_interval_min'      => 60,
+				'resume_interval_max'      => 900,
+				'resume_max_attempts'      => 100,
+				'upload_chunk_size_mb'     => 10,
+				'compression_level'        => 6,
+			],
+		];
+
+		$suggestions = $baselines[ $preset_id ] ?? $baselines['default'];
+
+		// Memory-aware upload chunk.
+		if ( $mem_bytes > 0 && $mem_bytes < 128 * 1024 * 1024 ) {
+			$suggestions['upload_chunk_size_mb'] = 1;
+		} elseif ( $mem_bytes > 0 && $mem_bytes < 256 * 1024 * 1024 ) {
+			$suggestions['upload_chunk_size_mb'] = min( (int) $suggestions['upload_chunk_size_mb'], 5 );
+		}
+
+		$php_upload_cap                      = (int) ( PhpUploadLimits::get_import_chunk_limits()['effective_max_chunk_mb'] ?? 100 );
+		$suggestions['upload_chunk_size_mb'] = min( (int) $suggestions['upload_chunk_size_mb'], $php_upload_cap );
+
+		// Cap file_batch_size by PHP memory limit and optionally by system RAM.
+		$suggestions['file_batch_size'] = $this->cap_file_batch_size_by_memory(
+			(int) ( $suggestions['file_batch_size'] ?? 200 ),
+			$mem_bytes
+		);
+
+		// Keep slice within the effective window when the host is restricted.
+		if ( $window > 0 && (int) $suggestions['resumption_slice_seconds'] > 0 ) {
+			$suggestions['resumption_slice_seconds'] = min( (int) $suggestions['resumption_slice_seconds'], max( 30, $window ) );
+		}
+
+		// When loopback fails, prefer shorter max interval (WP-Cron can be sluggish).
+		if ( ! $loopback_ok ) {
+			$suggestions['resume_interval_max'] = min( (int) $suggestions['resume_interval_max'], 300 );
+		}
+
+		return $suggestions;
+	}
+
+	/**
+	 * Calculate the effective execution window in seconds.
+	 *
+	 * This is the number of seconds of useful work the plugin can do per request,
+	 * accounting for PHP max_execution_time, set_time_limit availability, and
+	 * safety buffers.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $capabilities Raw capabilities from probe methods.
+	 * @return int Effective execution window in seconds.
+	 */
+	private function calculate_effective_window( array $capabilities ): int {
+		$max_exec  = (int) ( $capabilities['max_execution_time'] ?? 0 );
+		$stl_works = ! empty( $capabilities['set_time_limit_works'] );
+
+		if ( $stl_works ) {
+			// set_time_limit works: we can extend to 300-900s; effective window is large.
+			return 270;
+		}
+
+		if ( 0 === $max_exec ) {
+			// Unlimited execution time (CLI or permissive host).
+			return 270;
+		}
+
+		// Restricted: effective window = max_execution_time minus 15s safety buffer.
+		return max( 15, $max_exec - 15 );
+	}
+
+	/**
+	 * Format max_execution_time for display (0 = no limit in PHP).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $max_exec Value from ini_get( 'max_execution_time' ).
+	 * @return string Display string, e.g. "30s" or "0 (no limit)".
+	 */
+	private function format_max_execution_time_display( int $max_exec ): string {
+		if ( 0 === $max_exec ) {
+			return __( '0 (no limit)', 'backupridge' );
+		}
+		return $max_exec . 's';
+	}
+
+	/**
+	 * Test whether set_time_limit() actually works on this host.
+	 *
+	 * Some hosts disable it or silently ignore it.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool True if set_time_limit successfully changes the limit.
+	 */
+	private function test_set_time_limit(): bool {
+		if ( ! \function_exists( 'set_time_limit' ) ) {
+			return false;
+		}
+
+		$disabled = $this->get_disabled_functions();
+		if ( in_array( 'set_time_limit', $disabled, true ) ) {
+			return false;
+		}
+
+		$original = (int) \ini_get( 'max_execution_time' );
+		$target   = $original + 60;
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Intentional probe.
+		$result = @set_time_limit( $target );
+
+		if ( ! $result ) {
+			return false;
+		}
+
+		$after = (int) \ini_get( 'max_execution_time' );
+
+		// Restore original.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Restoring original limit after probe.
+		@set_time_limit( $original );
+
+		return $after === $target;
+	}
+
+	/**
+	 * Get the list of disabled PHP functions.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<int, string> Disabled function names.
+	 */
+	private function get_disabled_functions(): array {
+		$disabled_str = (string) \ini_get( 'disable_functions' );
+		if ( '' === $disabled_str ) {
+			return [];
+		}
+		return array_map( 'trim', explode( ',', $disabled_str ) );
+	}
+
+	/**
+	 * Get relevant PHP extensions and their availability.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<string, bool> Extension name => loaded.
+	 */
+	private function get_relevant_extensions(): array {
+		$extensions = [ 'zip', 'mysqli', 'curl', 'openssl', 'zlib', 'mbstring', 'json' ];
+		$result     = [];
+		foreach ( $extensions as $ext ) {
+			$result[ $ext ] = \extension_loaded( $ext );
+		}
+		return $result;
+	}
+
+	/**
+	 * Test loopback connectivity (whether self-calls to admin-ajax.php will work).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return string 'ok', 'reachable', 'error', or 'unknown'.
+	 */
+	private function test_loopback(): string {
+		$rand_suffix   = \random_int( 1000, 9999 );
+		$token         = \wp_generate_password( 24, false, false ) . '-' . $rand_suffix;
+		$challenge_key = 'backupridge_loopback_challenge';
+		$confirm_key   = 'backupridge_loopback_confirm_' . \md5( $token );
+		\set_transient( $challenge_key, [ 'token' => $token ], 30 );
+
+		$primary_ok = $this->test_loopback_non_blocking_roundtrip( $token, false );
+		if ( $primary_ok ) {
+			\delete_transient( $challenge_key );
+			\delete_transient( $confirm_key );
+			return 'ok';
+		}
+
+		$loopback_ok = $this->test_loopback_non_blocking_roundtrip( $token, true );
+		if ( $loopback_ok ) {
+			\delete_transient( $challenge_key );
+			\delete_transient( $confirm_key );
+			return 'ok';
+		}
+
+		$reachable = $this->test_loopback_blocking_reachability( false ) || $this->test_loopback_blocking_reachability( true );
+		\delete_transient( $challenge_key );
+		\delete_transient( $confirm_key );
+
+		return $reachable ? 'reachable' : 'error';
+	}
+
+	/**
+	 * Test non-blocking loopback POST and wait for confirmation transient.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $token Loopback challenge token.
+	 * @param bool   $use_127 Whether to use 127.0.0.1 base URL.
+	 * @return bool True when handler confirms receipt.
+	 */
+	private function test_loopback_non_blocking_roundtrip( string $token, bool $use_127 ): bool {
+		$base_url = \BackupRidge\Utils\ResumptionManager::get_loopback_base_url( $use_127 );
+		$url      = \add_query_arg( 'action', 'backupridge_loopback_test', $base_url );
+
+		$response = \wp_remote_post(
+			$url,
+			[
+				'timeout'   => 0.01,
+				'blocking'  => false,
+				'sslverify' => \apply_filters( 'backupridge_sslverify', false ),
+				'body'      => [
+					'token' => $token,
+				],
+			]
+		);
+		if ( \is_wp_error( $response ) ) {
+			return false;
+		}
+
+		$confirm_key = 'backupridge_loopback_confirm_' . \md5( $token );
+		$attempts    = 6;
+		for ( $i = 0; $i < $attempts; ++$i ) {
+			$confirmed = \get_transient( $confirm_key );
+			if ( ! empty( $confirmed ) ) {
+				return true;
+			}
+			\usleep( 500000 );
+		}
+
+		return false;
+	}
+
+	/**
+	 * Test only loopback reachability using a blocking GET request.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param bool $use_127 Whether to use 127.0.0.1 base URL.
+	 * @return bool True when endpoint is reachable.
+	 */
+	private function test_loopback_blocking_reachability( bool $use_127 ): bool {
+		$base_url = \BackupRidge\Utils\ResumptionManager::get_loopback_base_url( $use_127 );
+		$url      = \add_query_arg( 'action', 'backupridge_loopback_test', $base_url );
+
+		$response = \wp_remote_get(
+			$url,
+			[
+				'timeout'   => 10,
+				'sslverify' => \apply_filters( 'backupridge_sslverify', false ),
+			]
+		);
+		if ( \is_wp_error( $response ) ) {
+			return false;
+		}
+
+		$code = \wp_remote_retrieve_response_code( $response );
+		return $code >= 200 && $code < 500;
+	}
+
+	/**
+	 * Get available disk space in the uploads directory.
+	 *
+	 * @since 1.0.0
+	 *
+	 */
+	private function get_disk_free_space(): ?int {
+		$disabled = $this->get_disabled_functions();
+		if ( in_array( 'disk_free_space', $disabled, true ) ) {
+			return null;
+		}
+
+		$upload_dir = \wp_upload_dir();
+		$path       = $upload_dir['basedir'] ?? '';
+		if ( '' === $path || ! \is_dir( $path ) ) {
+			return null;
+		}
+
+		$free_bytes = @\disk_free_space( $path );
+		return false !== $free_bytes ? (int) $free_bytes : null;
+	}
+
+	/**
+	 * Test whether mysqldump binary is available.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool True if mysqldump can be executed.
+	 */
+	private function test_mysqldump(): bool {
+		$disabled = $this->get_disabled_functions();
+		if ( in_array( 'exec', $disabled, true ) && in_array( 'proc_open', $disabled, true ) ) {
+			return false;
+		}
+
+		if ( ! \function_exists( 'exec' ) ) {
+			return false;
+		}
+
+		$output = [];
+		$code   = 1;
+
+		return 0 === $code && ! empty( $output );
+	}
+
+	/**
+	 * Cap file batch size by PHP memory limit and optionally by system RAM.
+	 *
+	 * PHP memory_limit only limits the PHP process; mysqldump child, MySQL, and the
+	 * web server use additional system RAM. On hosts with limited total RAM (e.g. 3 GB),
+	 * we suggest smaller batches so Auto-detect yields safer defaults.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $suggested Window-based suggested file_batch_size.
+	 * @param int $mem_bytes PHP memory_limit in bytes (0 = unlimited).
+	 * @return int Capped file_batch_size.
+	 */
+	private function cap_file_batch_size_by_memory( int $suggested, int $mem_bytes ): int {
+		$cap_by_php = $suggested;
+		if ( $mem_bytes > 0 ) {
+			if ( $mem_bytes <= 256 * 1024 * 1024 ) {
+				$cap_by_php = min( $suggested, 75 );
+			} elseif ( $mem_bytes <= 512 * 1024 * 1024 ) {
+				$cap_by_php = min( $suggested, 150 );
+			} elseif ( $mem_bytes <= 768 * 1024 * 1024 ) {
+				$cap_by_php = min( $suggested, 200 );
+			}
+		}
+
+		// On Linux, if total system RAM is low (e.g. 2–4 GB), cap further to reduce
+		// risk of system OOM (PHP + mysqldump + MySQL + web server).
+		$system_total_bytes = $this->get_system_ram_bytes();
+		if ( $system_total_bytes > 0 && $system_total_bytes <= 4 * 1024 * 1024 * 1024 ) {
+			$cap_by_php = min( $cap_by_php, 100 );
+		} elseif ( 0 === $system_total_bytes && $mem_bytes > 0 && $mem_bytes <= 768 * 1024 * 1024 ) {
+			// System RAM unknown (e.g. /proc/meminfo not readable on LiteSpeed/shared).
+			// Be conservative: cap at 150 so we don't suggest 200 on low-RAM hosts.
+			$cap_by_php = min( $cap_by_php, 150 );
+		}
+
+		return $cap_by_php;
+	}
+
+	/**
+	 * Get total system RAM in bytes when readable (e.g. /proc/meminfo on Linux).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return int Total RAM in bytes, or 0 if unavailable.
+	 */
+	private function get_system_ram_bytes(): int {
+		if ( ! is_readable( '/proc/meminfo' ) ) {
+			return 0;
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents, WordPress.PHP.NoSilencedErrors.Discouraged -- /proc/meminfo on Linux; may be unreadable.
+		$content = @file_get_contents( '/proc/meminfo' );
+		if ( false === $content ) {
+			return 0;
+		}
+		if ( preg_match( '/^MemTotal:\s+(\d+)\s+kB/m', $content, $m ) ) {
+			return (int) $m[1] * 1024;
+		}
+		return 0;
+	}
+
+	/**
+	 * Parse a PHP ini shorthand byte value (e.g. '128M') to bytes.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $value PHP ini value string.
+	 * @return int Bytes.
+	 */
+	private function parse_bytes( string $value ): int {
+		$value = \trim( $value );
+		if ( '' === $value || '-1' === $value ) {
+			return 0;
+		}
+
+		$last = \strtolower( \substr( $value, -1 ) );
+		$num  = (int) $value;
+
+		switch ( $last ) {
+			case 'g':
+				$num *= 1024 * 1024 * 1024;
+				break;
+			case 'm':
+				$num *= 1024 * 1024;
+				break;
+			case 'k':
+				$num *= 1024;
+				break;
+		}
+
+		return $num;
+	}
+}

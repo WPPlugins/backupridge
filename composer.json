@@ -1,0 +1,59 @@
+{
+    "name": "torstava/backupridge",
+    "description": "Reliable WordPress backup plugin with resumable backups and remote storage",
+    "type": "wordpress-plugin",
+    "license": "GPL-2.0-or-later",
+    "version": "1.29.0",
+    "require": {
+        "php": "^8.0",
+        "dragonmantank/cron-expression": "^3.3"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^9.6",
+        "yoast/phpunit-polyfills": "^2.0",
+        "wp-coding-standards/wpcs": "^3.0",
+        "phpcompatibility/phpcompatibility-wp": "^2.1",
+        "phpstan/phpstan": "^1.10",
+        "doctrine/instantiator": "^1.5.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "BackupRidge\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "BackupRidge\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit --configuration tests/phpunit-unit.xml",
+        "test:unit": "phpunit --configuration tests/phpunit-unit.xml",
+        "test:integration": "phpunit --configuration tests/phpunit-integration.xml",
+        "test:integration:slow": "phpunit --configuration tests/phpunit-integration.xml --group slow",
+        "test:all": [
+            "@test:unit",
+            "@test:integration"
+        ],
+        "test:coverage": "php -d pcov.enabled=1 -d pcov.directory=src vendor/bin/phpunit --configuration tests/phpunit-unit.xml --coverage-text",
+        "test:ci": [
+            "@lint",
+            "@analyze",
+            "@test:unit",
+            "@test:integration"
+        ],
+        "lint": "vendor/bin/phpcs",
+        "lint:reviewer": "phpcs --standard=phpcs-reviewer.xml --ignore-annotations -p",
+        "lint:compat": "phpcs --standard=phpcs-compat.xml -p",
+        "analyze": "vendor/bin/phpstan analyze --level=6 --memory-limit=512M src/"
+    },
+    "config": {
+        "allow-plugins": {
+            "dealerdirect/phpcodesniffer-composer-installer": true
+        },
+        "platform": {
+            "php": "8.0"
+        },
+        "platform-check": false
+    }
+}

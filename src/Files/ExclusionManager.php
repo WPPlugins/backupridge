@@ -1,0 +1,226 @@
+<?php
+/**
+ * Exclusion manager for file backup
+ *
+ * Manages file exclusion patterns for backup operations.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Files;
+
+defined( 'ABSPATH' ) || exit;
+
+use BackupRidge\Admin\SettingsManager;
+
+/**
+ * Manages file exclusion patterns for backup operations
+ *
+ *
+ * @since 1.0.0
+ */
+class ExclusionManager {
+
+	/**
+	 * Compiled PCRE patterns for exclusion
+	 *
+	 * @var string[]
+	 */
+	private array $patterns = [];
+
+	/**
+	 * Maximum file size in bytes for exclusion (0 = disabled)
+	 *
+	 * @var int
+	 */
+	private int $max_file_size_bytes = 0;
+
+	/**
+	 * Settings manager (stored for with_settings clone).
+	 *
+	 * @var SettingsManager
+	 */
+	private SettingsManager $settings_manager;
+
+	/**
+	 * Constructor
+	 *
+	 * @param SettingsManager      $settings_manager Settings manager instance.
+	 * @param array<string, mixed> $override_settings Optional override for custom_exclusion_patterns and exclude_files_larger_than_mb (e.g. from job settings_snapshot).
+	 */
+	public function __construct( SettingsManager $settings_manager, array $override_settings = [] ) {
+		$this->settings_manager = $settings_manager;
+		$settings               = ! empty( $override_settings ) ? $override_settings : $settings_manager->get_all();
+
+		$this->load_builtin_patterns();
+		$custom_patterns = $settings['custom_exclusion_patterns'] ?? [];
+		// Ensure custom_patterns is an array (default may be empty string).
+		if ( ! is_array( $custom_patterns ) ) {
+			$custom_patterns = [];
+		}
+		$this->load_custom_patterns( $custom_patterns );
+		$this->patterns = apply_filters( 'backupridge_exclusion_patterns', $this->patterns );
+
+		$max_mb                    = (int) ( $settings['exclude_files_larger_than_mb'] ?? 0 );
+		$this->max_file_size_bytes = $max_mb > 0 ? $max_mb * 1024 * 1024 : 0;
+	}
+
+	/**
+	 * Return a new instance using the given settings for exclusions (e.g. job settings_snapshot).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $settings Must contain custom_exclusion_patterns and/or exclude_files_larger_than_mb when overriding.
+	 * @return self New manager with merged/override settings.
+	 */
+	public function with_settings( array $settings ): self {
+		return new self( $this->settings_manager, $settings );
+	}
+
+	/**
+	 * Check whether a path should be excluded
+	 *
+	 * @param string $path Absolute file path.
+	 * @param int    $size File size in bytes (0 if unknown).
+	 * @return bool True if the file should be excluded.
+	 */
+	public function is_excluded( string $path, int $size = 0 ): bool {
+		$path = wp_normalize_path( $path );
+
+		foreach ( $this->patterns as $pattern ) {
+			// Patterns are validated when loaded, so errors should be rare.
+			// If a pattern is invalid, skip it (don't exclude the file).
+			$result = preg_match( $pattern, $path );
+			if ( false === $result ) {
+				// Invalid pattern - skip it.
+				continue;
+			}
+			if ( 1 === $result ) {
+				return true;
+			}
+		}
+
+		if ( $this->max_file_size_bytes > 0 && $size > $this->max_file_size_bytes ) {
+			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Get all exclusion patterns
+	 *
+	 * @return string[] Array of PCRE patterns.
+	 */
+	public function get_all_patterns(): array {
+		return $this->patterns;
+	}
+
+	/**
+	 * Load built-in exclusion patterns
+	 *
+	 * Excludes the effective backup base directory (where backups are stored)
+	 * so that earlier backups are not included in the current backup.
+	 *
+	 * @return void
+	 */
+	private function load_builtin_patterns(): void {
+		$backup_base        = $this->get_backup_base_for_exclusion();
+		$own_backup_pattern = ( '' !== $backup_base )
+			? '#' . preg_quote( wp_normalize_path( $backup_base ) . '/', '#' ) . '#'
+			: null;
+
+		$upload              = wp_upload_dir();
+		$uploads_backupridge = ( isset( $upload['basedir'] ) && '' !== $upload['basedir'] )
+			? '#' . preg_quote( wp_normalize_path( $upload['basedir'] . '/backupridge/' ), '#' ) . '#'
+			: null;
+
+		$this->patterns = array_filter(
+			[
+				// Own backup directory (effective base: backups/, tmp/, etc.) — avoid including prior backups.
+				$own_backup_pattern,
+				// Uploads-based backup directory (legacy / alternate location).
+				$uploads_backupridge,
+				// Other backup plugin directories.
+				'#/updraft/#i',
+				'#/ai1wm-backups/#i',
+				'#/backwpup/#i',
+				'#/(backups|backup-migration|backups-dup-lite|Dropbox_Backup|ShortpixelBackups|backup-guard)/#i',
+				// Cache and temp directories (exclude /tmp/ at start for test compatibility).
+				'#/(?<!^/tmp)(cache|wphb-cache|temp)/#i',
+				'#/wp-content/(cache|wphb-cache|tmp|temp)/#i',
+				// WebP conversion plugin cache — regeneratable, often 70k+ files.
+				'#/uploads-webpc/#i',
+				// Match /tmp/ directories that are actual temp dirs (not system /tmp/).
+				'#^/tmp/[^/]+/tmp/#i',
+				// WordPress upgrade.
+				'#/wp-content/upgrade/#i',
+				// Version control.
+				'#/\.(git|svn|hg)/#',
+				// This plugin's build/output directory (avoids permission issues and excludes build artifacts).
+				'#/backupridge/build/#',
+				// Test and dev artifacts (Playwright, Jest, node).
+				'#/test-results/#i',
+				'#/\.playwright-artifacts[^/]*/#i',
+				'#/node_modules/#i',
+				'#/\.nyc_output/#i',
+				'#/coverage/#i',
+				// OS junk.
+				'#/\.DS_Store$#',
+				'#/Thumbs\.db$#i',
+				'#/desktop\.ini$#i',
+				// Editor temp files.
+				'#\.swp$#',
+				'#~$#',
+				'#\.bak$#',
+			]
+		);
+	}
+
+	/**
+	 * Get the effective backup base path for exclusion.
+	 *
+	 * Uses the same resolution as the plugin (backupridge_get_default_local_backup_path or fallbacks)
+	 * so that the directory where backups are stored is always excluded from file backup.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return string Backup base path (no trailing slash), or empty if not determinable.
+	 */
+	private function get_backup_base_for_exclusion(): string {
+		if ( function_exists( 'backupridge_get_default_local_backup_path' ) ) {
+			$base = backupridge_get_default_local_backup_path();
+			if ( '' !== $base ) {
+				return $base;
+			}
+		}
+		if ( function_exists( 'backupridge_get_uploads_basedir' ) ) {
+			$basedir = backupridge_get_uploads_basedir();
+			if ( '' !== $basedir ) {
+				return $basedir . '/backupridge';
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Load custom exclusion patterns from settings
+	 *
+	 * @param array $custom Array of custom PCRE patterns.
+	 * @return void
+	 */
+	private function load_custom_patterns( array $custom ): void {
+		foreach ( $custom as $pattern ) {
+			// Validate pattern by attempting to match empty string.
+			// preg_match returns: 1 (match), 0 (no match), false (error/invalid pattern).
+			// Suppress warnings for invalid patterns (they are expected and handled gracefully).
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Invalid patterns are expected and handled gracefully.
+			$result = @preg_match( $pattern, '' );
+			if ( false !== $result ) {
+				// Pattern is valid (returns 0 or 1, not false).
+				$this->patterns[] = $pattern;
+			}
+		}
+	}
+}

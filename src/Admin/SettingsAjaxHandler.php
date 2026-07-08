@@ -1,0 +1,586 @@
+<?php
+/**
+ * AJAX handlers for settings, preferences, and diagnostic endpoints.
+ *
+ * @package BackupRidge
+ */
+
+namespace BackupRidge\Admin;
+
+use BackupRidge\Core\FilenameTemplate;
+use BackupRidge\Utils\WebhookPayloadBuilder;
+
+defined( 'ABSPATH' ) || exit;
+
+// phpcs:disable WordPress.Security.NonceVerification.Missing, WordPress.Security.NonceVerification.Recommended -- Nonce verified in verify_request() before dispatching to handlers.
+// phpcs:disable WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Input sanitized in handler methods after verification.
+
+/**
+ * Handles AJAX requests for plugin settings, preferences, diagnostics, and onboarding.
+ *
+ * @since 1.27.0
+ */
+class SettingsAjaxHandler extends AjaxHandler {
+
+	/**
+	 * Register wp_ajax hooks for settings and diagnostic endpoints.
+	 *
+	 * @return void
+	 */
+	public function register_hooks(): void {
+		\add_action( 'wp_ajax_backupridge_save_settings', [ $this, 'handle_save_settings' ] );
+		\add_action( 'wp_ajax_backupridge_reset_settings', [ $this, 'handle_reset_settings' ] );
+		\add_action( 'wp_ajax_backupridge_send_test_email', [ $this, 'handle_send_test_email' ] );
+		\add_action( 'wp_ajax_backupridge_test_webhook', [ $this, 'handle_test_webhook' ] );
+		\add_action( 'wp_ajax_backupridge_validate_local_backup_subdirectory', [ $this, 'handle_validate_local_backup_subdirectory' ] );
+		\add_action( 'wp_ajax_backupridge_preview_filename_prefix', [ $this, 'handle_preview_filename_prefix' ] );
+		\add_action( 'wp_ajax_backupridge_save_dashboard_preferences', [ $this, 'handle_save_dashboard_preferences' ] );
+		\add_action( 'wp_ajax_backupridge_save_dashboard_list_preferences', [ $this, 'handle_save_dashboard_list_preferences' ] );
+		\add_action( 'wp_ajax_backupridge_dismiss_onboarding', [ $this, 'handle_dismiss_onboarding' ] );
+		\add_action( 'wp_ajax_backupridge_dismiss_setup_strip', [ $this, 'handle_dismiss_setup_strip' ] );
+		\add_action( 'wp_ajax_backupridge_save_onboarding_step', [ $this, 'handle_save_onboarding_step' ] );
+		\add_action( 'wp_ajax_backupridge_detect_host', [ $this, 'handle_detect_host' ] );
+		\add_action( 'wp_ajax_backupridge_loopback_test', [ $this, 'handle_loopback_test' ] );
+		\add_action( 'wp_ajax_nopriv_backupridge_loopback_test', [ $this, 'handle_loopback_test' ] );
+	}
+
+	/**
+	 * Handle save_settings AJAX request.
+	 *
+	 *
+	 * @return void
+	 */
+	public function handle_save_settings(): void {
+		\backupridge_verify_ajax_request();
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.InputNotValidated -- Nonce verified in verify_request(), sanitized by SettingsManager::validate().
+		$settings = \wp_unslash( $_POST['settings'] ?? $_POST );
+		if ( isset( $settings['local_backup_subdirectory'] ) ) {
+			if ( ! \is_scalar( $settings['local_backup_subdirectory'] ) ) {
+				$settings['local_backup_subdirectory'] = '';
+			} else {
+				$local_subdirectory = \sanitize_text_field( (string) $settings['local_backup_subdirectory'] );
+				$local_subdirectory = '' !== $local_subdirectory ? \trim( \str_replace( '\\', '/', $local_subdirectory ) ) : '';
+				$path_check         = \backupridge_validate_local_backup_subdirectory( $local_subdirectory );
+				if ( empty( $path_check['ok'] ) ) {
+					$settings['local_backup_subdirectory'] = '';
+				}
+			}
+		}
+
+		$result = $this->settings_manager->validate( $settings );
+
+		if ( ! $result['valid'] ) {
+			$this->send_error(
+				\__( 'Validation failed.', 'backupridge' ),
+				400,
+				$result['errors']
+			);
+			return;
+		}
+
+		try {
+			$this->settings_manager->save( $settings );
+		} catch ( \InvalidArgumentException $e ) {
+			$this->send_error( $e->getMessage(), 400 );
+			return;
+		}
+
+		$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
+		if ( $scheduler ) {
+			try {
+				$scheduler->save_schedule( $result['sanitized'] );
+			} catch ( \Exception $e ) {
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log( 'WBP: Failed to save schedule: ' . $e->getMessage() );
+				}
+			}
+		} elseif ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log( 'WBP: Scheduler not available when saving settings' );
+		}
+
+		$next_run = [ 'utc' => null, 'local' => null, 'local_display' => null ];
+		if ( $scheduler ) {
+			$next_run = $scheduler->get_next_run();
+		}
+
+		$cron_trigger_url = \function_exists( 'backupridge_get_cron_trigger_url' ) ? \backupridge_get_cron_trigger_url() : '';
+
+		$this->send_success(
+			[
+				'message'             => \__( 'Settings saved successfully.', 'backupridge' ),
+				'settings'            => $result['sanitized'],
+				'next_run'            => $next_run,
+				'cron_trigger_url'    => $cron_trigger_url,
+				'cron_trigger_key'    => \function_exists( 'backupridge_get_cron_trigger_key' ) ? \backupridge_get_cron_trigger_key() : '',
+				'cron_trigger_header' => \function_exists( 'backupridge_cron_trigger_header' ) ? \backupridge_cron_trigger_header() : 'X-BackupRidge-Cron-Key',
+			]
+		);
+	}
+
+	/**
+	 * Handle reset_settings AJAX request.
+	 *
+	 * Resets all settings to defaults (preserves storage_providers) and returns new settings for UI repopulation.
+	 *
+	 * @return void
+	 */
+	public function handle_reset_settings(): void {
+		\backupridge_verify_ajax_request();
+
+		try {
+			$settings = $this->settings_manager->reset_to_defaults();
+		} catch ( \Exception $e ) {
+			$this->send_error( \__( 'Failed to reset settings.', 'backupridge' ), 500 );
+			return;
+		}
+
+		$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
+		if ( $scheduler ) {
+			try {
+				$scheduler->save_schedule( $settings );
+			} catch ( \Exception $e ) {
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log( 'WBP: Failed to save schedule after reset: ' . $e->getMessage() );
+				}
+			}
+		}
+
+		$next_run = [ 'utc' => null, 'local' => null, 'local_display' => null ];
+		if ( $scheduler ) {
+			$next_run = $scheduler->get_next_run();
+		}
+		$cron_trigger_url = \function_exists( 'backupridge_get_cron_trigger_url' ) ? \backupridge_get_cron_trigger_url() : '';
+
+		$this->send_success(
+			[
+				'message'             => \__( 'Settings reset to defaults.', 'backupridge' ),
+				'settings'            => $settings,
+				'next_run'            => $next_run,
+				'cron_trigger_url'    => $cron_trigger_url,
+				'cron_trigger_key'    => \function_exists( 'backupridge_get_cron_trigger_key' ) ? \backupridge_get_cron_trigger_key() : '',
+				'cron_trigger_header' => \function_exists( 'backupridge_cron_trigger_header' ) ? \backupridge_cron_trigger_header() : 'X-BackupRidge-Cron-Key',
+			]
+		);
+	}
+
+	/**
+	 * Handle send_test_email AJAX request.
+	 *
+	 * @return void
+	 * @throws \Exception If request verification fails.
+	 */
+	public function handle_send_test_email(): void {
+		\backupridge_verify_ajax_request();
+		$settings = $this->settings_manager->get_all();
+		$to       = isset( $settings['notification_email'] ) && '' !== (string) $settings['notification_email']
+			? (string) $settings['notification_email']
+			: (string) \get_option( 'admin_email', '' );
+		if ( '' === $to || ! \is_email( $to ) ) {
+			$this->send_error( \__( 'Invalid notification email.', 'backupridge' ), 400 );
+			return;
+		}
+		$subject = \__( 'BackupRidge test email', 'backupridge' );
+		$body    = \__( 'This is a test email from BackupRidge notifications.', 'backupridge' );
+		$sent    = \wp_mail( $to, $subject, $body );
+		if ( ! $sent ) {
+			$this->send_error( \__( 'Failed to send test email.', 'backupridge' ), 500 );
+			return;
+		}
+		$this->send_success(
+			[
+				/* translators: %s: recipient email address. */
+				'message' => \sprintf( \__( 'Test email sent to %s.', 'backupridge' ), $to ),
+			]
+		);
+	}
+
+	/**
+	 * POST a test JSON payload to the configured webhook URL (Settings → Notifications).
+	 *
+	 * @since 1.22.0
+	 *
+	 * @return void
+	 */
+	public function handle_test_webhook(): void {
+		\backupridge_verify_ajax_request();
+
+		$raw = isset( $_POST['webhook_url'] ) && \is_string( $_POST['webhook_url'] ) ? \sanitize_text_field( \wp_unslash( $_POST['webhook_url'] ) ) : '';
+		$url = '' !== $raw ? (string) \esc_url_raw( $raw, [ 'http', 'https' ] ) : '';
+
+		if ( '' === $url || ! \wp_http_validate_url( $url ) ) {
+			$settings = $this->settings_manager->get_all();
+			$fallback = isset( $settings['webhook_url'] ) ? (string) $settings['webhook_url'] : '';
+			$fallback = '' !== $fallback ? (string) \esc_url_raw( $fallback, [ 'http', 'https' ] ) : '';
+			if ( '' !== $fallback && \wp_http_validate_url( $fallback ) ) {
+				$url = $fallback;
+			}
+		}
+
+		if ( '' === $url || ! \wp_http_validate_url( $url ) ) {
+			$this->send_error( \__( 'Enter a valid HTTP or HTTPS webhook URL.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$format_raw = isset( $_POST['webhook_format'] ) && \is_string( $_POST['webhook_format'] ) ? \sanitize_text_field( \wp_unslash( $_POST['webhook_format'] ) ) : '';
+		$settings   = $this->settings_manager->get_all();
+		$format     = '' !== $format_raw
+			? WebhookPayloadBuilder::normalize_format( $format_raw )
+			: WebhookPayloadBuilder::normalize_format( (string) ( $settings['webhook_format'] ?? WebhookPayloadBuilder::FORMAT_GENERIC ) );
+
+		$payload = [
+			'event'     => 'backupridge_test',
+			'timestamp' => \time(),
+			'site_url'  => \home_url( '/' ),
+		];
+		$body    = WebhookPayloadBuilder::encode_test( $format, $payload );
+
+		$response = \wp_remote_post(
+			$url,
+			[
+				'body'      => $body,
+				'headers'   => [ 'Content-Type' => 'application/json' ],
+				'timeout'   => 15,
+				'blocking'  => true,
+				'sslverify' => true,
+			]
+		);
+
+		if ( \is_wp_error( $response ) ) {
+			$this->send_error(
+				\sprintf(
+					/* translators: %s: Error message from HTTP client. */
+					\__( 'Webhook request failed: %s', 'backupridge' ),
+					$response->get_error_message()
+				),
+				502
+			);
+			return;
+		}
+
+		$code = (int) \wp_remote_retrieve_response_code( $response );
+		if ( $code < 200 || $code >= 300 ) {
+			$this->send_error(
+				\sprintf(
+					/* translators: %d: HTTP status code. */
+					\__( 'Webhook endpoint returned HTTP %d.', 'backupridge' ),
+					$code
+				),
+				502
+			);
+			return;
+		}
+
+		$this->send_success(
+			[
+				'message'     => \__( 'Test webhook delivered successfully.', 'backupridge' ),
+				'status_code' => $code,
+			]
+		);
+	}
+
+	/**
+	 * Handle validate_local_backup_subdirectory AJAX request (inline Settings check).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_validate_local_backup_subdirectory(): void {
+		\backupridge_verify_ajax_request();
+
+		$raw = isset( $_POST['subdirectory'] ) ? \sanitize_text_field( \wp_unslash( $_POST['subdirectory'] ) ) : '';
+
+		if ( ! \function_exists( 'backupridge_validate_local_backup_subdirectory' ) ) {
+			$this->send_error( \__( 'Subfolder validation is unavailable.', 'backupridge' ), 500 );
+			return;
+		}
+
+		$result = \backupridge_validate_local_backup_subdirectory( $raw );
+
+		if ( $result['ok'] ) {
+			$resolved = (string) $result['resolved'];
+			$this->send_success(
+				[
+					/* translators: %s: Resolved absolute filesystem path. */
+					'message'      => \sprintf( \__( 'Subfolder is valid and writable: %s', 'backupridge' ), $resolved ),
+					'resolved'     => $resolved,
+					'subdirectory' => (string) $result['subdirectory'],
+				]
+			);
+			return;
+		}
+
+		$code     = (string) $result['code'];
+		$resolved = (string) $result['resolved'];
+
+		$message = \__( 'Subfolder validation failed.', 'backupridge' );
+		switch ( $code ) {
+			case 'invalid_chars':
+				$message = \__( 'Use only letters, numbers, dashes, underscores, and forward slashes.', 'backupridge' );
+				break;
+			case 'traversal':
+				$message = \__( 'Absolute paths and traversal segments are not allowed.', 'backupridge' );
+				break;
+			case 'too_long':
+				$message = \__( 'Subfolder is too long.', 'backupridge' );
+				break;
+			case 'outside_uploads':
+				$message = \__( 'Could not resolve an uploads-based backup path.', 'backupridge' );
+				break;
+			case 'mkdir_failed':
+				$message = \__( 'The directory could not be created. Check permissions and parent folders.', 'backupridge' );
+				break;
+			case 'not_writable':
+				$message = \__( 'That directory is not writable by the web server.', 'backupridge' );
+				break;
+			default:
+				break;
+		}
+
+		$this->send_error(
+			$message,
+			400,
+			'' !== $resolved ? [ 'resolved' => $resolved ] : []
+		);
+	}
+
+
+	/**
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_preview_filename_prefix(): void {
+		\backupridge_verify_ajax_request();
+
+		$key     = isset( $_POST['prefix_key'] ) ? \sanitize_text_field( \wp_unslash( $_POST['prefix_key'] ) ) : 'backupridge';
+		$allowed = [ 'backupridge', 'site_url', 'site_name' ];
+		if ( ! \in_array( $key, $allowed, true ) ) {
+			$key = 'backupridge';
+		}
+
+		$engine = new FilenameTemplate();
+		$prefix = $engine->resolve_prefix( $key, null, null );
+		$stem   = $engine->build_backup_stem( $prefix, \time() );
+
+		$this->send_success(
+			[
+				'preview' => $stem,
+			]
+		);
+	}
+
+	/**
+	 * Handle save_dashboard_preferences AJAX request.
+	 *
+	 * Persists "What to back up", "Where to store", and "Note" for the dashboard form.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_save_dashboard_preferences(): void {
+		\backupridge_verify_ajax_request();
+
+		$allowed_components = [
+			'database', 'themes', 'plugins', 'mu_plugins', 'uploads',
+			'wp_content_other', 'wp_core',
+		];
+		$components         = [];
+		$raw_components     = isset( $_POST['components'] ) && \is_array( $_POST['components'] )
+			? \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['components'] ) )
+			: [];
+		foreach ( $allowed_components as $key ) {
+			$val                = isset( $raw_components[ $key ] ) ? (string) $raw_components[ $key ] : '';
+			$components[ $key ] = ( 'true' === $val || '1' === $val );
+		}
+
+		$destinations     = [];
+		$destinations_raw = isset( $_POST['destinations'] ) && \is_array( $_POST['destinations'] )
+			? \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['destinations'] ) )
+			: [];
+		foreach ( $destinations_raw as $d ) {
+			$destinations[] = $d;
+		}
+		if ( empty( $destinations ) ) {
+			$destinations = [ 'local' ];
+		}
+
+		$note = isset( $_POST['note'] ) ? \sanitize_text_field( \wp_unslash( $_POST['note'] ) ) : '';
+		$note = \strlen( $note ) > 255 ? \substr( $note, 0, 255 ) : $note;
+
+		$prefs = [
+			'components'  => $components,
+			'destinations' => $destinations,
+			'note'        => $note,
+		];
+		\BackupRidge\Utils\OptionPersistence::persist_with_retry( 'backupridge_dashboard_form_preferences', $prefs, true );
+
+		$this->send_success( [ 'message' => \__( 'Preferences saved.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Handle save_dashboard_list_preferences AJAX request.
+	 *
+	 * Persists backup history list view: filters, sort, and per-page.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_save_dashboard_list_preferences(): void {
+		\backupridge_verify_ajax_request();
+
+		$allowed_status     = [ 'complete', 'running', 'failed', 'aborted', 'queued', 'pending' ];
+		$allowed_components = [ 'database', 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
+		$allowed_sort_cols  = [ 'date', 'duration', 'size', 'status' ];
+		$allowed_directions = [ 'asc', 'desc' ];
+		$allowed_per_page   = [ 10, 25, 50 ];
+
+		$status_raw = isset( $_POST['status'] ) && \is_array( $_POST['status'] ) ? \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['status'] ) ) : [];
+		$status     = \array_values( \array_intersect( $status_raw, $allowed_status ) );
+
+		$date_from = isset( $_POST['date_from'] ) ? \sanitize_text_field( \wp_unslash( $_POST['date_from'] ) ) : '';
+		$date_to   = isset( $_POST['date_to'] ) ? \sanitize_text_field( \wp_unslash( $_POST['date_to'] ) ) : '';
+
+		$components_raw = isset( $_POST['components'] ) && \is_array( $_POST['components'] ) ? \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['components'] ) ) : [];
+		$components     = \array_values( \array_intersect( $components_raw, $allowed_components ) );
+
+		$storage = isset( $_POST['storage'] ) ? \sanitize_text_field( \wp_unslash( $_POST['storage'] ) ) : '';
+
+		$sort_column = isset( $_POST['sort_column'] ) ? \sanitize_text_field( \wp_unslash( $_POST['sort_column'] ) ) : 'date';
+		if ( ! \in_array( $sort_column, $allowed_sort_cols, true ) ) {
+			$sort_column = 'date';
+		}
+
+		$sort_direction = isset( $_POST['sort_direction'] ) ? \sanitize_text_field( \wp_unslash( $_POST['sort_direction'] ) ) : 'desc';
+		if ( ! \in_array( $sort_direction, $allowed_directions, true ) ) {
+			$sort_direction = 'desc';
+		}
+
+		$per_page = isset( $_POST['per_page'] ) ? (int) $_POST['per_page'] : 10;
+		if ( ! \in_array( $per_page, $allowed_per_page, true ) ) {
+			$per_page = 10;
+		}
+
+		$prefs = [
+			'filters'  => [
+				'status'     => $status,
+				'date_from'  => $date_from,
+				'date_to'    => $date_to,
+				'components' => $components,
+				'storage'    => $storage,
+			],
+			'sort'     => [
+				'column'    => $sort_column,
+				'direction' => $sort_direction,
+			],
+			'per_page' => $per_page,
+		];
+		\BackupRidge\Utils\OptionPersistence::persist_with_retry( 'backupridge_dashboard_list_preferences', $prefs, true );
+
+		$this->send_success( [ 'message' => \__( 'List preferences saved.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Handle dismiss_onboarding AJAX request.
+	 *
+	 * @return void
+	 * @throws \Exception If request verification fails.
+	 */
+	public function handle_dismiss_onboarding(): void {
+		\backupridge_verify_ajax_request();
+		\update_user_meta( \get_current_user_id(), 'backupridge_onboarding_dismissed', 1 );
+		\delete_user_meta( \get_current_user_id(), 'backupridge_onboarding_last_step' );
+		$this->send_success( [ 'message' => \__( 'Onboarding dismissed.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Persist dismissal of the dashboard setup checklist strip (per user).
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_setup_strip(): void {
+		\backupridge_verify_ajax_request();
+		\update_user_meta( \get_current_user_id(), 'backupridge_setup_strip_dismissed', 1 );
+		$this->send_success( [ 'message' => \__( 'Setup checklist dismissed.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Persist onboarding wizard step (0–3) for resume until Finish or Skip.
+	 *
+	 * @return void
+	 */
+	public function handle_save_onboarding_step(): void {
+		\backupridge_verify_ajax_request();
+		$step_raw = \sanitize_text_field( \wp_unslash( $_POST['step'] ?? '' ) );
+		$step     = \is_numeric( $step_raw ) ? (int) $step_raw : 0;
+		if ( $step < 0 || $step > 3 ) {
+			$step = 0;
+		}
+		\update_user_meta( \get_current_user_id(), 'backupridge_onboarding_last_step', $step );
+		$this->send_success( [ 'step' => $step ] );
+	}
+
+	/**
+	 * Handle detect_host AJAX request.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_detect_host(): void {
+		\backupridge_verify_ajax_request();
+
+		$detector     = new \BackupRidge\Utils\HostCapabilityDetector();
+		$capabilities = $detector->detect();
+		$suggestions  = $detector->suggest_settings( $capabilities );
+		$recommended  = $detector->recommend_preset_id( $capabilities );
+
+		$this->send_success(
+			[
+				'capabilities'       => $capabilities,
+				'suggestions'        => $suggestions,
+				'recommended_preset' => $recommended,
+			]
+		);
+	}
+
+	/**
+	 * Handle loopback self-call test.
+	 *
+	 * Confirms that a non-blocking POST to admin-ajax.php can execute a handler in
+	 * a separate request by validating the challenge token and writing a confirmation transient.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_loopback_test(): void {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Internal loopback probe, token-validated below.
+		$token = \sanitize_text_field( \wp_unslash( $_POST['token'] ?? $_GET['token'] ?? '' ) );
+		if ( '' === $token ) {
+			\status_header( 400 );
+			\wp_die( 'missing_token' );
+		}
+
+		$challenge = \get_transient( 'backupridge_loopback_challenge' );
+		if ( ! \is_array( $challenge ) || ! isset( $challenge['token'] ) || ! \is_string( $challenge['token'] ) ) {
+			\status_header( 403 );
+			\wp_die( 'invalid_challenge' );
+		}
+
+		$challenge_token = $challenge['token'];
+		$token_matches   = \function_exists( 'hash_equals' ) ? \hash_equals( $challenge_token, $token ) : ( $challenge_token === $token );
+		if ( ! $token_matches ) {
+			\status_header( 403 );
+			\wp_die( 'invalid_token' );
+		}
+
+		\set_transient( 'backupridge_loopback_confirm_' . \md5( $token ), '1', 30 );
+		\status_header( 200 );
+		\wp_die( 'ok' );
+	}
+}

@@ -1,0 +1,2178 @@
+<?php
+/**
+ * Restore orchestration engine.
+ *
+ * Runs pre-restore safety, archive extraction (with component filter and
+ * plugin-dir exclusion), and database import. Progress is persisted for
+ * polling via backupridge_get_restore_status.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Restore;
+
+defined( 'ABSPATH' ) || exit;
+
+// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception messages are not HTML output.
+// phpcs:disable WordPress.DB.DirectDatabaseQuery -- Restore runs raw SQL from backup; prepared statements not applicable.
+// phpcs:disable PluginCheck.Security.DirectDB -- Restore SQL is from our own export; escaping handled in export.
+
+use BackupRidge\Archive\FullStateManifest;
+use BackupRidge\Core\TaskManager;
+use BackupRidge\Database\DatabaseBackup;
+use BackupRidge\Progress\LogManager;
+use BackupRidge\Utils\LockManager;
+use BackupRidge\Utils\OptionPersistence;
+
+/**
+ * Restore orchestrator (REST-F-001, REST-F-003).
+ *
+ *
+ * @since 1.0.0
+ */
+class RestoreEngine {
+
+	/**
+	 * Option key prefix for restore status (fallback when file missing).
+	 *
+	 * @var string
+	 */
+	private const STATUS_OPTION_PREFIX = 'backupridge_restore_status_';
+
+	/**
+	 * Filename prefix for file-based restore status (survives DB import).
+	 *
+	 * @var string
+	 */
+	private const STATUS_FILE_PREFIX = 'restore-status-';
+
+	/**
+	 * WordPress core table name suffixes (longest first) for orphan-prefix detection after restore.
+	 *
+	 * @since 1.21.4
+	 *
+	 * @var array<int, string>
+	 */
+	private const WP_CORE_TABLE_SUFFIXES_FOR_PREFIX_CHECK = [
+		'term_relationships',
+		'term_taxonomy',
+		'commentmeta',
+		'postmeta',
+		'usermeta',
+		'termmeta',
+		'comments',
+		'options',
+		'posts',
+		'users',
+		'terms',
+		'links',
+	];
+
+	/**
+	 * Task manager.
+	 *
+	 * @var TaskManager
+	 */
+	private TaskManager $task_manager;
+
+	/**
+	 * Database backup (for pre-restore snapshot).
+	 *
+	 * @var DatabaseBackup
+	 */
+	private DatabaseBackup $db_backup;
+
+	/**
+	 * Log manager (for restore log).
+	 *
+	 * @var LogManager
+	 */
+	private LogManager $log_manager;
+
+	/**
+	 * Lock manager (guards the source job_id against concurrent backup resumption while restoring).
+	 *
+	 * @var LockManager
+	 */
+	private LockManager $lock_manager;
+
+	/**
+	 * Plugin base directory.
+	 *
+	 * @var string
+	 */
+	private string $backupridge_dir;
+
+	/**
+	 * Remote archive downloader (optional; for source=remote).
+	 *
+	 * @var RemoteArchiveDownloader|null
+	 */
+	private ?RemoteArchiveDownloader $remote_downloader;
+
+	/**
+	 * Constructor.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param TaskManager                  $task_manager      Task manager.
+	 * @param DatabaseBackup               $db_backup        Database backup (for pre-restore snapshot).
+	 * @param LogManager                   $log_manager      Log manager.
+	 * @param LockManager                  $lock_manager      Lock manager (held for the source job_id for the duration of the restore).
+	 * @param string                       $backupridge_dir          Plugin base directory (e.g. wp-content/backupridge).
+	 * @param RemoteArchiveDownloader|null $remote_downloader Optional. For restore from remote storage.
+	 */
+	public function __construct(
+		TaskManager $task_manager,
+		DatabaseBackup $db_backup,
+		LogManager $log_manager,
+		LockManager $lock_manager,
+		string $backupridge_dir,
+		?RemoteArchiveDownloader $remote_downloader = null
+	) {
+		$this->task_manager      = $task_manager;
+		$this->db_backup         = $db_backup;
+		$this->log_manager       = $log_manager;
+		$this->lock_manager      = $lock_manager;
+		$this->backupridge_dir   = $backupridge_dir;
+		$this->remote_downloader = $remote_downloader;
+	}
+
+	/**
+	 * Run restore for a job.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string                    $job_id         Backup job ID.
+	 * @param array<string>             $components     Components to restore (database, themes, plugins, uploads, wp_content_other, wp_core).
+	 * @param array<string, mixed>      $source_options Optional. 'source' => 'local'|'remote'|'upload', 'provider_id' => string, 'upload_path' => string, 'pre_restore_snapshot' => bool (export current DB to SQL before restore; optional, can be slow), 'acknowledge_incremental_restore' => bool (required to restore a standalone incremental job; see #329).
+	 * @param array<string, mixed>|null $job_override Optional. When restoring from uploaded file without a backup job (Quick Restore → Upload), pass a stub job.
+	 * @return void
+	 *
+	 * @throws \RuntimeException If job invalid or restore fails.
+	 */
+	public function run( string $job_id, array $components, array $source_options = [], ?array $job_override = null ): void {
+		$pre_restore_snapshot = ! empty( $source_options['pre_restore_snapshot'] );
+		$initial_message      = $pre_restore_snapshot
+			? __( 'Creating a safety copy of your database before restore…', 'backupridge' )
+			: __( 'Preparing restore…', 'backupridge' );
+		$this->set_restore_status( $job_id, [ 'phase' => 'safety', 'progress' => 0, 'message' => $initial_message ] );
+
+		// Default: single-archive restore. Overwritten below for a resolvable differential chain.
+		$chain_plan = [ 'mode' => 'standalone' ];
+
+		if ( null !== $job_override ) {
+			$job = $job_override;
+		} else {
+			$job = $this->task_manager->get_job( $job_id );
+			if ( null === $job ) {
+				$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => __( 'Job not found.', 'backupridge' ) ] );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+				throw new \RuntimeException( __( 'Job not found.', 'backupridge' ) );
+			}
+
+			if ( 'complete' !== ( $job['status'] ?? '' ) ) {
+				$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => __( 'Backup is not complete.', 'backupridge' ) ] );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+				throw new \RuntimeException( __( 'Backup is not complete.', 'backupridge' ) );
+			}
+
+			// Chain-aware restore for differential backups (#339). Under the differential
+			// model a restore needs exactly two archives: the baseline + the chosen
+			// differential. plan_restore_chain resolves the baseline within the job's own
+			// stream (#341) from the job metadata alone.
+			$chain_plan = $this->plan_restore_chain( $job, $source_options );
+			if ( 'error' === $chain_plan['mode'] ) {
+				$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $chain_plan['error'], 'error_code' => 'incremental_baseline_missing' ] );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+				throw new \RuntimeException( $chain_plan['error'] );
+			}
+			if ( 'legacy' === $chain_plan['mode'] && empty( $source_options['acknowledge_incremental_restore'] ) ) {
+				// Pre-redesign incremental job (no resolvable baseline) or uploaded differential:
+				// restoring it standalone silently produces an incomplete site (#329), so require
+				// explicit acknowledgement before proceeding.
+				$error = __( 'This backup only contains files that changed since an earlier full backup. Restoring it by itself will leave the site incomplete. Restore the most recent full backup first, or confirm to restore this incremental backup anyway.', 'backupridge' );
+				$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error, 'error_code' => 'incremental_standalone' ] );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+				throw new \RuntimeException( $error );
+			}
+		}
+
+		// Hold the source job's lock for the entire restore. The DB-import step below briefly
+		// rebuilds wp_options from the backup's own SQL dump before backupridge_* rows are
+		// re-overlaid, which can otherwise let a concurrent request see a stale "running" copy
+		// of this same job (AjaxHandler::reconcile_stale_job_if_needed) and resume it — running
+		// a second, spurious BackupEngine pass that overwrites this archive mid-restore.
+		if ( ! $this->lock_manager->acquire( $job_id, 120 ) ) {
+			$error = __( 'Another operation is currently active for this backup job. Please wait for it to finish before restoring.', 'backupridge' );
+			$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error ] );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+			throw new \RuntimeException( $error );
+		}
+
+		try {
+			$source = $source_options['source'] ?? 'local';
+
+			// Resolve archives from the chosen source (local, remote download, or upload path).
+			$archives = $this->resolve_archives_for_source( $job_id, $job, $source_options, $source );
+			if ( empty( $archives ) ) {
+				$error = $this->build_no_archives_error( $job );
+				$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error ] );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+				throw new \RuntimeException( $error );
+			}
+
+			$backup_components = $job['backup_components'] ?? [];
+			foreach ( $components as $comp ) {
+				if ( empty( $backup_components[ $comp ] ) ) {
+					continue; // Allow restoring subset; skip components not in backup.
+				}
+			}
+
+			// Save current URLs before DB import overwrites options (for search-replace).
+			$saved_current_site_url = function_exists( 'site_url' ) ? site_url() : '';
+			$saved_current_home_url = function_exists( 'home_url' ) ? home_url() : '';
+
+			// 1. Pre-restore safety (optional DB export + audit JSON).
+			$snapshot_created = false;
+			if ( $pre_restore_snapshot ) {
+				PreRestoreSafety::create_pre_restore_snapshot( $this->db_backup, $job_id, $this->backupridge_dir );
+				$snapshot_created = true;
+			}
+			PreRestoreSafety::log_restore_context( $this->backupridge_dir );
+			if ( $snapshot_created ) {
+				$this->log_manager->log( $job_id, 'info', __( 'Pre-restore database snapshot and restore audit context saved.', 'backupridge' ) );
+			} else {
+				$this->log_manager->log( $job_id, 'info', __( 'Restore audit context saved (no pre-restore database snapshot).', 'backupridge' ) );
+			}
+
+			$this->set_restore_status( $job_id, [ 'phase' => 'extract', 'progress' => 15, 'message' => __( 'Extracting files...', 'backupridge' ) ] );
+
+			// 2. Resolve archive paths (readable; decrypt to temp if backup was encrypted).
+			$extract_base = $this->backupridge_dir . '/tmp/restore-' . $job_id;
+			if ( ! is_dir( $extract_base ) ) {
+				wp_mkdir_p( $extract_base );
+			}
+
+			$archive_paths = $this->resolve_archive_paths( $archives, $job );
+			$archive_paths = $this->maybe_decrypt_archives( $archive_paths, $job, $extract_base );
+
+			// Chain restore (#339): resolve and decrypt the baseline's archives so it can be
+			// extracted first, with the differential applied over it. Done here (inside the
+			// lock) because remote sources download during resolution.
+			$baseline_archive_paths = [];
+			if ( 'chain' === $chain_plan['mode'] && is_array( $chain_plan['baseline_job'] ?? null ) ) {
+				$baseline_job           = $chain_plan['baseline_job'];
+				$baseline_source        = $this->resolve_archives_for_source( (string) $baseline_job['id'], $baseline_job, $source_options, $source );
+				$baseline_archive_paths = $this->resolve_archive_paths( $baseline_source, $baseline_job );
+				$baseline_archive_paths = $this->maybe_decrypt_archives( $baseline_archive_paths, $baseline_job, $extract_base . '/baseline' );
+				if ( empty( $baseline_archive_paths ) ) {
+					$error = $this->build_baseline_missing_error( $baseline_job );
+					$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error, 'error_code' => 'incremental_baseline_missing' ] );
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+					throw new \RuntimeException( $error );
+				}
+			}
+
+			$db_extract_dir = $extract_base . '/database';
+			wp_mkdir_p( $db_extract_dir );
+
+			$component_roots                  = $this->get_component_roots( $extract_base );
+			$extractor                        = new ArchiveExtractor();
+			$extract_opts                     = [
+				'components'       => $components,
+				'exclude_prefixes' => [ 'plugins/backupridge/' ],
+				'component_roots'  => $component_roots,
+			];
+			$throttle_last                    = 0.0;
+			$extract_opts['extract_progress'] = [
+				'done'     => 0,
+				'total'    => 0,
+				'callback' => function ( int $done, int $total ) use ( &$throttle_last, $job_id ): void {
+					$now = microtime( true );
+					if ( $total > 0 && $done < $total && ( $now - $throttle_last ) < 1.0 ) {
+						return;
+					}
+					$throttle_last = $now;
+					$this->lock_manager->refresh( $job_id );
+					$pct           = 15 + (int) ( ( $done / max( $total, 1 ) ) * 54 );
+					$pct           = min( $pct, 69 );
+					$extract_inner = (int) round( ( ( $pct - 15 ) / 54 ) * 100 );
+					if ( $extract_inner < 0 ) {
+						$extract_inner = 0;
+					}
+					if ( $extract_inner > 100 ) {
+						$extract_inner = 100;
+					}
+					$this->set_restore_status(
+						$job_id,
+						[
+							'phase'    => 'extract',
+							'progress' => $pct,
+							'message'  => sprintf(
+								/* translators: %d: approximate progress within the unpack step (0–100). */
+								__( 'Unpacking your backup files. Please wait—this can take a while. The screen may not update for a bit. (%d%% of this step.)', 'backupridge' ),
+								$extract_inner
+							),
+						]
+					);
+				},
+			];
+			// Extract the baseline first (chain restore, #339), then the differential over it
+			// so changed files overwrite the baseline copies.
+			if ( ! empty( $baseline_archive_paths ) ) {
+				$this->log_manager->log( $job_id, 'info', sprintf( 'Chain restore: extracting baseline %s before differential.', (string) ( $chain_plan['baseline_job']['id'] ?? '' ) ) );
+				$extractor->extract_to( $baseline_archive_paths, $extract_base, $extract_opts );
+			}
+
+			$extractor->extract_to( $archive_paths, $extract_base, $extract_opts );
+
+			// Deletion reconciliation (#339/#345): a differential ships only changed files, so
+			// after extracting baseline + differential, remove files that existed in the
+			// baseline but are absent from the differential's full-state manifest (i.e. deleted
+			// since the baseline) so the restored tree is an exact point-in-time copy.
+			if ( ! empty( $baseline_archive_paths ) ) {
+				$this->reconcile_chain_deletions( $job_id, $archive_paths, $baseline_archive_paths, $components, $component_roots );
+			}
+
+			$this->set_restore_status(
+				$job_id,
+				[
+					'phase'    => 'db',
+					'progress' => 70,
+					'message'  => __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen—please wait and keep this tab open.', 'backupridge' ),
+				]
+			);
+
+			// 3. Database restore.
+			$manifest = $job['manifest'] ?? [];
+			if ( in_array( 'database', $components, true ) ) {
+				$db_file = $this->resolve_database_sql_path( $db_extract_dir, $manifest );
+				if ( '' === $db_file || ! is_readable( $db_file ) ) {
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+					throw new \RuntimeException( __( 'No database SQL file found in the backup archive.', 'backupridge' ) );
+				}
+				$db_size = filesize( $db_file );
+				if ( false === $db_size || $db_size < 1 ) {
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+					throw new \RuntimeException( __( 'Database SQL file in the backup archive is empty.', 'backupridge' ) );
+				}
+				$manifest_prefix = $manifest['host_environment']['wordpress']['table_prefix'] ?? '';
+				$this->import_sql_file( $db_file, $manifest_prefix, $job_id );
+				$this->log_manager->log( $job_id, 'info', 'Database restore completed.' );
+			}
+
+			// 4. URL search-and-replace when site URL changed (REST-F-004).
+			$this->set_restore_status( $job_id, [ 'phase' => 'search_replace', 'progress' => 85, 'message' => __( 'Checking for URL changes...', 'backupridge' ) ] );
+			$this->maybe_run_search_replace( $job_id, $source_options, $saved_current_site_url, $saved_current_home_url, $manifest );
+
+			$warnings        = $this->verify_restore( $job_id, $components );
+			$complete_status = [
+				'phase'                        => 'complete',
+				'progress'                     => 100,
+				'message'                      => __( 'Restore complete.', 'backupridge' ),
+				'pre_restore_snapshot_created' => $snapshot_created,
+			];
+			if ( ! empty( $warnings ) ) {
+				$complete_status['warnings'] = $warnings;
+			}
+			$this->set_restore_status( $job_id, $complete_status );
+			$this->log_manager->log( $job_id, 'info', 'Restore completed successfully.' );
+		} catch ( \Throwable $e ) {
+			// Status update must succeed even when the DB is broken mid-import.
+			$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $e->getMessage() ] );
+			try {
+				$this->log_manager->log( $job_id, 'critical', $e->getMessage() );
+			} catch ( \Throwable $log_error ) {
+				// Best-effort — status file already persisted above.
+				unset( $log_error );
+			}
+			throw $e;
+		} finally {
+			$this->lock_manager->release( $job_id );
+		}
+	}
+
+	/**
+	 * Get path to file-based restore status (survives DB import during restore).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return string Absolute path to status file.
+	 */
+	private static function get_restore_status_file_path( string $job_id ): string {
+		$basedir = self::resolve_uploads_basedir();
+		if ( '' === $basedir ) {
+			return '';
+		}
+		// Always return the intended path when uploads exists; persist_restore_status() mkdirs
+		// uploads/backupridge. Requiring the directory here prevented file writes on first run
+		// and left status only in wp_options — which is wiped during DB import, so polling stuck on "pending".
+		$backupridge_dir = $basedir . '/backupridge';
+		$safe            = preg_replace( '/[^a-zA-Z0-9_-]/', '_', $job_id );
+		$safe            = substr( $safe, 0, 200 );
+		return $backupridge_dir . '/' . self::STATUS_FILE_PREFIX . $safe . '.json';
+	}
+
+	/**
+	 * Get the public URL of the restore status file for direct polling.
+	 *
+	 * During DB import, WordPress bootstrap fails (no DB connection), so the
+	 * AJAX status endpoint is unreachable. The frontend falls back to fetching
+	 * this URL directly — it serves a static JSON file with no DB dependency.
+	 *
+	 * @since 1.20.22
+	 *
+	 * @param string $job_id Job ID.
+	 * @return string Status file URL, or empty string if unavailable.
+	 */
+	public static function get_restore_status_url( string $job_id ): string {
+		$upload_dir = wp_upload_dir( null, false );
+		if ( ! empty( $upload_dir['baseurl'] ) ) {
+			$safe = preg_replace( '/[^a-zA-Z0-9_-]/', '_', $job_id );
+			$safe = substr( $safe, 0, 200 );
+			return $upload_dir['baseurl'] . '/backupridge/' . self::STATUS_FILE_PREFIX . $safe . '.json';
+		}
+		return '';
+	}
+
+	/**
+	 * Resolve uploads base directory without hard dependency on DB availability.
+	 *
+	 * During DB restore/import, wp_upload_dir() can fail when options tables are
+	 * temporarily unavailable. In that case this method returns empty string and
+	 * callers should fallback to option-based status.
+	 *
+	 * @since 1.20.9
+	 *
+	 * @return string Uploads base directory or empty string.
+	 */
+	private static function resolve_uploads_basedir(): string {
+		$basedir = '';
+
+		if ( function_exists( 'wp_upload_dir' ) ) {
+			try {
+				$upload_dir = wp_upload_dir();
+				$has_error  = ! empty( $upload_dir['error'] );
+				$basedir    = ! $has_error && isset( $upload_dir['basedir'] ) ? (string) $upload_dir['basedir'] : '';
+			} catch ( \Throwable $e ) {
+				// Ignore and return empty.
+				unset( $e );
+			}
+		}
+
+		if ( '' !== $basedir ) {
+			return $basedir;
+		}
+
+		return '';
+	}
+
+	/**
+	 * Get restore status for a job (file first, then option so status survives DB import).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return array<string, mixed> Status (phase, progress, message, error).
+	 */
+	public static function get_restore_status( string $job_id ): array {
+		$path = self::get_restore_status_file_path( $job_id );
+		if ( '' !== $path && is_readable( $path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local status file for restore polling.
+			$raw = file_get_contents( $path );
+			if ( false !== $raw ) {
+				$decoded = json_decode( $raw, true );
+				if ( is_array( $decoded ) && isset( $decoded['phase'] ) ) {
+					return $decoded;
+				}
+			}
+		}
+		$opt = [];
+		try {
+			$opt = get_option( self::STATUS_OPTION_PREFIX . $job_id, [] );
+		} catch ( \Throwable $e ) {
+			// DB can be temporarily unavailable mid-restore; return best effort.
+			unset( $e );
+		}
+		return is_array( $opt ) ? $opt : [];
+	}
+
+	/**
+	 * Persist restore status to file (and option) so polling survives DB import.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string               $job_id Job ID.
+	 * @param array<string, mixed> $status Status data.
+	 * @return void
+	 */
+	private static function persist_restore_status( string $job_id, array $status ): void {
+		$current = self::get_restore_status( $job_id );
+		$merged  = array_merge( $current, $status );
+
+		// Write file FIRST — this survives DB import (wp_options drop/recreate).
+		$path = self::get_restore_status_file_path( $job_id );
+		if ( '' !== $path ) {
+			$dir = dirname( $path );
+			if ( is_dir( $dir ) || wp_mkdir_p( $dir ) ) {
+				$json = wp_json_encode( $merged );
+				if ( false !== $json ) {
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Local status file for restore polling.
+					file_put_contents( $path, $json, LOCK_EX );
+				}
+			}
+		}
+
+		// Best-effort option persist. During DB import, wp_options may be
+		// dropped/recreated causing update_option to fail; file is authoritative.
+		try {
+			OptionPersistence::persist_with_retry( self::STATUS_OPTION_PREFIX . $job_id, $merged, false );
+		} catch ( \Throwable $e ) {
+			// Swallow — file already persisted above.
+			unset( $e );
+		}
+	}
+
+	/**
+	 * Set initial restore status before run() (so first poll sees a status).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	public static function set_initial_restore_status( string $job_id ): void {
+		self::persist_restore_status(
+			$job_id,
+			[ 'phase' => 'starting', 'progress' => 0, 'message' => __( 'Restore started.', 'backupridge' ) ]
+		);
+	}
+
+	/**
+	 * Persist a failed restore status for a job.
+	 *
+	 * Used as a fallback by AJAX endpoints when unexpected throwables occur.
+	 *
+	 * @since 1.17.2
+	 *
+	 * @param string $job_id Job ID.
+	 * @param string $error_message Error message to persist.
+	 *
+	 * @return void
+	 */
+	public static function set_failed_restore_status( string $job_id, string $error_message ): void {
+		self::persist_restore_status(
+			$job_id,
+			[
+				'phase' => 'failed',
+				'error' => $error_message,
+			]
+		);
+	}
+
+	/**
+	 * Set restore status for a job.
+	 *
+	 * @param string               $job_id Job ID.
+	 * @param array<string, mixed> $status Status data.
+	 * @return void
+	 */
+	protected function set_restore_status( string $job_id, array $status ): void {
+		self::persist_restore_status( $job_id, $status );
+	}
+
+	/**
+	 * Plan a chain restore for a differential backup (#339).
+	 *
+	 * Resolves the baseline the differential pairs with, within the job's own stream (#341),
+	 * - `standalone` — not a differential (single-archive restore, or a differential whose
+	 *   baseline is itself which cannot happen in practice);
+	 * - `chain`      — differential with a resolvable, complete baseline (`baseline_job` set);
+	 * - `legacy`     — differential with no resolvable baseline (pre-redesign job, or an
+	 *   uploaded differential): fall back to the #329 acknowledged-standalone restore;
+	 * - `error`      — differential whose named baseline is missing/incomplete: fail with an
+	 *   actionable message (`error` set).
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param array<string, mixed> $job            Job data.
+	 * @param array<string, mixed> $source_options Source options.
+	 * @return array{mode: string, baseline_job?: array<string, mixed>, error?: string}
+	 */
+	private function plan_restore_chain( array $job, array $source_options ): array {
+		if ( ! TaskManager::is_differential_job( $job ) ) {
+			return [ 'mode' => 'standalone' ];
+		}
+
+		$baseline_id = isset( $job['incremental_baseline_id'] ) ? (string) $job['incremental_baseline_id'] : '';
+		$source      = (string) ( $source_options['source'] ?? 'local' );
+
+		// A pre-redesign job carries no baseline id; an uploaded differential has no backup
+		// job to resolve. Both fall back to the acknowledged-standalone path (#329).
+		if ( '' === $baseline_id || ( $job['id'] ?? '' ) === $baseline_id || 'upload' === $source ) {
+			return [ 'mode' => 'legacy' ];
+		}
+
+		$baseline = $this->task_manager->get_job( $baseline_id );
+		$status   = is_array( $baseline ) ? (string) ( $baseline['status'] ?? '' ) : '';
+		if ( ! is_array( $baseline ) || ( 'complete' !== $status && 'complete_with_warnings' !== $status ) ) {
+			return [
+				'mode'  => 'error',
+				'error' => $this->build_baseline_missing_error( is_array( $baseline ) ? $baseline : [ 'id' => $baseline_id ] ),
+			];
+		}
+
+		return [ 'mode' => 'chain', 'baseline_job' => $baseline ];
+	}
+
+	/**
+	 * Build an actionable "baseline missing" error that names the baseline (#339).
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param array<string, mixed> $baseline Baseline job (or a stub carrying its id).
+	 * @return string
+	 */
+	private function build_baseline_missing_error( array $baseline ): string {
+		$label = '';
+		if ( ! empty( $baseline['backup_name'] ) && is_string( $baseline['backup_name'] ) ) {
+			$label = (string) $baseline['backup_name'];
+		}
+		$when = (int) ( $baseline['backup_start_time'] ?? $baseline['created_at'] ?? 0 );
+		if ( '' === $label && $when > 0 && function_exists( 'wp_date' ) ) {
+			$label = (string) wp_date( 'Y-m-d H:i', $when );
+		}
+		if ( '' === $label ) {
+			$label = isset( $baseline['id'] ) ? (string) $baseline['id'] : '';
+		}
+
+		return sprintf(
+			/* translators: %s: baseline (full) backup label or date. */
+			__( 'This differential backup depends on its baseline full backup (%s), which is missing or unreachable from the selected source. Restore or re-download that full backup first, then try again.', 'backupridge' ),
+			$label
+		);
+	}
+
+	/**
+	 * Read the embedded self-describing full-state manifest from a set of archive parts (#345).
+	 *
+	 * Works from the archives alone (no wp_options), so it is portable to a new site, a
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param array<int, string> $archive_paths Archive part paths.
+	 * @return array<string, mixed>|null Parsed manifest, or null when absent/unreadable.
+	 */
+	private function read_embedded_fullstate( array $archive_paths ): ?array {
+		foreach ( $archive_paths as $path ) {
+			if ( ! is_string( $path ) || ! is_readable( $path ) ) {
+				continue;
+			}
+
+			// ZIP (preferred handler).
+			$zip = new \ZipArchive();
+			if ( true === $zip->open( $path, \ZipArchive::RDONLY ) ) {
+				$content = $zip->getFromName( FullStateManifest::FILENAME );
+				$zip->close();
+				if ( is_string( $content ) && '' !== $content ) {
+					$parsed = FullStateManifest::parse( $content );
+					if ( null !== $parsed ) {
+						return $parsed;
+					}
+				}
+			}
+
+			// tar.gz via Phar stream wrapper.
+			if ( preg_match( '/\.(tar\.gz|tgz)$/i', $path ) && class_exists( '\PharData' ) ) {
+				try {
+					$phar = new \PharData( $path );
+					if ( isset( $phar[ FullStateManifest::FILENAME ] ) ) {
+						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading an entry from a local archive via the phar wrapper.
+						$content = file_get_contents( 'phar://' . $path . '/' . FullStateManifest::FILENAME );
+						if ( is_string( $content ) && '' !== $content ) {
+							$parsed = FullStateManifest::parse( $content );
+							if ( null !== $parsed ) {
+								return $parsed;
+							}
+						}
+					}
+				} catch ( \Throwable $e ) {
+					continue;
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Remove files present in the baseline but absent from the differential's full state (#339).
+	 *
+	 * After extracting baseline + differential, any path that the baseline shipped but the
+	 * differential's full-state manifest (#345) does not list was deleted since the baseline;
+	 * delete it so the restored tree is an exact point-in-time copy. Reasoned entirely from
+	 * (with a logged warning) if either manifest is unavailable.
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param string                $job_id          Restore job id (for logging).
+	 * @param array<int, string>    $diff_paths      Differential archive parts.
+	 * @param array<int, string>    $baseline_paths  Baseline archive parts.
+	 * @param array<int, string>    $components      Components being restored.
+	 * @param array<string, string> $component_roots Component => live root directory.
+	 * @return void
+	 */
+	private function reconcile_chain_deletions( string $job_id, array $diff_paths, array $baseline_paths, array $components, array $component_roots ): void {
+		$diff_manifest     = $this->read_embedded_fullstate( $diff_paths );
+		$baseline_manifest = $this->read_embedded_fullstate( $baseline_paths );
+		if ( null === $diff_manifest || null === $baseline_manifest ) {
+			$this->log_manager->log( $job_id, 'warning', 'Chain restore: full-state manifest unavailable; skipping deletion reconciliation (files deleted since the baseline may remain).' );
+			return;
+		}
+
+		$deleted = 0;
+		foreach ( $components as $component ) {
+			if ( 'database' === $component || empty( $component_roots[ $component ] ) ) {
+				continue;
+			}
+			$root       = rtrim( (string) $component_roots[ $component ], '/' );
+			$keep       = array_flip( FullStateManifest::all_paths( $diff_manifest, [ $component ] ) );
+			$prefix     = $component . '/';
+			$prefix_len = strlen( $prefix );
+
+			foreach ( FullStateManifest::all_paths( $baseline_manifest, [ $component ] ) as $rel ) {
+				if ( isset( $keep[ $rel ] ) ) {
+					continue; // Still present in the point-in-time tree.
+				}
+				// Map "<component>/<sub>" to the live path; reject anything that does not sit
+				// under the expected component prefix (defensive against a tampered manifest).
+				if ( 0 !== strncmp( $rel, $prefix, $prefix_len ) ) {
+					continue;
+				}
+				$sub = substr( $rel, $prefix_len );
+				if ( '' === $sub || false !== strpos( $sub, '..' ) ) {
+					continue;
+				}
+				$target = $root . '/' . $sub;
+				if ( is_file( $target ) || is_link( $target ) ) {
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Removing a restored file to match the point-in-time tree.
+					if ( @unlink( $target ) ) {
+						++$deleted;
+					}
+				}
+			}
+		}
+
+		if ( $deleted > 0 ) {
+			$this->log_manager->log( $job_id, 'info', sprintf( 'Chain restore: removed %d file(s) deleted since the baseline to match the point-in-time backup.', $deleted ) );
+		}
+	}
+
+	/**
+	 * Resolve archive list for the chosen source (local, remote, or upload).
+	 *
+	 * @param string               $job_id         Job ID.
+	 * @param array<string, mixed> $job            Job data.
+	 * @param array<string, mixed> $source_options Source options (source, provider_id, upload_path).
+	 * @param string               $source         Source key: local, remote, upload.
+	 * @return array<int, string> List of archive paths to use for restore.
+	 * @throws \RuntimeException If source=remote and download fails, or source=upload and path invalid.
+	 */
+	private function resolve_archives_for_source( string $job_id, array $job, array $source_options, string $source ): array {
+		if ( 'remote' === $source ) {
+			$provider_id = $source_options['provider_id'] ?? '';
+			if ( '' === $provider_id ) {
+				throw new \RuntimeException( __( 'Provider ID is required for restore from remote storage.', 'backupridge' ) );
+			}
+			if ( null === $this->remote_downloader ) {
+				throw new \RuntimeException( __( 'Remote download is not available.', 'backupridge' ) );
+			}
+			$this->set_restore_status( $job_id, [ 'phase' => 'download', 'progress' => 5, 'message' => __( 'Downloading archives from remote storage...', 'backupridge' ) ] );
+			$on_progress = function ( $downloaded_bytes, $total_bytes, $file_index, $file_count ) use ( $job_id ) {
+				$n = $file_index + 1;
+				// Start of file: progress 5%–14%; end of file: progress up to 15%.
+				$done = $downloaded_bytes > 0;
+				$p    = $file_count > 0
+					? 5 + (int) round( 10 * ( $done ? $n : $file_index ) / $file_count )
+					: 5;
+				$p    = min( 15, max( 5, $p ) );
+				$msg  = sprintf(
+					/* translators: 1: current file number, 2: total file count */
+					__( 'Downloading file %1$d of %2$d...', 'backupridge' ),
+					$n,
+					$file_count
+				);
+				$this->set_restore_status( $job_id, [ 'phase' => 'download', 'progress' => $p, 'message' => $msg ] );
+			};
+			return $this->remote_downloader->download( $job, $provider_id, $on_progress );
+		}
+
+		if ( 'upload' === $source ) {
+			$upload_path = $source_options['upload_path'] ?? '';
+			if ( '' === $upload_path || ! is_readable( $upload_path ) ) {
+				throw new \RuntimeException( __( 'Uploaded archive path is missing or not readable.', 'backupridge' ) );
+			}
+			$this->set_restore_status( $job_id, [ 'phase' => 'validating', 'progress' => 5, 'message' => __( 'Validating uploaded archive...', 'backupridge' ) ] );
+			return [ $upload_path ];
+		}
+
+		// Local: use job archives; return only readable paths so empty means "none available".
+		$archives = $job['archives'] ?? [];
+		$list     = is_array( $archives ) ? array_values( array_filter( $archives, 'is_string' ) ) : [];
+		return $this->resolve_archive_paths( $list, $job );
+	}
+
+	/**
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return string Error message.
+	 */
+	private function build_no_archives_error( array $job ): string {
+		$remote_archives = $job['remote_archives'] ?? [];
+		$has_remote      = is_array( $remote_archives ) && ! empty( $remote_archives );
+		$settings        = get_option( 'backupridge_settings', [] );
+		$providers       = $settings['storage_providers'] ?? [];
+		$names           = [];
+		if ( $has_remote ) {
+			foreach ( array_keys( $remote_archives ) as $pid ) {
+				$names[] = $providers[ $pid ]['name'] ?? $pid;
+			}
+		}
+		$names_str = ! empty( $names ) ? implode( ', ', array_slice( $names, 0, 5 ) ) : '';
+
+		if ( $has_remote && '' !== $names_str ) {
+			return __( 'Local archives not found. This backup is available on remote storage. Use the restore modal to select a remote source.', 'backupridge' );
+		}
+		return __( 'Local archives were deleted and no remote copies are available. You can restore from an uploaded ZIP file.', 'backupridge' );
+	}
+
+	/**
+	 * Resolve archive paths (local; readable files).
+	 *
+	 * @param array<int, string>   $archives Archive paths from job.
+	 * @param array<string, mixed> $job      Job data.
+	 * @return array<int, string> Resolved paths (readable files).
+	 */
+	private function resolve_archive_paths( array $archives, array $job ): array {
+		$resolved = [];
+		foreach ( $archives as $path ) {
+			if ( is_string( $path ) && is_readable( $path ) ) {
+				$resolved[] = $path;
+			}
+		}
+		return $resolved;
+	}
+
+	/**
+	 * If backup was encrypted, copy archives to temp and decrypt (do not overwrite originals).
+	 *
+	 * @param array<int, string>   $archive_paths Resolved archive paths.
+	 * @param array<string, mixed> $job           Job data (settings_snapshot may have encrypt_archive).
+	 * @param string               $extract_base  Temp base dir (e.g. backupridge_dir/tmp/restore-{job_id}).
+	 * @return array<int, string> Paths to use for extraction (decrypted copies or originals).
+	 */
+	private function maybe_decrypt_archives( array $archive_paths, array $job, string $extract_base ): array {
+		$result_paths = $archive_paths;
+		return $result_paths;
+	}
+
+	/**
+	 * Build component roots for extraction (WP paths + temp for database).
+	 *
+	 * @param string $extract_base Base path for restore temp (database dir under this).
+	 * @return array<string, string> Component => absolute path.
+	 */
+	private function get_component_roots( string $extract_base ): array {
+		$roots = [
+			'database' => $extract_base . '/database',
+		];
+		if ( defined( 'ABSPATH' ) ) {
+			$roots['wp_core'] = ABSPATH;
+		}
+		if ( function_exists( 'get_theme_root' ) ) {
+			$roots['themes'] = get_theme_root();
+		}
+		if ( defined( 'WP_PLUGIN_DIR' ) ) {
+			$roots['plugins'] = WP_PLUGIN_DIR;
+		}
+		if ( function_exists( 'wp_upload_dir' ) ) {
+			$ud = wp_upload_dir();
+			if ( ! empty( $ud['basedir'] ) ) {
+				$roots['uploads'] = $ud['basedir'];
+			}
+		}
+		if ( defined( 'WPMU_PLUGIN_DIR' ) ) {
+			$roots['mu_plugins'] = WPMU_PLUGIN_DIR;
+		}
+		if ( defined( 'WP_CONTENT_DIR' ) ) {
+			$roots['wp_content_other'] = WP_CONTENT_DIR;
+		}
+		return $roots;
+	}
+
+	/**
+	 * Save plugin options (backupridge_*) so they can be restored after DB import.
+	 *
+	 * The backup's SQL drops and recreates wp_options with only backup rows,
+	 * which excludes backupridge_job_*, backupridge_status_*, etc. We preserve current plugin
+	 * options and re-apply them after import so the backup list and settings survive.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<string, string> Map of option_name => raw option_value (serialized).
+	 */
+	private function save_plugin_options_before_import(): array {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! $wpdb instanceof \wpdb ) {
+			return [];
+		}
+		$like = $wpdb->esc_like( 'backupridge_' ) . '%';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-time read for restore preserve.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE %s",
+				$like
+			),
+			ARRAY_A
+		);
+		if ( ! is_array( $rows ) ) {
+			return [];
+		}
+		$saved = [];
+		foreach ( $rows as $row ) {
+			if ( isset( $row['option_name'], $row['option_value'] ) ) {
+				$saved[ $row['option_name'] ] = $row['option_value'];
+			}
+		}
+		return $saved;
+	}
+
+	/**
+	 * Restore plugin options after DB import (backup list, settings, etc.).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, string> $saved Map of option_name => raw option_value (serialized).
+	 * @return void
+	 */
+	private function restore_plugin_options_after_import( array $saved ): void {
+		global $wpdb;
+		if ( empty( $saved ) ) {
+			return;
+		}
+		foreach ( $saved as $option_name => $raw_value ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Restore overlay after CLI import; bypasses update_option hooks (can deadlock or run slow E2E/network side effects).
+			$wpdb->query(
+				$wpdb->prepare(
+					"INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, %s)
+					ON DUPLICATE KEY UPDATE option_value = VALUES(option_value), autoload = VALUES(autoload)",
+					$option_name,
+					$raw_value,
+					'no'
+				)
+			);
+		}
+	}
+
+	/**
+	 * Purge backupridge-originated transients and cron events left over from an imported dump.
+	 *
+	 * Defense in depth for #296: unlike the current-generation exporters, an imported dump
+	 * may still carry `_transient_backupridge_*` markers or `backupridge_*` cron events that
+	 * were live on the source site mid-backup. Left in place, the any-request/watchdog
+	 * resumption machinery reads them as "a job is running" and re-dispatches it, overwriting
+	 * the source archive with a fresh dump of the just-restored database.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	private function purge_imported_backupridge_state(): void {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! $wpdb instanceof \wpdb ) {
+			return;
+		}
+
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+				$wpdb->esc_like( '_transient_backupridge_' ) . '%',
+				$wpdb->esc_like( '_transient_timeout_backupridge_' ) . '%'
+			)
+		);
+
+		$this->strip_backupridge_cron_events();
+	}
+
+	/**
+	 * Remove backupridge_* hooks from the imported `cron` option.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	private function strip_backupridge_cron_events(): void {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! $wpdb instanceof \wpdb ) {
+			return;
+		}
+
+		$rows = $wpdb->get_results(
+			$wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", 'cron' ),
+			ARRAY_A
+		);
+		$raw  = is_array( $rows ) && isset( $rows[0]['option_value'] ) ? $rows[0]['option_value'] : null;
+		if ( ! is_string( $raw ) || '' === $raw ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Generic.PHP.NoSilencedErrors.Discouraged -- Imported option value; malformed data must not fatal the restore.
+		$cron = @unserialize( $raw, [ 'allowed_classes' => false ] );
+		if ( ! is_array( $cron ) ) {
+			return;
+		}
+
+		$changed = false;
+		foreach ( $cron as $timestamp => $hooks ) {
+			if ( ! is_array( $hooks ) ) {
+				continue;
+			}
+			foreach ( $hooks as $hook => $events ) {
+				if ( is_string( $hook ) && 0 === strpos( $hook, 'backupridge_' ) ) {
+					unset( $cron[ $timestamp ][ $hook ] );
+					$changed = true;
+				}
+			}
+			if ( empty( $cron[ $timestamp ] ) ) {
+				unset( $cron[ $timestamp ] );
+			}
+		}
+
+		if ( ! $changed ) {
+			return;
+		}
+
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s",
+				serialize( $cron ),
+				'cron'
+			)
+		);
+	}
+
+	/**
+	 * Resolve path to database dump: prefer extracted archive SQL, then manifest path.
+	 *
+	 * When multiple *.sql files exist under the extract dir, prefer the largest (main dump).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string               $db_extract_dir Directory containing extracted database/*.sql.
+	 * @param array<string, mixed> $manifest       Job manifest (may contain database_file).
+	 * @return string Absolute path to .sql, or empty string if none found.
+	 */
+	private function resolve_database_sql_path( string $db_extract_dir, array $manifest ): string {
+		$glob = glob( $db_extract_dir . '/*.sql' );
+		if ( is_array( $glob ) && count( $glob ) > 0 ) {
+			usort(
+				$glob,
+				function ( $a, $b ) {
+					$sa = @filesize( $a );
+					$sb = @filesize( $b );
+					$sa = false !== $sa ? (int) $sa : 0;
+					$sb = false !== $sb ? (int) $sb : 0;
+					if ( $sa === $sb ) {
+						return strcmp( $a, $b );
+					}
+					return $sb <=> $sa;
+				}
+			);
+			$candidate = $glob[0];
+			if ( is_readable( $candidate ) ) {
+				return $candidate;
+			}
+		}
+		$manifest_path = isset( $manifest['database_file'] ) ? (string) $manifest['database_file'] : '';
+		if ( '' !== $manifest_path && is_readable( $manifest_path ) ) {
+			return $manifest_path;
+		}
+		return '';
+	}
+
+	/**
+	 * Maximum SQL errors before aborting import (matches --force continuing behaviour).
+	 *
+	 * @var int
+	 */
+	private const MAX_SQL_ERRORS = 50;
+
+	/**
+	 * Max tuple count per INSERT statement when splitting large multi-row VALUES.
+	 *
+	 * @var int
+	 */
+	private const INSERT_VALUES_BATCH_SIZE = 25;
+
+	/**
+	 * Apply a short pause every N SQL statements during streamed import.
+	 *
+	 * @var int
+	 */
+	private const IMPORT_PACE_EVERY_STATEMENTS = 25;
+
+	/**
+	 * Sleep duration in microseconds for paced imports.
+	 *
+	 * @var int
+	 */
+	private const IMPORT_PACE_SLEEP_USEC = 100000;
+
+	/**
+	 * Approximate maximum SQL statement size (bytes) for INSERT batch chunks.
+	 *
+	 * @var int
+	 */
+	private const INSERT_BATCH_MAX_BYTES = 131072; // 128 KiB.
+
+	/**
+	 * Pause in microseconds before each new table boundary (DROP TABLE).
+	 *
+	 * Gives InnoDB checkpointer time to flush redo from the previous table,
+	 * preventing redo log overflow on hosts with default log capacity.
+	 *
+	 * @var int
+	 */
+	private const TABLE_BOUNDARY_PAUSE_USEC = 250000; // 250 ms — safe for MySQL 5.7+ with default log size.
+
+	/**
+	 * Maximum reconnection attempts after connection loss during import.
+	 *
+	 * @var int
+	 */
+	private const MAX_RECONNECT_ATTEMPTS = 5;
+
+	/**
+	 * Collect backtick table names from CREATE TABLE and DROP TABLE lines in a dump.
+	 *
+	 * Streams the full file with a small sliding buffer so multi-gigabyte dumps stay memory-safe.
+	 *
+	 * @since 1.20.25
+	 *
+	 * @param string $path Absolute path to .sql file.
+	 * @return array<int, string> Distinct table identifiers.
+	 */
+	private function collect_sql_table_identifiers_from_dump( string $path ): array {
+		$names   = [];
+		$pattern = '/(?:CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?|DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?)\s*`([^`]+)`/i';
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming SQL dump for prefix detection.
+		$h = fopen( $path, 'rb' );
+		if ( false === $h ) {
+			return [];
+		}
+		$buffer = '';
+		while ( ! feof( $h ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Streaming SQL dump for prefix detection.
+			$chunk = fread( $h, 65536 );
+			if ( false === $chunk || '' === $chunk ) {
+				break;
+			}
+			$buffer .= $chunk;
+			$matched = preg_match_all( $pattern, $buffer, $matches );
+			if ( false !== $matched && $matched > 0 ) {
+				$match_count = count( $matches[1] );
+				for ( $mi = 0; $mi < $match_count; ++$mi ) {
+					$names[ $matches[1][ $mi ] ] = true;
+				}
+			}
+			$buf_len = strlen( $buffer );
+			if ( $buf_len > 1048576 ) {
+				$buffer = substr( $buffer, -262144 );
+			}
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen for streaming SQL prefix scan.
+		fclose( $h );
+		return array_keys( $names );
+	}
+
+	/**
+	 * Detect WordPress $table_prefix from an SQL dump for cross-site restore remapping.
+	 *
+	 * Plugin tables such as wp8v_aioseo_posts end with the same suffix as core (posts) but must
+	 * not steal detection from the real core prefix (wp8v_). We require options, posts, and
+	 * users tables to share the same candidate prefix, then take the shortest such prefix.
+	 *
+	 * @since 1.20.23
+	 *
+	 * @param string $path Absolute path to .sql file.
+	 * @return string Detected prefix ending with underscore, or empty string.
+	 */
+	private function detect_sql_table_prefix( string $path ): string {
+		if ( ! is_readable( $path ) ) {
+			return '';
+		}
+		$identifiers = $this->collect_sql_table_identifiers_from_dump( $path );
+		if ( empty( $identifiers ) ) {
+			return '';
+		}
+		$name_set = array_fill_keys( $identifiers, true );
+		$cands    = [];
+		$core_opt = 'options';
+		$opt_len  = strlen( $core_opt );
+		foreach ( $identifiers as $name ) {
+			if ( ! is_string( $name ) || strlen( $name ) <= $opt_len ) {
+				continue;
+			}
+			if ( ! str_ends_with( $name, $core_opt ) ) {
+				continue;
+			}
+			$cand_prefix = substr( $name, 0, -$opt_len );
+			if ( '' === $cand_prefix || ! str_ends_with( $cand_prefix, '_' ) ) {
+				continue;
+			}
+			if ( isset( $name_set[ $cand_prefix . 'posts' ] ) && isset( $name_set[ $cand_prefix . 'users' ] ) ) {
+				$cands[] = $cand_prefix;
+			}
+		}
+		if ( empty( $cands ) ) {
+			return '';
+		}
+		usort(
+			$cands,
+			function ( $a, $b ) {
+				$la = strlen( $a );
+				$lb = strlen( $b );
+				if ( $la === $lb ) {
+					return strcmp( $a, $b );
+				}
+				return $la <=> $lb;
+			}
+		);
+		return $cands[0];
+	}
+
+	/**
+	 * Remap backtick-quoted table names from backup prefix to current $wpdb->prefix.
+	 *
+	 * @since 1.20.23
+	 *
+	 * @param string $sql            SQL statement.
+	 * @param string $source_prefix Prefix from the backup (e.g. wp8v_).
+	 * @param string $target_prefix Current site prefix (e.g. wp_).
+	 * @return string Statement with identifiers rewritten.
+	 */
+	private function remap_sql_table_prefix_in_statement( string $sql, string $source_prefix, string $target_prefix ): string {
+		if ( '' === $source_prefix || $source_prefix === $target_prefix ) {
+			return $sql;
+		}
+		$escaped = preg_quote( $source_prefix, '/' );
+		$out     = preg_replace( '/`' . $escaped . '([a-zA-Z0-9_]+)`/', '`' . $target_prefix . '$1`', $sql );
+		return is_string( $out ) ? $out : $sql;
+	}
+
+	/**
+	 * Run lightweight checks after restore to surface likely mis-imports.
+	 *
+	 * @since 1.21.4
+	 *
+	 * @param string        $_job_id    Restore job id (reserved for future logging).
+	 * @param array<string> $components Components that were restored.
+	 * @return array<int, string> Human-readable warning messages.
+	 */
+	private function verify_restore( string $_job_id, array $components ): array {
+		$warnings = [];
+		if ( ! in_array( 'database', $components, true ) ) {
+			return $warnings;
+		}
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! $wpdb instanceof \wpdb ) {
+			return $warnings;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Post-restore verification read.
+		$post_count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts}" );
+		if ( 0 === $post_count ) {
+			$warnings[] = __( 'Restore verification: no posts were found in the database.', 'backupridge' );
+		}
+
+		$blogname = get_option( 'blogname', '' );
+		if ( ! is_string( $blogname ) || '' === trim( $blogname ) ) {
+			$warnings[] = __( 'Restore verification: site title (blogname) is empty.', 'backupridge' );
+		}
+
+		$active_plugins = get_option( 'active_plugins', [] );
+		if ( ! is_array( $active_plugins ) ) {
+			$active_plugins = [];
+		}
+		if ( [] === $active_plugins ) {
+			$warnings[] = __( 'Restore verification: no active plugins are reported.', 'backupridge' );
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Schema inspection.
+		$tables = $wpdb->get_col( 'SHOW TABLES' );
+		if ( ! is_array( $tables ) || [] === $tables ) {
+			return $warnings;
+		}
+		$current         = $wpdb->prefix;
+		$orphan_prefixes = [];
+		$suffixes        = self::WP_CORE_TABLE_SUFFIXES_FOR_PREFIX_CHECK;
+		$suffixes_count  = count( $suffixes );
+		foreach ( $tables as $table ) {
+			if ( ! is_string( $table ) || '' === $table ) {
+				continue;
+			}
+			for ( $si = 0; $si < $suffixes_count; ++$si ) {
+				$suffix = $suffixes[ $si ];
+				$sl     = strlen( $suffix );
+				if ( strlen( $table ) <= $sl ) {
+					continue;
+				}
+				if ( substr( $table, -$sl ) !== $suffix ) {
+					continue;
+				}
+				$candidate_prefix = substr( $table, 0, -$sl );
+				if ( $candidate_prefix !== $current ) {
+					$orphan_prefixes[ $candidate_prefix ] = true;
+				}
+				break;
+			}
+		}
+		if ( ! empty( $orphan_prefixes ) ) {
+			$list       = implode( ', ', array_keys( $orphan_prefixes ) );
+			$warnings[] = sprintf(
+				/* translators: %s: comma-separated table prefix fragments detected on core-like tables. */
+				__( 'Restore verification: tables use a different prefix than the current site (%s). The database may still be mapped to the wrong tables.', 'backupridge' ),
+				$list
+			);
+		}
+
+		return $warnings;
+	}
+
+	/**
+	 * User-facing database-restore status (non-technical; progress is overall restore 70–84).
+	 *
+	 * @since 1.21.5
+	 *
+	 * @param int $progress_percent Progress value in the database sub-range (70–84).
+	 * @return string Message for restore status JSON.
+	 */
+	private function format_restore_database_status_message( int $progress_percent ): string {
+		if ( $progress_percent >= 84 ) {
+			return __( 'Finishing your database update. Almost done—please keep this window open.', 'backupridge' );
+		}
+		if ( $progress_percent <= 70 ) {
+			return __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen—please wait and keep this tab open.', 'backupridge' );
+		}
+		$capped = min( 83, max( 71, $progress_percent ) );
+		$inner  = (int) round( ( ( $capped - 70 ) / 14 ) * 100 );
+		if ( $inner < 1 ) {
+			$inner = 1;
+		}
+		if ( $inner > 99 ) {
+			$inner = 99;
+		}
+		return sprintf(
+			/* translators: %d: approximate progress within the database step (1–99). */
+			__( 'Applying your site database from the backup. This often takes several minutes on larger sites. The page may look frozen—please wait and keep this tab open. (%d%% of this step.)', 'backupridge' ),
+			$inner
+		);
+	}
+
+	/**
+	 * Throttled restore status updates during SQL import (bytes read vs file size).
+	 *
+	 * @since 1.21.4
+	 *
+	 * @param string             $job_id      Restore job id (empty skips reporting).
+	 * @param SqlStatementReader $reader      Active reader (bytes read so far).
+	 * @param int                $total_bytes SQL file size in bytes (0 skips reporting).
+	 * @param float              $throttle_at Last report microtime; updated when a status is written.
+	 * @return void
+	 */
+	private function maybe_report_db_import_progress( string $job_id, SqlStatementReader $reader, int $total_bytes, float &$throttle_at ): void {
+		if ( '' === $job_id || $total_bytes < 1 ) {
+			return;
+		}
+		$interval = (float) apply_filters( 'backupridge_restore_db_status_throttle_seconds', 1.0, $job_id );
+		if ( $interval < 0 ) {
+			$interval = 0.0;
+		}
+		$now = microtime( true );
+		if ( ( $now - $throttle_at ) < $interval ) {
+			return;
+		}
+		$throttle_at = $now;
+		$this->lock_manager->refresh( $job_id );
+		$read = $reader->get_bytes_read();
+		$pct  = 70 + (int) ( ( $read / $total_bytes ) * 14 );
+		if ( $pct > 84 ) {
+			$pct = 84;
+		}
+		$this->set_restore_status(
+			$job_id,
+			[
+				'phase'    => 'db',
+				'progress' => $pct,
+				'message'  => $this->format_restore_database_status_message( $pct ),
+			]
+		);
+	}
+
+	/**
+	 * Import SQL file by executing statements.
+	 *
+	 * Streams statement chunks to avoid loading the full dump in memory.
+	 * Non-critical SQL errors are collected (matching mysql CLI --force
+	 * behaviour) and thrown as a summary after the full file is processed
+	 * so that the import finishes as completely as possible.
+	 *
+	 * Preserves plugin options (backupridge_*) across import so backup list and settings survive.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $path                    Path to .sql file.
+	 * @param string $manifest_source_prefix Source table prefix from manifest host_environment (empty = detect from SQL).
+	 * @param string $job_id                  Optional. When non-empty, updates restore status during import (bytes-based progress).
+	 * @return void
+	 *
+	 * @throws \RuntimeException If file cannot be read or too many query errors occur.
+	 */
+	private function import_sql_file( string $path, string $manifest_source_prefix = '', string $job_id = '' ): void {
+		global $wpdb;
+		if ( ! isset( $wpdb ) || ! $wpdb instanceof \wpdb ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+			throw new \RuntimeException( __( 'Database connection not available.', 'backupridge' ) );
+		}
+
+		$total_bytes = filesize( $path );
+		if ( false === $total_bytes || $total_bytes < 1 ) {
+			$total_bytes = 0;
+		}
+		$db_throttle_at = 0.0;
+
+		$plugin_options = $this->save_plugin_options_before_import();
+
+		$detected_prefix = '' !== $manifest_source_prefix
+			? $manifest_source_prefix
+			: $this->detect_sql_table_prefix( $path );
+		$target_prefix   = $wpdb->prefix;
+		$remap_prefixes  = ( '' !== $detected_prefix && $detected_prefix !== $target_prefix );
+
+		$this->prepare_db_session_for_import( $wpdb );
+
+		$sql_errors = [];
+
+		try {
+			$in_routine          = false;
+			$reader              = new SqlStatementReader();
+			$executed_statements = 0;
+			$tables_imported     = 0;
+			foreach ( $reader->read_statement_chunks( $path ) as $sql_chunk ) {
+				$sql = trim( $sql_chunk );
+				if ( '' === $sql ) {
+					continue;
+				}
+				// Mysqldump emits leading "-- Table structure..." lines before DROP/CREATE in the same chunk.
+				// Do not skip the whole chunk when it starts with "--" (that would skip DROP and break restore).
+				$sql = preg_replace( '/^(?:\s*--[^\n]*(?:\r\n|\n|\r))+/', '', $sql );
+				$sql = trim( $sql );
+				if ( '' === $sql ) {
+					continue;
+				}
+				if ( $remap_prefixes ) {
+					$sql = $this->remap_sql_table_prefix_in_statement( $sql, $detected_prefix, $target_prefix );
+				}
+				// Skip non-executable block comments only (not MySQL /*!versioned */ statements).
+				if ( preg_match( '/^\/\*(?!!)/', $sql ) ) {
+					continue;
+				}
+				// Skip ;; (routine body terminator from DELIMITER ;; export).
+				if ( ';;' === $sql ) {
+					$in_routine = false;
+					continue;
+				}
+				if ( $in_routine ) {
+					continue;
+				}
+				// Skip CREATE FUNCTION/PROCEDURE/TRIGGER/EVENT (exported with DELIMITER ;; so body uses ;; ; mysqli cannot run them as single statements).
+				if ( preg_match( '/^\s*CREATE\s+(?:DEFINER\s*=\s*\S+\s+)?(?:FUNCTION|PROCEDURE|TRIGGER|EVENT)\s+/i', $sql ) ) {
+					$in_routine = true;
+					continue;
+				}
+				// Skip session-restore statements that can set variables to NULL (e.g. @OLD_TIME_ZONE never set in this session).
+				// Also matches mysqldump conditional-comment footers: /*!40101 SET CHARACTER_SET_CLIENT=@OLD_… */.
+				if ( preg_match( '/^\s*(?:\/\*!\d+\s+)?SET\s+\w+\s*=\s*@OLD_/i', $sql ) ) {
+					continue;
+				}
+				// Skip DELIMITER (client-only; not valid for mysqli_query).
+				if ( preg_match( '/^\s*DELIMITER\s+/i', $sql ) ) {
+					continue;
+				}
+				// Keep restore writes granular: ignore mysqldump transaction wrappers
+				// so large imports do not run as a single redo-heavy transaction.
+				if ( preg_match( '/^\s*SET\s+autocommit\s*=\s*0\s*;?\s*$/i', $sql ) ) {
+					continue;
+				}
+				if ( preg_match( '/^\s*START\s+TRANSACTION\s*;?\s*$/i', $sql ) ) {
+					continue;
+				}
+				if ( preg_match( '/^\s*COMMIT\s*;?\s*$/i', $sql ) ) {
+					continue;
+				}
+				// Skip LOCK/UNLOCK TABLES — not needed with FOREIGN_KEY_CHECKS=0 and
+				// autocommit; table locks can interfere with pacing and other connections.
+				if ( preg_match( '/^\s*(?:(?:\/\*!\d+\s+)?(?:LOCK|UNLOCK))\s+TABLES\b/i', $sql ) ) {
+					continue;
+				}
+				// MySQL 8.0.17+ rejects bare 0x (empty hex). Normalize to X'' (standard SQL empty binary).
+				$sql = preg_replace( '/\b0x(?=[,\);\s]|$)/', "X''", $sql );
+				$sql = preg_replace( "/\b0x''/", "X''", $sql );
+				// Table boundary: pause before DROP TABLE to let the InnoDB checkpointer
+				// flush redo accumulated from the previous table's writes.
+				if ( preg_match( '/^\s*DROP\s+TABLE\b/i', $sql ) ) {
+					if ( $tables_imported > 0 ) {
+						usleep( $this->get_table_boundary_pause_usec() );
+					}
+					++$tables_imported;
+				}
+				$statement_queue = $this->split_large_insert_statement( $sql );
+				while ( ! empty( $statement_queue ) ) {
+					$statement_sql = array_shift( $statement_queue );
+					if ( ! is_string( $statement_sql ) || '' === trim( $statement_sql ) ) {
+						continue;
+					}
+
+					$result = $this->execute_import_statement_with_retry( $wpdb, $statement_sql );
+					if ( false === $result ) {
+						$split_retry = $this->split_insert_statement_in_half( $statement_sql );
+						if ( count( $split_retry ) > 1 ) {
+							$statement_queue = array_merge( $split_retry, $statement_queue );
+							usleep( $this->get_import_sleep_usec() );
+							continue;
+						}
+
+						$last_error   = '' !== (string) $wpdb->last_error ? (string) $wpdb->last_error : __( 'Unknown SQL error.', 'backupridge' );
+						$sql_errors[] = $last_error;
+						if ( count( $sql_errors ) >= self::MAX_SQL_ERRORS ) {
+							break 2;
+						}
+					}
+
+					++$executed_statements;
+					$this->maybe_pace_import( $executed_statements );
+					$this->maybe_report_db_import_progress( $job_id, $reader, $total_bytes, $db_throttle_at );
+				}
+			}
+			if ( '' !== $job_id && $total_bytes > 0 ) {
+				$this->set_restore_status(
+					$job_id,
+					[
+						'phase'    => 'db',
+						'progress' => 84,
+						'message'  => $this->format_restore_database_status_message( 84 ),
+					]
+				);
+			}
+		} finally {
+			// Always restore plugin options (backupridge_*) even on partial import,
+			// so backup list and settings survive when wp_options was rebuilt.
+			$this->restore_plugin_options_after_import( $plugin_options );
+			// Defense in depth (#296): a foreign/older backup's SQL may not exclude
+			// live job/status/cron state the way current exporters do, so strip any
+			// imported backupridge_* transients and cron events before they can
+			// re-dispatch the source job that produced this backup.
+			$this->purge_imported_backupridge_state();
+			wp_cache_delete( 'alloptions', 'options' );
+			$this->restore_db_session_after_import( $wpdb );
+		}
+
+		$error_count = count( $sql_errors );
+		if ( $error_count > 0 ) {
+			$first_error = $sql_errors[0];
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+			throw new \RuntimeException(
+				sprintf(
+					/* translators: 1: number of errors, 2: first error message */
+					__( 'Database import completed with %1$d SQL error(s). First error: %2$s', 'backupridge' ),
+					$error_count,
+					$first_error
+				)
+			);
+		}
+	}
+
+	/**
+	 * Split large multi-row INSERT ... VALUES statements into smaller batches.
+	 *
+	 * @since 1.20.9
+	 *
+	 * @param string $sql SQL statement.
+	 * @return array<int, string> One or more SQL statements ready for execution.
+	 */
+	private function split_large_insert_statement( string $sql ): array {
+		if ( ! preg_match( '/^\s*INSERT\s+INTO\s+/i', $sql ) ) {
+			return [ $sql ];
+		}
+
+		$trimmed = trim( $sql );
+		if ( '' === $trimmed ) {
+			return [ $sql ];
+		}
+
+		$statement = rtrim( $trimmed, " \t\n\r\0\x0B;" );
+		$parts     = $this->extract_insert_prefix_and_values( $statement );
+		if ( [] === $parts ) {
+			return [ $sql ];
+		}
+
+		if ( false !== stripos( $statement, ' ON DUPLICATE KEY UPDATE ' ) ) {
+			return [ $sql ];
+		}
+
+		$prefix      = $parts['prefix'];
+		$values_part = trim( $parts['values'] );
+		if ( '' === $values_part ) {
+			return [ $sql ];
+		}
+
+		$tuples      = $this->parse_insert_value_tuples( $values_part );
+		$tuple_count = count( $tuples );
+		$batch_size  = $this->get_insert_batch_size();
+		if ( $tuple_count <= $batch_size ) {
+			return [ $sql ];
+		}
+
+		$chunks          = [];
+		$batch_tuples    = [];
+		$batch_bytes     = strlen( $prefix ) + 1;
+		$max_batch_bytes = $this->get_insert_batch_max_bytes();
+		for ( $i = 0; $i < $tuple_count; ++$i ) {
+			$tuple           = $tuples[ $i ];
+			$tuple_bytes     = strlen( $tuple ) + ( empty( $batch_tuples ) ? 0 : 1 );
+			$batch_count     = count( $batch_tuples );
+			$batch_full      = $batch_count >= $batch_size;
+			$batch_oversized = ( $batch_bytes + $tuple_bytes ) > $max_batch_bytes;
+			if ( ! empty( $batch_tuples ) && ( $batch_full || $batch_oversized ) ) {
+				$chunks[]     = $prefix . implode( ',', $batch_tuples ) . ';';
+				$batch_tuples = [];
+				$batch_bytes  = strlen( $prefix ) + 1;
+			}
+
+			$batch_tuples[] = $tuple;
+			$batch_bytes   += $tuple_bytes;
+		}
+
+		if ( ! empty( $batch_tuples ) ) {
+			$chunks[] = $prefix . implode( ',', $batch_tuples ) . ';';
+		}
+
+		return $chunks;
+	}
+
+	/**
+	 * Execute one SQL statement with retry/backoff for transient DB pressure.
+	 *
+	 * Handles two categories of failures:
+	 * - Connection-level (server gone away, lost connection): reconnect with
+	 *   exponential backoff and re-prepare session variables.
+	 * - Lock/deadlock: simple backoff and retry without reconnection.
+	 *
+	 * @since 1.20.21
+	 *
+	 * @param \wpdb  $wpdb WordPress database object.
+	 * @param string $statement_sql SQL statement.
+	 * @return int|false Query result.
+	 */
+	private function execute_import_statement_with_retry( \wpdb $wpdb, string $statement_sql ) {
+		$max_attempts = self::MAX_RECONNECT_ATTEMPTS;
+		$attempt      = 0;
+		do {
+			$started = microtime( true );
+			// $statement_sql is a complete SQL statement parsed from the site's own backup export file
+			// (produced by PhpExportHandler / MysqldumpHandler). It is not user input — it is the
+			// plugin's own output being replayed during restore. Statement types vary (INSERT, CREATE
+			// TABLE, ALTER TABLE, SET, etc.) so $wpdb->prepare() cannot be applied structurally.
+			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Trusted backup file source; variable statement type prevents prepare() use.
+			$result       = $wpdb->query( $statement_sql );
+			$elapsed_usec = (int) max( 0, round( ( microtime( true ) - $started ) * 1000000 ) );
+			if ( false !== $result ) {
+				if ( $elapsed_usec > 250000 ) {
+					usleep( min( 1000000, $this->get_import_sleep_usec() + (int) ( $elapsed_usec / 2 ) ) );
+				}
+				return $result;
+			}
+
+			$error_message = (string) $wpdb->last_error;
+			if ( ! $this->is_retryable_import_error( $error_message ) ) {
+				return false;
+			}
+
+			if ( $this->is_connection_lost_error( $error_message ) ) {
+				$backoff = min( 5000000, 1000000 * (int) pow( 2, $attempt ) );
+				usleep( $backoff );
+				$this->try_reconnect_wpdb( $wpdb );
+			} else {
+				$backoff = min( 2000000, $this->get_import_sleep_usec() * ( $attempt + 1 ) * 2 );
+				usleep( $backoff );
+			}
+			++$attempt;
+		} while ( $attempt < $max_attempts );
+
+		return false;
+	}
+
+	/**
+	 * Split one INSERT statement in half by tuple count.
+	 *
+	 * @since 1.20.21
+	 *
+	 * @param string $sql INSERT statement.
+	 * @return array<int, string> Two halves when splittable, otherwise original statement.
+	 */
+	private function split_insert_statement_in_half( string $sql ): array {
+		$trimmed   = trim( $sql );
+		$statement = rtrim( $trimmed, " \t\n\r\0\x0B;" );
+		$parts     = $this->extract_insert_prefix_and_values( $statement );
+		if ( [] === $parts ) {
+			return [ $sql ];
+		}
+		$tuples      = $this->parse_insert_value_tuples( trim( $parts['values'] ) );
+		$tuple_count = count( $tuples );
+		if ( $tuple_count <= 1 ) {
+			return [ $sql ];
+		}
+		$mid   = (int) floor( $tuple_count / 2 );
+		$left  = array_slice( $tuples, 0, $mid );
+		$right = array_slice( $tuples, $mid );
+		if ( empty( $left ) || empty( $right ) ) {
+			return [ $sql ];
+		}
+		return [
+			$parts['prefix'] . implode( ',', $left ) . ';',
+			$parts['prefix'] . implode( ',', $right ) . ';',
+		];
+	}
+
+	/**
+	 * Extract INSERT prefix and VALUES body.
+	 *
+	 * @since 1.20.21
+	 *
+	 * @param string $statement SQL statement without trailing semicolon.
+	 * @return array<string, string> Prefix and values, or empty array when unsupported.
+	 */
+	private function extract_insert_prefix_and_values( string $statement ): array {
+		if ( false !== stripos( $statement, ' ON DUPLICATE KEY UPDATE ' ) ) {
+			return [];
+		}
+		$values_match = [];
+		if ( 1 !== preg_match( '/^(\s*INSERT\s+INTO\s+.+?\s+VALUES\s+)(.+)$/is', $statement, $values_match ) ) {
+			return [];
+		}
+		return [
+			'prefix' => $values_match[1],
+			'values' => $values_match[2],
+		];
+	}
+
+	/**
+	 * Determine if an import error should be retried with backoff.
+	 *
+	 * @since 1.20.21
+	 *
+	 * @param string $error_message Database error message.
+	 * @return bool True when retry is appropriate.
+	 */
+	private function is_retryable_import_error( string $error_message ): bool {
+		if ( '' === $error_message ) {
+			return false;
+		}
+		$normalized = strtolower( $error_message );
+		return false !== strpos( $normalized, 'lock wait timeout' )
+			|| false !== strpos( $normalized, 'deadlock found' )
+			|| false !== strpos( $normalized, 'server has gone away' )
+			|| false !== strpos( $normalized, 'lost connection' )
+			|| false !== strpos( $normalized, 'too many connections' )
+			|| false !== strpos( $normalized, 'try restarting transaction' );
+	}
+
+	/**
+	 * Determine if the error indicates a lost connection (needs reconnect).
+	 *
+	 * @since 1.20.22
+	 *
+	 * @param string $error_message Database error message.
+	 * @return bool True when reconnection is needed.
+	 */
+	private function is_connection_lost_error( string $error_message ): bool {
+		if ( '' === $error_message ) {
+			return false;
+		}
+		$normalized = strtolower( $error_message );
+		return false !== strpos( $normalized, 'server has gone away' )
+			|| false !== strpos( $normalized, 'lost connection' )
+			|| false !== strpos( $normalized, 'gone away' );
+	}
+
+	/**
+	 * Reconnect wpdb after connection loss and re-prepare import session.
+	 *
+	 * @since 1.20.22
+	 *
+	 * @param \wpdb $wpdb WordPress database object.
+	 * @return bool True on successful reconnection.
+	 */
+	private function try_reconnect_wpdb( \wpdb $wpdb ): bool {
+		try {
+			$wpdb->close();
+			$reconnected = $wpdb->db_connect( false );
+			if ( false !== $reconnected ) {
+				$this->prepare_db_session_for_import( $wpdb );
+				return true;
+			}
+		} catch ( \Throwable $e ) {
+			unset( $e );
+		}
+		return false;
+	}
+
+	/**
+	 * Prepare MySQL session for bulk import with reduced per-statement overhead.
+	 *
+	 * Disables foreign-key and uniqueness checks so DROP/CREATE/INSERT cycles
+	 * generate less redo and avoid cross-table constraint validation.
+	 *
+	 * @since 1.20.22
+	 *
+	 * @param \wpdb $wpdb WordPress database object.
+	 * @return void
+	 */
+	private function prepare_db_session_for_import( \wpdb $wpdb ): void {
+		$suppress = $wpdb->suppress_errors( true );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Static session setup SQL.
+		$wpdb->query( 'SET FOREIGN_KEY_CHECKS = 0' );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Static session setup SQL.
+		$wpdb->query( 'SET UNIQUE_CHECKS = 0' );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Static session setup SQL.
+		$wpdb->query( "SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO'" );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Static session setup SQL.
+		$wpdb->query( 'SET NAMES utf8mb4' );
+		$wpdb->suppress_errors( $suppress );
+	}
+
+	/**
+	 * Restore MySQL session settings after import finishes.
+	 *
+	 * @since 1.20.22
+	 *
+	 * @param \wpdb $wpdb WordPress database object.
+	 * @return void
+	 */
+	private function restore_db_session_after_import( \wpdb $wpdb ): void {
+		$suppress = $wpdb->suppress_errors( true );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Static session restore SQL.
+		$wpdb->query( 'SET FOREIGN_KEY_CHECKS = 1' );
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Static session restore SQL.
+		$wpdb->query( 'SET UNIQUE_CHECKS = 1' );
+		$wpdb->suppress_errors( $suppress );
+	}
+
+	/**
+	 * Pause import periodically to reduce sustained DB pressure.
+	 *
+	 * @since 1.20.21
+	 *
+	 * @param int $executed_statements Executed statement count.
+	 * @return void
+	 */
+	private function maybe_pace_import( int $executed_statements ): void {
+		$pace_every = $this->get_import_pace_every_statements();
+		if ( $pace_every > 0 && 0 === $executed_statements % $pace_every ) {
+			usleep( $this->get_import_sleep_usec() );
+		}
+	}
+
+	/**
+	 * Get INSERT batch size (safe default with filter override).
+	 *
+	 * @since 1.20.21
+	 *
+	 * @return int
+	 */
+	private function get_insert_batch_size(): int {
+		$size = self::INSERT_VALUES_BATCH_SIZE;
+		if ( function_exists( 'apply_filters' ) ) {
+			$size = (int) apply_filters( 'backupridge_restore_insert_batch_size', $size );
+		}
+		return max( 1, min( 200, $size ) );
+	}
+
+	/**
+	 * Get INSERT batch max bytes (safe default with filter override).
+	 *
+	 * @since 1.20.21
+	 *
+	 * @return int
+	 */
+	private function get_insert_batch_max_bytes(): int {
+		$bytes = self::INSERT_BATCH_MAX_BYTES;
+		if ( function_exists( 'apply_filters' ) ) {
+			$bytes = (int) apply_filters( 'backupridge_restore_insert_batch_max_bytes', $bytes );
+		}
+		return max( 8192, min( 1048576, $bytes ) );
+	}
+
+	/**
+	 * Get statement pacing interval (safe default with filter override).
+	 *
+	 * @since 1.20.21
+	 *
+	 * @return int
+	 */
+	private function get_import_pace_every_statements(): int {
+		$every = self::IMPORT_PACE_EVERY_STATEMENTS;
+		if ( function_exists( 'apply_filters' ) ) {
+			$every = (int) apply_filters( 'backupridge_restore_import_pace_every_statements', $every );
+		}
+		return max( 1, min( 1000, $every ) );
+	}
+
+	/**
+	 * Get pacing sleep duration in microseconds (safe default with filter override).
+	 *
+	 * @since 1.20.21
+	 *
+	 * @return int
+	 */
+	private function get_import_sleep_usec(): int {
+		$sleep_usec = self::IMPORT_PACE_SLEEP_USEC;
+		if ( function_exists( 'apply_filters' ) ) {
+			$sleep_usec = (int) apply_filters( 'backupridge_restore_import_pace_sleep_usec', $sleep_usec );
+		}
+		return max( 10000, min( 2000000, $sleep_usec ) );
+	}
+
+	/**
+	 * Get table-boundary pause in microseconds (safe default with filter override).
+	 *
+	 * @since 1.20.22
+	 *
+	 * @return int
+	 */
+	private function get_table_boundary_pause_usec(): int {
+		$pause = self::TABLE_BOUNDARY_PAUSE_USEC;
+		if ( function_exists( 'apply_filters' ) ) {
+			$pause = (int) apply_filters( 'backupridge_restore_table_boundary_pause_usec', $pause );
+		}
+		return max( 0, min( 10000000, $pause ) );
+	}
+
+	/**
+	 * Parse top-level tuple expressions from an INSERT ... VALUES string.
+	 *
+	 * @since 1.20.9
+	 *
+	 * @param string $values_part SQL after VALUES keyword.
+	 * @return array<int, string> Tuple expressions (each starting with '(').
+	 */
+	private function parse_insert_value_tuples( string $values_part ): array {
+		$tuples    = [];
+		$length    = strlen( $values_part );
+		$depth     = 0;
+		$start     = -1;
+		$in_single = false;
+		$in_double = false;
+
+		for ( $i = 0; $i < $length; ++$i ) {
+			$ch   = $values_part[ $i ];
+			$prev = $i > 0 ? $values_part[ $i - 1 ] : '';
+
+			if ( "'" === $ch && '\\' !== $prev && ! $in_double ) {
+				$in_single = ! $in_single;
+				continue;
+			}
+
+			if ( '"' === $ch && '\\' !== $prev && ! $in_single ) {
+				$in_double = ! $in_double;
+				continue;
+			}
+
+			if ( $in_single || $in_double ) {
+				continue;
+			}
+
+			if ( '(' === $ch ) {
+				if ( 0 === $depth ) {
+					$start = $i;
+				}
+				++$depth;
+				continue;
+			}
+
+			if ( ')' === $ch ) {
+				if ( $depth > 0 ) {
+					--$depth;
+				}
+				if ( 0 === $depth && $start >= 0 ) {
+					$tuples[] = substr( $values_part, $start, $i - $start + 1 );
+					$start    = -1;
+				}
+			}
+		}
+
+		return $tuples;
+	}
+
+	/**
+	 * Run URL search-and-replace when backup site URL differs from current (REST-F-004).
+	 *
+	 * Prefers manifest host_environment URLs (reliable, DB-independent) over
+	 * reading siteurl/home from the just-imported database.  Handles both
+	 * site_url and home_url when they differ, replacing longer URLs first to
+	 * avoid partial matches.  Also replaces http/https protocol variants so
+	 * mixed-content references are corrected.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string               $job_id                 Job ID.
+	 * @param array<string, mixed> $source_options         Source options; 'search_replace' => false to skip.
+	 * @param string               $saved_current_site_url Current site URL saved before restore.
+	 * @param string               $saved_current_home_url Current home URL saved before restore.
+	 * @param array<string, mixed> $manifest               Job manifest (may contain host_environment).
+	 * @return void
+	 */
+	private function maybe_run_search_replace( string $job_id, array $source_options, string $saved_current_site_url, string $saved_current_home_url, array $manifest ): void {
+		if ( false === ( $source_options['search_replace'] ?? true ) ) {
+			return;
+		}
+
+		$manifest_site_url = $manifest['host_environment']['wordpress']['site_url'] ?? '';
+		$manifest_home_url = $manifest['host_environment']['wordpress']['home_url'] ?? '';
+
+		$old_site_url = '' !== $manifest_site_url
+			? $manifest_site_url
+			: get_option( 'siteurl', '' );
+		$old_home_url = '' !== $manifest_home_url
+			? $manifest_home_url
+			: get_option( 'home', '' );
+
+		$new_site_url = $saved_current_site_url;
+		$new_home_url = $saved_current_home_url;
+
+		$pairs = $this->build_search_replace_pairs(
+			(string) $old_site_url,
+			$new_site_url,
+			(string) $old_home_url,
+			$new_home_url
+		);
+
+		if ( empty( $pairs ) ) {
+			$this->log_manager->log( $job_id, 'info', __( 'URL search-and-replace skipped: URLs unchanged.', 'backupridge' ) );
+			return;
+		}
+
+		$search_replace      = new SearchReplace();
+		$total_replacements  = 0;
+		$plugin_replacements = 0;
+		foreach ( $pairs as $pair ) {
+			$result              = $search_replace->run( $pair[0], $pair[1] );
+			$total_replacements += $result['replacements'];
+
+			// Also rewrite plugin (custom) tables so pushed migrations land on
+			$plugin_result        = $search_replace->run_plugin_tables( $pair[0], $pair[1] );
+			$plugin_replacements += $plugin_result['replacements'];
+		}
+
+		$this->log_manager->log(
+			$job_id,
+			'info',
+			sprintf(
+				/* translators: 1: number of URL pairs, 2: total core-table replacements, 3: total plugin-table replacements */
+				__( 'URL search-and-replace completed: %1$d pair(s), %2$d core replacements, %3$d plugin-table replacements.', 'backupridge' ),
+				count( $pairs ),
+				$total_replacements,
+				$plugin_replacements
+			)
+		);
+	}
+
+	/**
+	 * Build deduplicated (old → new) URL replacement pairs, longest first.
+	 *
+	 * Includes http/https protocol variants so mixed-content references are
+	 * corrected during migration (e.g. backup had http but restore host uses https).
+	 *
+	 * @since 1.20.25
+	 *
+	 * @param string $old_site Old site URL.
+	 * @param string $new_site New site URL.
+	 * @param string $old_home Old home URL.
+	 * @param string $new_home New home URL.
+	 * @return array<int, array{0: string, 1: string}> Sorted replacement pairs.
+	 */
+	private function build_search_replace_pairs( string $old_site, string $new_site, string $old_home, string $new_home ): array {
+		$candidates = [];
+
+		$old_site_n = untrailingslashit( $old_site );
+		$new_site_n = untrailingslashit( $new_site );
+		$old_home_n = untrailingslashit( $old_home );
+		$new_home_n = untrailingslashit( $new_home );
+
+		if ( '' !== $old_site_n && '' !== $new_site_n && $old_site_n !== $new_site_n ) {
+			$candidates[ $old_site_n ] = $new_site_n;
+			$this->add_protocol_variant( $candidates, $old_site_n, $new_site_n );
+		}
+
+		if ( '' !== $old_home_n && '' !== $new_home_n && $old_home_n !== $new_home_n ) {
+			if ( ! isset( $candidates[ $old_home_n ] ) ) {
+				$candidates[ $old_home_n ] = $new_home_n;
+			}
+			$this->add_protocol_variant( $candidates, $old_home_n, $new_home_n );
+		}
+
+		if ( empty( $candidates ) ) {
+			return [];
+		}
+
+		$pairs = [];
+		foreach ( $candidates as $old => $new ) {
+			$pairs[] = [ $old, $new ];
+		}
+
+		usort(
+			$pairs,
+			function ( $a, $b ) {
+				return strlen( $b[0] ) <=> strlen( $a[0] );
+			}
+		);
+
+		return $pairs;
+	}
+
+	/**
+	 * Add opposite-protocol variant (http↔https) to candidate map.
+	 *
+	 * @since 1.20.25
+	 *
+	 * @param array<string, string> $candidates Reference to candidates map.
+	 * @param string                $old_url    Old URL.
+	 * @param string                $new_url    New URL.
+	 * @return void
+	 */
+	private function add_protocol_variant( array &$candidates, string $old_url, string $new_url ): void {
+		if ( 0 === strpos( $old_url, 'https://' ) ) {
+			$http_old = 'http://' . substr( $old_url, 8 );
+		} elseif ( 0 === strpos( $old_url, 'http://' ) ) {
+			$http_old = 'https://' . substr( $old_url, 7 );
+		} else {
+			return;
+		}
+		if ( ! isset( $candidates[ $http_old ] ) ) {
+			$candidates[ $http_old ] = $new_url;
+		}
+	}
+}

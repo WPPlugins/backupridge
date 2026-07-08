@@ -1,0 +1,1605 @@
+<?php
+/**
+ * Admin page registration and asset management
+ *
+ * @package BackupRidge
+ */
+
+namespace BackupRidge\Admin;
+
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Handles admin menu registration, page callbacks, and asset enqueuing
+ */
+class AdminPage {
+
+	/**
+	 * Register admin menu and submenus
+	 *
+	 *
+	 * @return void
+	 */
+	public function register_menu(): void {
+		// Hook menu registration to admin_menu action (WordPress admin functions available here).
+		\add_action( 'admin_menu', [ $this, 'register_menu_items' ] );
+
+		// Hook asset enqueuing.
+		\add_action( 'admin_enqueue_scripts', [ $this, 'enqueue_admin_assets' ] );
+
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_storage_unavailable_notice' ], 1 );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_update_backup_warning' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_storage_unavailable_notice' ] );
+
+		\add_filter(
+			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
+			[ $this, 'add_plugin_action_links' ]
+		);
+	}
+
+	/**
+	 * Add Settings and Pro links to the plugin row on the Plugins page.
+	 *
+	 * @since 1.1.0
+	 *
+	 * @param array<int|string, string> $links Existing action links.
+	 * @return array<int|string, string> Modified action links.
+	 */
+	public function add_plugin_action_links( array $links ): array {
+		$settings_link = sprintf(
+			'<a href="%s">%s</a>',
+			\esc_url( \admin_url( 'admin.php?page=backupridge-settings' ) ),
+			\esc_html__( 'Settings', 'backupridge' )
+		);
+
+		\array_unshift( $links, $settings_link );
+
+			$pro_link = sprintf(
+				'<a href="%s" class="backupridge-plugin-link--pro" target="_blank" rel="noopener noreferrer">%s</a>',
+				\esc_url( \backupridge_get_upgrade_url( 'plugin-list-link' ) ),
+				\esc_html__( 'Go Pro', 'backupridge' )
+			);
+			\array_unshift( $links, $pro_link );
+
+		return $links;
+	}
+
+	/**
+	 * Show a one-time branded welcome notice after first activation.
+	 *
+	 * @since 1.1.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_welcome_notice(): void {
+		if ( ! \get_option( 'backupridge_show_welcome_notice' ) ) {
+			return;
+		}
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		\delete_option( 'backupridge_show_welcome_notice' );
+		?>
+		<div class="notice backupridge-welcome-notice is-dismissible">
+			<div class="backupridge-welcome-notice__inner">
+				<?php \backupridge_render_logo_icon( 48 ); ?>
+				<div class="backupridge-welcome-notice__content">
+					<h2 class="backupridge-welcome-notice__title"><?php \esc_html_e( 'Welcome to BackupRidge', 'backupridge' ); ?></h2>
+					<p class="backupridge-welcome-notice__tagline"><?php \esc_html_e( 'Backup on solid ground.', 'backupridge' ); ?></p>
+					<div class="backupridge-welcome-notice__steps">
+						<span><strong>1.</strong> <?php \esc_html_e( 'Run your first backup', 'backupridge' ); ?></span>
+						<span><strong>2.</strong> <?php \esc_html_e( 'Set a schedule', 'backupridge' ); ?></span>
+						<span><strong>3.</strong> <?php \esc_html_e( 'Add cloud storage', 'backupridge' ); ?></span>
+					</div>
+					<a href="<?php echo \esc_url( \admin_url( 'admin.php?page=backupridge-dashboard' ) ); ?>" class="backupridge-btn backupridge-btn--primary"><?php \esc_html_e( 'Get started', 'backupridge' ); ?></a>
+					<a href="<?php echo \esc_url( \backupridge_get_docs_url() ); ?>" class="backupridge-btn backupridge-btn--secondary" target="_blank" rel="noopener noreferrer"><?php \esc_html_e( 'Read the docs', 'backupridge' ); ?></a>
+				</div>
+			</div>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Persist dismissal of the storage-unavailable admin notice (snooze one day).
+	 *
+	 * @since 1.22.0
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_storage_unavailable_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_storage_unavail'] ) || '1' !== $_GET['backupridge_dismiss_storage_unavail'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_storage_unavail' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		\update_user_meta( \get_current_user_id(), 'backupridge_storage_unavail_notice_dismissed_at', \time() );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
+		exit;
+	}
+
+
+	/**
+	 * When scheduled storage checks mark a provider unavailable, prompt reconnection (credentials may have expired).
+	 *
+	 * @since 1.22.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_storage_unavailable_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		$dismissed_at = (int) \get_user_meta( \get_current_user_id(), 'backupridge_storage_unavail_notice_dismissed_at', true );
+		if ( $dismissed_at > 0 && ( \time() - $dismissed_at ) < \DAY_IN_SECONDS ) {
+			return;
+		}
+		$settings  = \get_option( 'backupridge_settings', [] );
+		$providers = isset( $settings['storage_providers'] ) && \is_array( $settings['storage_providers'] ) ? $settings['storage_providers'] : [];
+		$labels    = [];
+		foreach ( $providers as $provider_id => $config ) {
+			if ( ! \is_array( $config ) ) {
+				continue;
+			}
+			if ( isset( $config['enabled'] ) && ! $config['enabled'] ) {
+				continue;
+			}
+			if ( isset( $config['status'] ) && 'unavailable' === $config['status'] ) {
+				$name     = isset( $config['name'] ) ? (string) $config['name'] : '';
+				$labels[] = '' !== $name ? $name : (string) $provider_id;
+			}
+		}
+		if ( empty( $labels ) ) {
+			return;
+		}
+		$labels      = \array_values( \array_unique( $labels ) );
+		$storage_url = \admin_url( 'admin.php?page=backupridge-storage' );
+		$message     = \sprintf(
+			/* translators: %s: comma-separated storage destination names */
+			\__( 'Remote storage may need attention (connection test failed for: %s). Credentials can expire—open Remote Storage to review or reconnect.', 'backupridge' ),
+			\implode( ', ', $labels )
+		);
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_storage_unavail', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_dismiss_storage_unavail'
+		);
+		?>
+		<div class="notice notice-warning backupridge-storage-unavail-notice">
+			<p>
+				<strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong>
+				<?php echo \esc_html( $message ); ?>
+				<a href="<?php echo \esc_url( $storage_url ); ?>"><?php \esc_html_e( 'Remote Storage', 'backupridge' ); ?></a>
+			</p>
+			<p>
+				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary"><?php \esc_html_e( 'Dismiss for 24 hours', 'backupridge' ); ?></a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Show a warning on update screens when no backup has completed within the threshold.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_update_backup_warning(): void {
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \in_array( $screen->id, [ 'update-core', 'plugins', 'themes' ], true ) ) {
+			return;
+		}
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+
+		$threshold = (int) \apply_filters( 'backupridge_update_warning_threshold', 86400 );
+		$threshold = \max( 0, $threshold );
+		$cutoff    = \time() - $threshold;
+
+		$task_manager = new \BackupRidge\Core\TaskManager();
+		$result       = $task_manager->list_jobs( 1, 500 );
+		$jobs         = $result['jobs'] ?? [];
+		foreach ( $jobs as $job ) {
+			if ( 'complete' !== ( $job['status'] ?? '' ) ) {
+				continue;
+			}
+			$updated = (int) ( $job['updated_at'] ?? 0 );
+			if ( $updated >= $cutoff ) {
+				return;
+			}
+		}
+
+		$dashboard_url = \admin_url( 'admin.php?page=backupridge-dashboard' );
+		$message       = \sprintf(
+			/* translators: 1: link to dashboard, 2: closing anchor tag */
+			\__( 'No backup has been completed in the last 24 hours. Consider %1$screating a backup%2$s before updating.', 'backupridge' ),
+			'<a href="' . \esc_url( $dashboard_url ) . '">',
+			'</a>'
+		);
+		?>
+		<div class="notice notice-warning is-dismissible backupridge-update-warning-notice">
+			<div class="backupridge-update-warning-notice__inner">
+				<?php \backupridge_render_logo_icon( 24 ); ?>
+				<p><strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong> <?php echo \wp_kses( $message, [ 'a' => [ 'href' => [] ] ] ); ?></p>
+			</div>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Register menu items (called on admin_menu hook)
+	 *
+	 * @return void
+	 */
+	public function register_menu_items(): void {
+		// Top-level menu (position 98 = just above Yoast SEO which uses 99).
+		\add_menu_page(
+			\__( 'BackupRidge', 'backupridge' ),
+			\__( 'BackupRidge', 'backupridge' ),
+			\backupridge_admin_capability(),
+			'backupridge-dashboard',
+			[ $this, 'render_dashboard' ],
+			$this->get_menu_icon_data_uri(),
+			98
+		);
+
+		// Dashboard submenu (duplicate of top-level).
+		\add_submenu_page(
+			'backupridge-dashboard',
+			\__( 'Dashboard', 'backupridge' ),
+			\__( 'Dashboard', 'backupridge' ),
+			\backupridge_admin_capability(),
+			'backupridge-dashboard',
+			[ $this, 'render_dashboard' ]
+		);
+
+		// Settings submenu.
+		\add_submenu_page(
+			'backupridge-dashboard',
+			\__( 'Settings', 'backupridge' ),
+			\__( 'Settings', 'backupridge' ),
+			\backupridge_admin_capability(),
+			'backupridge-settings',
+			[ $this, 'render_settings' ]
+		);
+
+		// Remote Storage submenu.
+		\add_submenu_page(
+			'backupridge-dashboard',
+			\__( 'Remote Storage', 'backupridge' ),
+			\__( 'Remote Storage', 'backupridge' ),
+			\backupridge_admin_capability(),
+			'backupridge-storage',
+			[ $this, 'render_storage' ]
+		);
+
+		// Logs submenu.
+		\add_submenu_page(
+			'backupridge-dashboard',
+			\__( 'Logs', 'backupridge' ),
+			\__( 'Logs', 'backupridge' ),
+			\backupridge_admin_capability(),
+			'backupridge-logs',
+			[ $this, 'render_logs' ]
+		);
+
+			\add_submenu_page(
+				'backupridge-dashboard',
+				\__( 'Go Pro', 'backupridge' ),
+				\__( 'Go Pro', 'backupridge' ),
+				\backupridge_admin_capability(),
+				'backupridge-gopro',
+				[ $this, 'render_go_pro_page' ]
+			);
+	}
+
+	/**
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function render_go_pro_page(): void {
+		$gopro_template = \BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/gopro.php';
+		if ( \is_readable( $gopro_template ) ) {
+			require_once $gopro_template;
+			return;
+		}
+		?>
+		<div class="wrap backupridge-wrap">
+			<h1 class="backupridge-page-title"><?php echo \esc_html__( 'BackupRidge Pro', 'backupridge' ); ?></h1>
+			<p class="backupridge-form-group__help backupridge-gopro-page-intro">
+				<?php echo \esc_html__( 'BackupRidge Pro is available on our site with multiple schedules, incremental backups, archive encryption, extra storage connectors, and more. This WordPress.org edition is fully functional for local and supported remote backups.', 'backupridge' ); ?>
+			</p>
+			<p>
+				<a class="button button-primary" target="_blank" rel="noopener noreferrer" href="<?php echo \esc_url( \backupridge_get_upgrade_url( 'gopro-page' ) ); ?>">
+					<?php echo \esc_html__( 'View BackupRidge Pro', 'backupridge' ); ?>
+				</a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Return data URI for the BackupRidge menu icon (mountain ridge logo).
+	 *
+	 * SVG is a filled shape (no stroke) to match WordPress Dashicons. 20×20
+	 * viewBox with the mountain silhouette filling the icon space.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return string Data URI for use as menu icon.
+	 */
+	private function get_menu_icon_data_uri(): string {
+		$svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" aria-hidden="true">'
+			. '<path d="M1 19L6 4L10 7L14 1L19 19Z" fill="currentColor"/>'
+			. '</svg>';
+		// base64_encode: WordPress menu icon API requires an SVG encoded as a data URI.
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Encoding an SVG string for a data:image URI; not obfuscating code.
+		return 'data:image/svg+xml;base64,' . base64_encode( $svg );
+	}
+
+	/**
+	 * Enqueue admin assets (CSS/JS) only on plugin pages
+	 *
+	 *
+	 * @param string $hook_suffix Current admin page hook suffix.
+	 * @return void
+	 */
+	public function enqueue_admin_assets( string $hook_suffix ): void {
+		$is_backupridge_page = ( 0 === \strpos( $hook_suffix, 'toplevel_page_backupridge' )
+			|| false !== \strpos( $hook_suffix, 'backupridge-' ) );
+		$is_notice_screen    = \in_array( $hook_suffix, [ 'plugins.php', 'update-core.php', 'themes.php' ], true );
+
+		// Load admin CSS on plugin pages and update/install screens where notices can appear.
+		if ( ! $is_backupridge_page && ! $is_notice_screen ) {
+			return;
+		}
+
+		$use_minified = ! ( \defined( 'SCRIPT_DEBUG' ) && SCRIPT_DEBUG );
+		$use_minified = (bool) \apply_filters( 'backupridge_use_minified_assets', $use_minified );
+
+		// Always use readable CSS on notice-only screens so activation/update notice styles stay current.
+		$css_suffix = ( $use_minified && $is_backupridge_page ) ? '.min.css' : '.css';
+
+		// Enqueue CSS.
+		\wp_enqueue_style(
+			'backupridge-admin',
+			BACKUPRIDGE_PLUGIN_URL . 'assets/css/admin' . $css_suffix,
+			[],
+			BACKUPRIDGE_VERSION
+		);
+
+		// Avoid loading dashboard/settings scripts on non-plugin pages.
+		if ( ! $is_backupridge_page ) {
+			return;
+		}
+
+		// Determine which page we're on.
+		$is_dashboard = ( false !== \strpos( $hook_suffix, 'backupridge-dashboard' ) );
+		$is_settings  = ( false !== \strpos( $hook_suffix, 'backupridge-settings' ) );
+		$is_storage   = ( false !== \strpos( $hook_suffix, 'backupridge-storage' ) );
+		$is_logs      = ( false !== \strpos( $hook_suffix, 'backupridge-logs' ) );
+		$is_migrate   = ( false !== \strpos( $hook_suffix, 'backupridge-migrate' ) );
+		$is_premium   = false;
+
+		// When backup is overdue, trigger WP-Cron once so the next run can execute.
+		if ( $is_dashboard || $is_settings ) {
+			self::maybe_trigger_cron_if_overdue();
+		}
+
+		// Enqueue core JavaScript modules (always loaded).
+		// Loading order per assets/js/src/README.md:
+		// 1. Core foundation.
+		\wp_enqueue_script(
+			'backupridge-core',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-core.min.js' : 'assets/js/src/backupridge-core.js' ),
+			[ 'jquery' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+
+		// 2. Mock data (development only).
+		if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+			\wp_enqueue_script(
+				'backupridge-mock-data',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-mock-data.min.js' : 'assets/js/src/backupridge-mock-data.js' ),
+				[ 'backupridge-core' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+		}
+
+		// 3. Toast notifications.
+		\wp_enqueue_script(
+			'backupridge-toast',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-toast.min.js' : 'assets/js/src/backupridge-toast.js' ),
+			[ 'backupridge-core' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+
+		// 4. Inline notices.
+		\wp_enqueue_script(
+			'backupridge-notices',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-notices.min.js' : 'assets/js/src/backupridge-notices.js' ),
+			[ 'backupridge-core' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+
+		// 5. Modal component.
+		\wp_enqueue_script(
+			'backupridge-modal',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-modal.min.js' : 'assets/js/src/backupridge-modal.js' ),
+			[ 'backupridge-core' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+
+		// 6. Form utilities (needed for settings page).
+		if ( $is_settings ) {
+			\wp_enqueue_script(
+				'backupridge-forms',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-forms.min.js' : 'assets/js/src/backupridge-forms.js' ),
+				[ 'backupridge-core' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+		}
+
+		// 7. Progress component (needed for dashboard).
+		if ( $is_dashboard ) {
+			\wp_enqueue_script(
+				'backupridge-progress',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-progress.min.js' : 'assets/js/src/backupridge-progress.js' ),
+				[ 'backupridge-core' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+		}
+
+		// 8. Page-specific modules.
+		if ( $is_dashboard ) {
+			\wp_enqueue_script( 'plupload-all' );
+			\wp_enqueue_script(
+				'backupridge-dashboard',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-dashboard.min.js' : 'assets/js/src/backupridge-dashboard.js' ),
+				[ 'backupridge-core', 'backupridge-progress', 'backupridge-toast', 'backupridge-modal' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+			\wp_enqueue_script(
+				'backupridge-upload',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-upload.min.js' : 'assets/js/src/backupridge-upload.js' ),
+				[ 'plupload-all', 'backupridge-dashboard', 'backupridge-core' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+		}
+
+		if ( $is_settings ) {
+			\wp_enqueue_script(
+				'backupridge-settings',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-settings.min.js' : 'assets/js/src/backupridge-settings.js' ),
+				[ 'backupridge-core', 'backupridge-forms', 'backupridge-modal', 'backupridge-toast' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+		}
+
+		if ( $is_storage ) {
+			\wp_enqueue_script(
+				'backupridge-storage',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-storage.min.js' : 'assets/js/src/backupridge-storage.js' ),
+				[ 'backupridge-core', 'backupridge-modal', 'backupridge-toast' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+
+			$provider_icons = [
+				's3'       => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 's3' ) : '',
+				'r2'       => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'r2' ) : '',
+				'gdrive'   => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'gdrive' ) : '',
+				'dropbox'  => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'dropbox' ) : '',
+				'onedrive' => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'onedrive' ) : '',
+				'b2'       => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'b2' ) : '',
+				'ftp'      => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'ftp' ) : '',
+				'sftp'     => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'sftp' ) : '',
+				'local'    => \function_exists( 'backupridge_get_provider_icon' ) ? \backupridge_get_provider_icon( 'local' ) : '',
+			];
+			$inline_storage = 'window.backupridgeAdmin=window.backupridgeAdmin||{};window.backupridgeAdmin.storage=window.backupridgeAdmin.storage||{};window.backupridgeAdmin.storage.providerIcons=' . \wp_json_encode( $provider_icons ) . ';';
+			\wp_add_inline_script( 'backupridge-storage', $inline_storage, 'before' );
+		}
+
+		if ( $is_logs ) {
+			\wp_enqueue_script(
+				'backupridge-logs',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-logs.min.js' : 'assets/js/src/backupridge-logs.js' ),
+				[ 'backupridge-core', 'backupridge-toast' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+		}
+
+		if ( $is_migrate ) {
+			\wp_enqueue_script(
+				'backupridge-migration',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-migration.min.js' : 'assets/js/src/backupridge-migration.js' ),
+				[ 'backupridge-core', 'backupridge-toast' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
+		}
+
+
+		// Enqueue main admin.js entry point (minimal initialization).
+		\wp_enqueue_script(
+			'backupridge-admin',
+			BACKUPRIDGE_PLUGIN_URL . 'assets/js/admin.js',
+			[ 'backupridge-core' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+		$backupridge_pro_page = 'backupridge-gopro';
+		$localize = [
+			'ajaxUrl'         => \admin_url( 'admin-ajax.php' ),
+			'settingsUrl'     => \admin_url( 'admin.php?page=backupridge-settings' ),
+			'nonce'           => \wp_create_nonce( 'backupridge_nonce' ),
+			'migrationNonce'  => \wp_create_nonce( 'backupridge_migration_nonce' ),
+			'i18n'            => $this->get_js_translations(),
+			'settings'        => $this->get_js_settings(),
+			'adminNav'    => [
+				'dashboard' => \admin_url( 'admin.php?page=backupridge-dashboard' ),
+				'settings'  => \admin_url( 'admin.php?page=backupridge-settings' ),
+				'storage'   => \admin_url( 'admin.php?page=backupridge-storage' ),
+				'logs'      => \admin_url( 'admin.php?page=backupridge-logs' ),
+				'pro'       => \admin_url( 'admin.php?page=' . $backupridge_pro_page ),
+			],
+		];
+		if ( $is_dashboard ) {
+			$localize['dashboard']                = $this->get_dashboard_data();
+			$localize['dashboardFormPreferences'] = $this->get_dashboard_form_preferences();
+			$localize['dashboardListPreferences'] = $this->get_dashboard_list_preferences();
+			$localize['onboardingDismissed']      = (bool) \get_user_meta( \get_current_user_id(), 'backupridge_onboarding_dismissed', true );
+			$localize['setupStripDismissed']      = (bool) \get_user_meta( \get_current_user_id(), 'backupridge_setup_strip_dismissed', true );
+			$onboarding_resume_raw                = \get_user_meta( \get_current_user_id(), 'backupridge_onboarding_last_step', true );
+			$onboarding_resume                    = \is_numeric( $onboarding_resume_raw ) ? (int) $onboarding_resume_raw : 0;
+			if ( $onboarding_resume < 0 || $onboarding_resume > 3 ) {
+				$onboarding_resume = 0;
+			}
+			$localize['onboardingResumeStep'] = $onboarding_resume;
+			$settings                         = $this->get_js_settings();
+			$localize['uploadChunkSize']      = (int) ( $settings['upload_chunk_size_mb'] ?? 5 );
+			$localize['uploadMaxSize']        = 10240;
+			$localize['homeUrl']              = \home_url( '/' );
+		}
+		if ( $is_settings ) {
+			$scheduler                   = \BackupRidge\Core\Plugin::get_scheduler();
+			$localize['scheduleNextRun'] = $scheduler ? $scheduler->get_next_run() : [ 'utc' => null, 'local' => null, 'local_display' => null ];
+			$localize['presets']         = \BackupRidge\Admin\SettingsManager::get_presets();
+			$saved                       = \get_option( 'backupridge_settings', [] );
+			$localize['globalSettings']  = is_array( $saved ) ? $saved : [];
+			$localize['filenameUiMode']  = 'prefix';
+		}
+		if ( $is_logs ) {
+			$backupridge_base = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
+			if ( '' === $backupridge_base && \function_exists( 'backupridge_get_uploads_basedir' ) ) {
+				$basedir          = \backupridge_get_uploads_basedir();
+				$backupridge_base = '' !== $basedir ? $basedir . '/backupridge' : '';
+			}
+			$log_manager          = new \BackupRidge\Progress\LogManager( $backupridge_base . '/logs' );
+			$localize['logFiles'] = $log_manager->list_log_files();
+		}
+
+		$localize['maxRemoteDestinations'] = 0;
+
+		$localize['uploadImportChunkLimits'] = \BackupRidge\Utils\PhpUploadLimits::get_import_chunk_limits();
+
+		$localize['paletteCommands'] = $this->get_palette_commands(
+			[
+				'dashboard' => $is_dashboard,
+				'settings'  => $is_settings,
+				'storage'   => $is_storage,
+				'logs'      => $is_logs,
+			]
+		);
+
+		if ( $is_storage ) {
+			$localize['storageDocs'] = [
+				's3' => \backupridge_get_s3_docs_url(),
+				'r2' => \backupridge_get_r2_docs_url(),
+			];
+			$localize['storageHostRequirements'] = \BackupRidge\Storage\StorageHostRequirements::get_admin_localize_data();
+		}
+
+		\wp_localize_script( 'backupridge-core', 'backupridgeAdmin', $localize );
+	}
+
+	/**
+	 * Command palette entries for quick navigation (Ctrl+K / ⌘K).
+	 *
+	 * @since 1.23.0
+	 *
+	 * @param array<string, bool> $screens Which BackupRidge admin screens are active.
+	 * @return array<int, array<string, string>>
+	 */
+	public function get_palette_commands( array $screens ): array {
+		$is_dashboard = ! empty( $screens['dashboard'] );
+		$is_settings  = ! empty( $screens['settings'] );
+		$is_storage   = ! empty( $screens['storage'] );
+		$is_logs      = ! empty( $screens['logs'] );
+		$settings_url = \admin_url( 'admin.php?page=backupridge-settings' );
+		$pro_slug     = 'backupridge-gopro';
+
+		$commands = [
+			[
+				'id'    => 'nav-dashboard',
+				'label' => \__( 'Dashboard', 'backupridge' ),
+				'url'   => \admin_url( 'admin.php?page=backupridge-dashboard' ),
+			],
+			[
+				'id'    => 'nav-settings',
+				'label' => \__( 'Settings', 'backupridge' ),
+				'url'   => $settings_url,
+			],
+			[
+				'id'    => 'nav-storage',
+				'label' => \__( 'Remote Storage', 'backupridge' ),
+				'url'   => \admin_url( 'admin.php?page=backupridge-storage' ),
+			],
+			[
+				'id'    => 'nav-logs',
+				'label' => \__( 'Logs', 'backupridge' ),
+				'url'   => \admin_url( 'admin.php?page=backupridge-logs' ),
+			],
+			[
+				'id'    => 'nav-schedule',
+				'label' => \__( 'Schedule', 'backupridge' ),
+				'url'   => $settings_url . '#backupridge-section-schedule',
+			],
+			[
+				'id'    => 'nav-pro',
+				'label' => \__( 'Pro', 'backupridge' ),
+				'url'   => \admin_url( 'admin.php?page=' . $pro_slug ),
+			],
+		];
+
+		if ( $is_dashboard ) {
+			$commands[] = [
+				'id'     => 'ctx-focus-backup',
+				'label'  => \__( 'Focus backup form', 'backupridge' ),
+				'action' => 'focus-backup-form',
+			];
+			$commands[] = [
+				'id'     => 'ctx-open-setup',
+				'label'  => \__( 'Open setup guide', 'backupridge' ),
+				'action' => 'open-onboarding',
+			];
+			$commands[] = [
+				'id'     => 'ctx-focus-quick-restore',
+				'label'  => \__( 'Focus Quick Restore', 'backupridge' ),
+				'action' => 'focus-quick-restore',
+			];
+			$commands[] = [
+				'id'     => 'ctx-open-backup-filters',
+				'label'  => \__( 'Open backup history filters', 'backupridge' ),
+				'action' => 'open-backup-filters',
+			];
+		}
+
+		if ( $is_settings ) {
+			$commands[] = [
+				'id'     => 'ctx-focus-settings-search',
+				'label'  => \__( 'Focus settings search', 'backupridge' ),
+				'action' => 'focus-settings-search',
+			];
+			$commands[] = [
+				'id'     => 'ctx-save-settings',
+				'label'  => \__( 'Save settings', 'backupridge' ),
+				'action' => 'save-settings',
+			];
+		}
+
+		if ( $is_storage ) {
+			$commands[] = [
+				'id'     => 'ctx-add-storage-provider',
+				'label'  => \__( 'Add storage provider', 'backupridge' ),
+				'action' => 'open-add-storage-modal',
+			];
+		}
+
+		if ( $is_logs ) {
+			$commands[] = [
+				'id'     => 'ctx-focus-log-files',
+				'label'  => \__( 'Focus log file list', 'backupridge' ),
+				'action' => 'focus-log-files-list',
+			];
+			$commands[] = [
+				'id'     => 'ctx-copy-current-log',
+				'label'  => \__( 'Copy current log to clipboard', 'backupridge' ),
+				'action' => 'copy-current-log',
+			];
+		}
+
+		/**
+		 * Filters command palette entries for the BackupRidge admin UI.
+		 *
+		 * @since 1.23.0
+		 *
+		 * @param array<int, array<string, string>> $commands Palette commands.
+		 * @param array<string, bool>               $screens  Active screen flags.
+		 */
+		return \apply_filters( 'backupridge_palette_commands', $commands, $screens );
+	}
+
+	/**
+	 * Get dashboard summary data (last backup, schedule) for initial render.
+	 *
+	 * @return array<string, mixed> Dashboard data.
+	 */
+	private function get_dashboard_data(): array {
+		$task_manager   = new \BackupRidge\Core\TaskManager();
+		$result         = $task_manager->list_jobs( 1, 10 );
+		$jobs           = $result['jobs'];
+		$running_job_id = null;
+		$last_job       = null;
+		foreach ( $jobs as $job ) {
+			if ( 'running' === ( $job['status'] ?? '' ) ) {
+				$running_job_id = $job['id'] ?? null;
+				break;
+			}
+		}
+		foreach ( $jobs as $job ) {
+			if ( 'complete' === ( $job['status'] ?? '' ) ) {
+				$last_job = $job;
+				break;
+			}
+		}
+		$settings  = \get_option( 'backupridge_settings', [] );
+		$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
+		$next_run  = $scheduler ? $scheduler->get_next_run() : [ 'utc' => null, 'local' => null, 'local_display' => null ];
+		$schedule  = [
+			'enabled'   => ! empty( $settings['schedule_enabled'] ),
+			'frequency' => $settings['schedule_frequency'] ?? 'backupridge_daily',
+			'next_run'  => $next_run,
+		];
+
+		$last_backup = null;
+		if ( $last_job && 'complete' === ( $last_job['status'] ?? '' ) ) {
+			$created  = (int) ( $last_job['created_at'] ?? 0 );
+			$updated  = (int) ( $last_job['updated_at'] ?? $created );
+			$size     = 0;
+			$count    = 0;
+			$archives = $last_job['archives'] ?? [];
+			if ( empty( $archives ) && ! empty( $last_job['archive_path'] ) && \is_string( $last_job['archive_path'] ) ) {
+				$archives = [ $last_job['archive_path'] ];
+			}
+			foreach ( $archives as $path ) {
+				if ( \is_string( $path ) && \file_exists( $path ) ) {
+					$size += (int) \filesize( $path );
+					++$count;
+				}
+			}
+			$last_backup = [
+				'id'             => $last_job['id'],
+				'date'           => $created,
+				'status'         => 'complete',
+				'size_bytes'     => $size,
+				'archive_count'  => $count,
+				'duration_sec'   => $updated - $created,
+			];
+		}
+
+		$cron_trigger_url = \function_exists( 'backupridge_get_cron_trigger_url' ) ? \backupridge_get_cron_trigger_url() : '';
+
+		return [
+			'last_backup'         => $last_backup,
+			'schedule'            => $schedule,
+			'running_job_id'      => $running_job_id,
+			'cron_trigger_url'    => $cron_trigger_url,
+			'cron_trigger_key'    => \function_exists( 'backupridge_get_cron_trigger_key' ) ? \backupridge_get_cron_trigger_key() : '',
+			'cron_trigger_header' => \function_exists( 'backupridge_cron_trigger_header' ) ? \backupridge_cron_trigger_header() : 'X-BackupRidge-Cron-Key',
+		];
+	}
+
+	/**
+	 * Get saved dashboard backup form preferences (components, destinations, note).
+	 *
+	 * Used to restore "What to back up", "Where to store", and "Note" on load.
+	 *
+	 * @return array{components: array<string, bool>, destinations: array<int, string>, note: string}
+	 */
+	private function get_dashboard_form_preferences(): array {
+		$default_components   = [
+			'database'        => true,
+			'themes'          => true,
+			'plugins'         => true,
+			'mu_plugins'      => true,
+			'uploads'         => true,
+			'wp_content_other' => true,
+			'wp_core'         => true,
+		];
+		$default_destinations = [ 'local' ];
+		$option               = \get_option( 'backupridge_dashboard_form_preferences', [] );
+		if ( ! \is_array( $option ) ) {
+			return [
+				'components'   => $default_components,
+				'destinations' => $default_destinations,
+				'note'         => '',
+			];
+		}
+		$components = isset( $option['components'] ) && \is_array( $option['components'] )
+			? $option['components']
+			: $default_components;
+		$components = \array_merge( $default_components, \array_intersect_key( $components, $default_components ) );
+		foreach ( $components as $k => $v ) {
+			$components[ $k ] = (bool) $v;
+		}
+		$destinations = isset( $option['destinations'] ) && \is_array( $option['destinations'] )
+			? \array_values( \array_map( 'strval', $option['destinations'] ) )
+			: $default_destinations;
+		if ( empty( $destinations ) ) {
+			$destinations = $default_destinations;
+		}
+		$note = isset( $option['note'] ) && \is_string( $option['note'] )
+			? \sanitize_text_field( $option['note'] )
+			: '';
+		return [
+			'components'   => $components,
+			'destinations' => $destinations,
+			'note'         => $note,
+		];
+	}
+
+	/**
+	 * Get saved dashboard list preferences (filters, sort, per_page).
+	 *
+	 * Used to restore backup history filters, sort column/direction, and per-page on load.
+	 *
+	 * @return array{filters: array{status: array<int, string>, date_from: string, date_to: string, components: array<int, string>, storage: string}, sort: array{column: string, direction: string}, per_page: int}
+	 */
+	private function get_dashboard_list_preferences(): array {
+		$default_filters      = [
+			'status'     => [],
+			'date_from'  => '',
+			'date_to'    => '',
+			'components' => [],
+			'storage'    => '',
+		];
+		$default_sort         = [
+			'column'    => 'date',
+			'direction' => 'desc',
+		];
+		$allowed_sort_columns = [ 'date', 'duration', 'size', 'status' ];
+		$allowed_directions   = [ 'asc', 'desc' ];
+		$allowed_per_page     = [ 10, 25, 50 ];
+
+		$option = \get_option( 'backupridge_dashboard_list_preferences', [] );
+		if ( ! \is_array( $option ) ) {
+			return [
+				'filters'  => $default_filters,
+				'sort'     => $default_sort,
+				'per_page' => 10,
+			];
+		}
+
+		$filters = $default_filters;
+		if ( isset( $option['filters'] ) && \is_array( $option['filters'] ) ) {
+			$f = $option['filters'];
+			if ( isset( $f['status'] ) && \is_array( $f['status'] ) ) {
+				$filters['status'] = \array_values( \array_map( 'strval', \array_intersect( $f['status'], [ 'complete', 'running', 'failed', 'aborted' ] ) ) );
+			}
+			$filters['date_from'] = isset( $f['date_from'] ) && \is_string( $f['date_from'] ) ? \sanitize_text_field( $f['date_from'] ) : '';
+			$filters['date_to']   = isset( $f['date_to'] ) && \is_string( $f['date_to'] ) ? \sanitize_text_field( $f['date_to'] ) : '';
+			if ( isset( $f['components'] ) && \is_array( $f['components'] ) ) {
+				$allowed_comp          = [ 'database', 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
+				$filters['components'] = \array_values( \array_map( 'strval', \array_intersect( $f['components'], $allowed_comp ) ) );
+			}
+			$filters['storage'] = isset( $f['storage'] ) && \is_string( $f['storage'] ) ? \sanitize_text_field( $f['storage'] ) : '';
+		}
+
+		$sort = $default_sort;
+		if ( isset( $option['sort'] ) && \is_array( $option['sort'] ) ) {
+			$col = $option['sort']['column'] ?? '';
+			$dir = $option['sort']['direction'] ?? '';
+			if ( \in_array( $col, $allowed_sort_columns, true ) ) {
+				$sort['column'] = $col;
+			}
+			if ( \in_array( $dir, $allowed_directions, true ) ) {
+				$sort['direction'] = $dir;
+			}
+		}
+
+		$per_page = 10;
+		if ( isset( $option['per_page'] ) && \in_array( (int) $option['per_page'], $allowed_per_page, true ) ) {
+			$per_page = (int) $option['per_page'];
+		}
+
+		return [
+			'filters'  => $filters,
+			'sort'     => $sort,
+			'per_page' => $per_page,
+		];
+	}
+
+	/**
+	 * Render dashboard page
+	 *
+	 * @return void
+	 */
+	public function render_dashboard(): void {
+		$backupridge_dir = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
+		if ( '' === $backupridge_dir && \function_exists( 'backupridge_get_uploads_basedir' ) ) {
+			$basedir         = \backupridge_get_uploads_basedir();
+			$backupridge_dir = '' !== $basedir ? $basedir . '/backupridge' : '';
+		}
+
+		$list_prefs              = $this->get_dashboard_list_preferences();
+		$backupridge_ssr_history = [
+			'jobs'        => [],
+			'total'       => 0,
+			'page'        => 1,
+			'per_page'    => $list_prefs['per_page'],
+			'total_pages' => 0,
+		];
+		if ( '' !== $backupridge_dir ) {
+			\wp_mkdir_p( $backupridge_dir . '/logs' );
+			\wp_mkdir_p( $backupridge_dir . '/locks' );
+			$task_manager            = new \BackupRidge\Core\TaskManager();
+			$log_manager             = new \BackupRidge\Progress\LogManager( $backupridge_dir . '/logs' );
+			$lock_manager            = new \BackupRidge\Utils\LockManager( $backupridge_dir . '/locks' );
+			$settings_manager        = new SettingsManager();
+			$ajax_for_list           = new BackupListAjaxHandler(
+				$task_manager,
+				$log_manager,
+				$lock_manager,
+				$settings_manager,
+				\BackupRidge\Core\Plugin::get_job_queue_manager()
+			);
+			$backupridge_ssr_history = $ajax_for_list->get_backup_list_ssr(
+				1,
+				$list_prefs['per_page'],
+				$list_prefs['filters'],
+				$list_prefs['sort']['column'],
+				$list_prefs['sort']['direction']
+			);
+		}
+
+		require_once BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/dashboard.php';
+	}
+
+	/**
+	 * Render settings page
+	 *
+	 * @return void
+	 */
+	public function render_settings(): void {
+		require_once BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/settings.php';
+	}
+
+	/**
+	 * Render storage page
+	 *
+	 * @return void
+	 */
+	public function render_storage(): void {
+		require_once BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/storage.php';
+	}
+
+	/**
+	 * Render logs page
+	 *
+	 * @return void
+	 */
+	public function render_logs(): void {
+		require_once BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/logs.php';
+	}
+
+	/**
+	 * Get JavaScript translations
+	 *
+	 *
+	 * @return array<string, string>
+	 */
+	private function get_js_translations(): array {
+		return [
+			'saving'           => \__( 'Saving...', 'backupridge' ),
+			'saved'            => \__( 'Settings saved successfully.', 'backupridge' ),
+			'error'            => \__( 'An error occurred.', 'backupridge' ),
+			'confirmDelete'    => \__( 'Are you sure you want to delete this backup?', 'backupridge' ),
+			'confirmStop'      => \__( 'Are you sure you want to stop this backup?', 'backupridge' ),
+			'unsavedChanges'   => \__( 'You have unsaved changes. Are you sure you want to leave?', 'backupridge' ),
+			'backupStarted'    => \__( 'Backup started successfully.', 'backupridge' ),
+			'backupStopped'    => \__( 'Backup stopped.', 'backupridge' ),
+			/* translators: Guidance shown after the user cancels a running backup. */
+			'backupStoppedGuidance' => \__( 'Backup stopped. When you are ready, start a new backup or review Backup History below.', 'backupridge' ),
+			'logCopiedToClipboard'  => \__( 'Log copied to clipboard.', 'backupridge' ),
+			'logCopyNothingToCopy'  => \__( 'No log lines to copy. Load a log or adjust your filters.', 'backupridge' ),
+			'logCopyFailed'         => \__( 'Could not copy to clipboard.', 'backupridge' ),
+			'copied'                => \__( 'Copied!', 'backupridge' ),
+			/* translators: Label before the name of the selected performance preset (Settings). */
+			'performancePresetActivePrefix' => \__( 'Currently using:', 'backupridge' ),
+			'connectionTested' => \__( 'Connection test successful.', 'backupridge' ),
+			'connectionFailed' => \__( 'Connection test failed.', 'backupridge' ),
+			'logPrefix'        => \__( 'Log:', 'backupridge' ),
+			'logLinesLabel'    => \__( 'lines', 'backupridge' ),
+			'loadingLog'       => \__( 'Loading log...', 'backupridge' ),
+			'loadingBackups'   => \__( 'Loading backups...', 'backupridge' ),
+			'failedToLoadBackups'       => \__( 'Failed to load backups.', 'backupridge' ),
+			'failedToLoadBackupHistory' => \__( 'Failed to load backup history.', 'backupridge' ),
+			'noLogEntriesMatch' => \__( 'No log entries match the filter.', 'backupridge' ),
+			'selectLogFile'    => \__( 'Select a log file to view', 'backupridge' ),
+			'failedToLoadLog'  => \__( 'Failed to load log.', 'backupridge' ),
+			/* translators: Confirmation before deleting a backup log file from disk. */
+			'logDeleteConfirm' => \__( 'Delete this log file from the server? This cannot be undone.', 'backupridge' ),
+			'logDeleted'       => \__( 'Log file deleted.', 'backupridge' ),
+			'backupLogEmpty'   => \__( 'No log lines found for this backup.', 'backupridge' ),
+			'logLoadReloadHint' => \__( 'Reload this page and try again if you were logged out during restore.', 'backupridge' ),
+			'ajaxNotAvailable' => \__( 'AJAX functionality not available.', 'backupridge' ),
+			/* translators: Shown as an info toast when an AJAX request is still pending after 15 seconds. */
+			'ajaxTakingLong'   => \__( 'This is taking longer than usual. Please wait…', 'backupridge' ),
+			/* translators: Error when a fetch() request aborts due to timeout (Settings and other fetch helpers). */
+			'requestFetchTimeout' => \__( 'Request timed out. Please try again.', 'backupridge' ),
+			'dbTablesLoadFailed' => \__( 'Could not load table list.', 'backupridge' ),
+			/* translators: Used for aria-label on table name chips (Settings → Database exclusions). */
+			'dbTableAddToExclusions' => \__( 'Add to exclusions', 'backupridge' ),
+			/* translators: 1: number of names returned, 2: total tables in the database. */
+			'dbTablesListingPartial' => \__( 'Listing shows %1$d of %2$d table names.', 'backupridge' ),
+			/* translators: 1: initial line cap, 2: total filtered log lines. */
+			'logLinesTruncatedNote' => \__( 'Showing first %1$d of %2$d lines for performance. Use the button below to load the rest.', 'backupridge' ),
+			/* translators: %d: number of log lines. */
+			'logShowAllLines'  => \__( 'Show all %d lines', 'backupridge' ),
+			'refreshFailed'    => \__( 'Failed to refresh log list.', 'backupridge' ),
+			'resumptions_continuing' => \__( 'continuing', 'backupridge' ),
+
+			// Dashboard: duration column (backup history) — translators control unit suffixes.
+			/* translators: Backup duration when under one second. */
+			'duration_less_than_one_second' => \__( '<1s', 'backupridge' ),
+			/* translators: %d: number of seconds */
+			'duration_format_seconds'       => \__( '%ds', 'backupridge' ),
+			/* translators: 1: minutes, 2: seconds */
+			'duration_format_min_sec'       => \__( '%1$dm %2$ds', 'backupridge' ),
+
+			// Common action labels (used in aria-label, titles, and buttons).
+			'edit'             => \__( 'Edit', 'backupridge' ),
+			'delete'           => \__( 'Delete', 'backupridge' ),
+			'download'         => \__( 'Download', 'backupridge' ),
+			'restore'          => \__( 'Restore', 'backupridge' ),
+			'stop'             => \__( 'Stop', 'backupridge' ),
+			'cancel'           => \__( 'Cancel', 'backupridge' ),
+			'close'            => \__( 'Close', 'backupridge' ),
+			'continue'         => \__( 'Continue', 'backupridge' ),
+			'retry'            => \__( 'Retry', 'backupridge' ),
+			'retryNewBackup'   => \__( 'Retry (new backup)', 'backupridge' ),
+			'viewLog'          => \__( 'View Log', 'backupridge' ),
+			'actions'          => \__( 'Actions', 'backupridge' ),
+			'testConnection'   => \__( 'Test Connection', 'backupridge' ),
+			'typeLabel'         => \__( 'Type:', 'backupridge' ),
+			'pathLabel'         => \__( 'Path:', 'backupridge' ),
+			'connected'        => \__( 'Connected', 'backupridge' ),
+			'unavailable'      => \__( 'Unavailable', 'backupridge' ),
+			'notTested'        => \__( 'Not tested', 'backupridge' ),
+			'noFiles'          => \__( 'No files', 'backupridge' ),
+			'noFilesFoundInComponents' => \__( 'No files found in selected components', 'backupridge' ),
+			'continueCheckpoint' => \__( 'Continue from checkpoint', 'backupridge' ),
+			'view'             => \__( 'View', 'backupridge' ),
+			/* translators: %d: number of archive parts */
+			'downloadAllParts' => \__( 'Download All (%d parts)', 'backupridge' ),
+			/* translators: %d: part number */
+			'downloadPartN'    => \__( 'Download Part %d', 'backupridge' ),
+			'part'             => \__( 'Part', 'backupridge' ),
+
+			// Restore/upload strings currently used in JS with fallbacks.
+			'upload_zip_file'            => \__( 'Upload ZIP file', 'backupridge' ),
+			'restore_from_uploaded_file' => \__( 'Restore from uploaded file', 'backupridge' ),
+			/* translators: shown after a restore archive is uploaded */
+			'file_uploaded_start_restore' => \__( 'File uploaded. You can start restore.', 'backupridge' ),
+			'loading'                    => \__( 'Loading...', 'backupridge' ),
+			'downloadPreparing'          => \__( 'Preparing download…', 'backupridge' ),
+
+			// Restore modal UX (progress, stuck detection, completion).
+			'restoreStuckSlow'           => \__( 'Restore is taking longer than expected. It may still be running.', 'backupridge' ),
+			'restoreStuckLog'            => \__( 'Check your server error log or the JSON status file under wp-content/uploads/backupridge/ (restore-status-*.json).', 'backupridge' ),
+			'restoreCompletedWithWarnings' => \__( 'Completed with warnings', 'backupridge' ),
+			'restoreCompletedSuccess'    => \__( 'Restore completed successfully', 'backupridge' ),
+			/* translators: Shown after restore when the user opted in to a pre-restore database export. */
+			'restoreCompletionPreSnapshotNote' => \__( 'A safety copy of your database was saved on the server as a SQL file in the BackupRidge folder. It does not appear in Backup History.', 'backupridge' ),
+
+			// Storage modal (dynamic title on step 2).
+			'storageModalAdd'       => \__( 'Add Storage Provider', 'backupridge' ),
+			/* translators: %s: provider display name (e.g. Amazon S3). */
+			'storageModalConfigure' => \__( 'Configure %s', 'backupridge' ),
+			/* translators: %s: user-defined storage destination name. */
+			'storageModalEdit'      => \__( 'Edit %s', 'backupridge' ),
+			'scheduleStorageRequired' => \__( 'Select at least one storage destination for scheduled backups.', 'backupridge' ),
+
+			// Toast close (aria-label); same English word as dismissToast for screen readers.
+			'dismissToast'     => \__( 'Dismiss', 'backupridge' ),
+			'upload_archive_file' => \__( 'Upload backup archive...', 'backupridge' ),
+
+			// Backup phase labels (progress + dashboard running bar).
+			'phase_init'     => \__( 'Initializing', 'backupridge' ),
+			'phase_db'       => \__( 'Backing up database', 'backupridge' ),
+			'phase_files'    => \__( 'Backing up files', 'backupridge' ),
+			'phase_archive'  => \__( 'Creating archive', 'backupridge' ),
+			'phase_upload'   => \__( 'Uploading', 'backupridge' ),
+			'phase_finalize' => \__( 'Finalizing', 'backupridge' ),
+			'phase_complete' => \__( 'Complete', 'backupridge' ),
+
+			// Progress panel (ETA, tooltips, live region).
+			'progress_eta_completed'        => \__( 'Completed', 'backupridge' ),
+			'progress_eta_almost_done'      => \__( 'Almost done', 'backupridge' ),
+			'progress_eta_calculating'        => \__( 'Calculating...', 'backupridge' ),
+			'progress_eta_based_on_speed'     => \__( 'Based on current speed; may vary.', 'backupridge' ),
+			'progress_eta_will_appear'        => \__( 'ETA will appear once enough data is available.', 'backupridge' ),
+			'progress_speed_avg_title'      => \__( 'Average speed since backup started.', 'backupridge' ),
+			'progress_resumptions_frequent' => \__( 'Frequent resumptions are normal for large backups.', 'backupridge' ),
+			'announcer_backup_complete'     => \__( 'Backup complete.', 'backupridge' ),
+			/* translators: 1: phase label, 2: percentage */
+			'announcer_phase_percent'       => \__( '%1$s, %2$d percent complete.', 'backupridge' ),
+
+			// Dashboard: network / polling toasts.
+			'session_expired_login'     => \__( 'Session expired. Please log in again.', 'backupridge' ),
+			'backup_in_progress_leave_warning' => \__( 'A backup is currently running. Leaving this page may interrupt monitoring.', 'backupridge' ),
+			'connection_lost_retrying'  => \__( 'Connection lost. Retrying…', 'backupridge' ),
+			'connection_problem_retrying' => \__( 'Connection problem. Retrying…', 'backupridge' ),
+
+			// Bulk history actions.
+			'bulk_delete_partial' => \__( 'Some selected backups could not be deleted.', 'backupridge' ),
+			'bulk_delete_success' => \__( 'Selected backups deleted.', 'backupridge' ),
+
+			// Last-backup status bar (schedule + archives).
+			'schedule_invalid_time'   => \__( '(invalid time)', 'backupridge' ),
+			'schedule_pending'        => \__( '(pending schedule)', 'backupridge' ),
+			'schedule_not_scheduled'  => \__( 'Not scheduled', 'backupridge' ),
+			'schedule_next_run_disabled' => \__( 'Disabled', 'backupridge' ),
+			'last_backup_status_successful' => \__( 'Successful', 'backupridge' ),
+			'archive_count_one'       => \__( '1 archive', 'backupridge' ),
+			/* translators: %d: number of archives */
+			'archive_count_many'      => \__( '%d archives', 'backupridge' ),
+
+			// Discover / queue / backup flow toasts.
+			'scanning_backups' => \__( 'Scanning for backups...', 'backupridge' ),
+			/* translators: 1: registered count, 2: skipped count */
+			'scan_complete_summary' => \__( 'Scan complete. Registered %1$d, skipped %2$d.', 'backupridge' ),
+			'backup_queued'         => \__( 'Backup queued.', 'backupridge' ),
+			/* translators: %d: queue position */
+			'backup_queued_position' => \__( 'Backup queued (position %d).', 'backupridge' ),
+			'continue_started'       => \__( 'Continue started', 'backupridge' ),
+			'continue_failed'        => \__( 'Continue failed', 'backupridge' ),
+			'retry_started'          => \__( 'Retry started', 'backupridge' ),
+			'retry_failed'           => \__( 'Retry failed', 'backupridge' ),
+			'stop_requested'         => \__( 'Stop requested', 'backupridge' ),
+			'stop_failed'            => \__( 'Stop failed', 'backupridge' ),
+			'backup_started_toast'   => \__( 'Backup started', 'backupridge' ),
+			'invalid_form_data'      => \__( 'Invalid form data.', 'backupridge' ),
+			'select_one_component'   => \__( 'Please select at least one component to back up.', 'backupridge' ),
+			'starting_ellipsis'      => \__( 'Starting...', 'backupridge' ),
+			'compression_level_none' => \__( 'None (store only)', 'backupridge' ),
+			'compression_level_fast' => \__( 'Fast', 'backupridge' ),
+			'compression_level_balanced' => \__( 'Balanced', 'backupridge' ),
+			'compression_level_high' => \__( 'High', 'backupridge' ),
+			'compression_level_maximum' => \__( 'Maximum', 'backupridge' ),
+			'start_backup'           => \__( 'Start Backup', 'backupridge' ),
+			'starting_backup_ellipsis' => \__( 'Starting backup...', 'backupridge' ),
+			'backup_in_progress_title' => \__( 'Backup in Progress', 'backupridge' ),
+			'backup_complete_title'    => \__( 'Backup Complete', 'backupridge' ),
+			'backup_failed_title'      => \__( 'Backup Failed', 'backupridge' ),
+			'stop_backup'            => \__( 'Stop Backup', 'backupridge' ),
+			'progress_could_not_save' => \__( 'Progress could not be saved; backup is still running. Status will update shortly.', 'backupridge' ),
+			'backup_stopped_by_user' => \__( 'Backup stopped by user', 'backupridge' ),
+			'stopping_ellipsis'      => \__( 'Stopping...', 'backupridge' ),
+			'panel_dismiss'          => \__( 'Dismiss', 'backupridge' ),
+
+			// Download modal / pagination.
+			'download_title_prefix' => \__( 'Download:', 'backupridge' ),
+			'total_label'           => \__( 'Total:', 'backupridge' ),
+			/* translators: 1: first row number, 2: last row number, 3: total count */
+			'pagination_showing'    => \__( 'Showing %1$d–%2$d of %3$d backups', 'backupridge' ),
+
+			// Download toasts (used with t() fallbacks in dashboard JS).
+			'downloadPreparingSlow' => \__( 'Download is taking longer than usual. If nothing starts, try "Download All Individually".', 'backupridge' ),
+			'downloadNoFiles'         => \__( 'No files available to download.', 'backupridge' ),
+			'downloadAllStarted'      => \__( 'All downloads started.', 'backupridge' ),
+
+			// Storage provider type labels (filter dropdown).
+			'storage_type_local'    => \__( 'Local', 'backupridge' ),
+			'storage_type_ftp'      => \__( 'FTP', 'backupridge' ),
+			'storage_type_sftp'     => \__( 'SFTP', 'backupridge' ),
+			'storage_type_s3'       => \__( 'Amazon S3', 'backupridge' ),
+			'storage_type_r2'       => \__( 'Cloudflare R2', 'backupridge' ),
+			'storage_type_gdrive'   => \__( 'Google Drive', 'backupridge' ),
+			'storage_type_dropbox'  => \__( 'Dropbox', 'backupridge' ),
+			'storage_type_onedrive' => \__( 'OneDrive', 'backupridge' ),
+			'storage_type_b2'       => \__( 'Backblaze B2', 'backupridge' ),
+
+			// Schedule overdue notice (dashboard).
+			/* translators: %d: full days overdue */
+			'overdue_by_days'  => \__( 'Scheduled backup is overdue by %d days. WP-Cron requires site traffic to run. Consider setting up system cron for reliable backups.', 'backupridge' ),
+			/* translators: %d: hours overdue */
+			'overdue_by_hours' => \__( 'Scheduled backup is overdue by %d hours. WP-Cron requires site traffic to run. Consider setting up system cron for reliable backups.', 'backupridge' ),
+			'backup_overdue_heading'       => \__( 'Backup Overdue', 'backupridge' ),
+			'view_wp_cron_instructions'  => \__( 'View WP-Cron setup instructions', 'backupridge' ),
+
+			// Relative "last backup" time (status bar).
+			'time_ago_just_now' => \__( '(just now)', 'backupridge' ),
+			/* translators: %d: minutes */
+			'time_ago_minutes'  => \__( '(%dm ago)', 'backupridge' ),
+			/* translators: %d: hours */
+			'time_ago_hours'    => \__( '(%dh ago)', 'backupridge' ),
+			/* translators: %d: days */
+			'time_ago_days'     => \__( '(%dd ago)', 'backupridge' ),
+
+			// Next scheduled backup relative hints (status bar).
+			/* translators: %d: hours overdue */
+			'schedule_next_overdue_by_hours' => \__( '(overdue by %dh)', 'backupridge' ),
+			'schedule_next_overdue'          => \__( '(overdue)', 'backupridge' ),
+			'schedule_next_in_under_one_min' => \__( '(in <1m)', 'backupridge' ),
+			/* translators: %d: minutes */
+			'schedule_next_in_minutes'       => \__( '(in %dm)', 'backupridge' ),
+			/* translators: %d: hours */
+			'schedule_next_in_hours'         => \__( '(in %dh)', 'backupridge' ),
+			/* translators: %d: days */
+			'schedule_next_in_days'          => \__( '(in %dd)', 'backupridge' ),
+
+			// Dashboard: form overlay + completion summary.
+			'scroll_to_backup_progress'       => \__( 'Scroll to backup progress', 'backupridge' ),
+			/* translators: %d: percentage — archive size as percent of original (uncompressed) size */
+			'completion_summary_archive_pct_original' => \__( 'Archive is %d%% of original size', 'backupridge' ),
+
+			// Settings toasts and network fallbacks (backupridge-settings.js, backupridge-core.js).
+			'testEmailSent'            => \__( 'Test email sent.', 'backupridge' ),
+			'testEmailFailed'          => \__( 'Failed to send test email.', 'backupridge' ),
+			'testWebhookSent'         => \__( 'Test webhook sent.', 'backupridge' ),
+			'testWebhookFailed'        => \__( 'Test webhook failed.', 'backupridge' ),
+			'settingsRetryingSave'     => \__( 'Retrying save…', 'backupridge' ),
+			'settingsSaveFailed'       => \__( 'Failed to save settings.', 'backupridge' ),
+			'settingsResetSuccess'     => \__( 'Settings reset to defaults.', 'backupridge' ),
+			'settingsResetFailed'      => \__( 'Failed to reset settings.', 'backupridge' ),
+			'cronApiKeyRegenerated'    => \__( 'Cron API key regenerated. Update your crontab with the new URL.', 'backupridge' ),
+			'cronApiKeyRegenerateFailed' => \__( 'Failed to regenerate API key.', 'backupridge' ),
+			'clipboardCopyFailed'      => \__( 'Failed to copy. Please copy manually.', 'backupridge' ),
+			'hostDetectionFailed'      => \__( 'Detection failed.', 'backupridge' ),
+			'ajaxRequestFailed'        => \__( 'AJAX request failed', 'backupridge' ),
+			'ajaxRequestTimeout'       => \__( 'Request timed out. The server may be slow or busy. Please try again.', 'backupridge' ),
+			'networkRequestFailed'     => \__( 'Request failed. Connection problem. Please try again.', 'backupridge' ),
+			'connectionProblemShort'   => \__( 'Connection problem. Please try again.', 'backupridge' ),
+
+			// Settings page JS (backupridge-settings.js): WP-Cron, host table, search, schedules (UX 12.2).
+			'inlineErrorPrefix'                   => \__( 'Error:', 'backupridge' ),
+			'cronTriggerWaitMessage'              => \__( 'Triggering WP-Cron… This may take up to 30 seconds.', 'backupridge' ),
+			'cronTriggerFailedGeneric'            => \__( 'Could not trigger cron.', 'backupridge' ),
+			'cronTestButtonTesting'               => \__( 'Testing…', 'backupridge' ),
+			'cronTestButtonLabel'                 => \__( 'Test WP-Cron', 'backupridge' ),
+			'cronTestRunningMessage'              => \__( 'Testing WP-Cron functionality…', 'backupridge' ),
+			'cronTestWpCronDisabledTitle'         => \__( '❌ WP-Cron is disabled', 'backupridge' ),
+			'cronTestWpCronDisabledHelp'          => \__( 'You must use system cron for scheduled backups.', 'backupridge' ),
+			'cronTestWpCronAccessibleTitle'       => \__( '✅ WP-Cron is accessible', 'backupridge' ),
+			'cronTestEventStatusHeading'          => \__( 'Event status:', 'backupridge' ),
+			'cronTestStatusScheduledFull'         => \__( '✅ Scheduled', 'backupridge' ),
+			'cronTestStatusNotScheduledFull'      => \__( '❌ Not scheduled', 'backupridge' ),
+			/* translators: %s: localized date/time string */
+			'cronTestNextRunInParens'             => \__( '(Next: %s)', 'backupridge' ),
+			'cronTestNextBackupLabel'             => \__( 'Next backup:', 'backupridge' ),
+			'cronTestWarningsHeading'             => \__( '⚠️ Warnings:', 'backupridge' ),
+			'cronTestUnknownError'                => \__( 'Unknown error', 'backupridge' ),
+			'cronRegeneratingLabel'               => \__( 'Regenerating…', 'backupridge' ),
+			'cronUrlCopied'                       => \__( 'Cron URL copied.', 'backupridge' ),
+			'crontabExampleCopied'                => \__( 'Crontab example copied.', 'backupridge' ),
+
+			'hostDetectButtonWorking'             => \__( 'Detecting…', 'backupridge' ),
+			'hostDetectButtonLabel'               => \__( 'Auto-detect host capabilities', 'backupridge' ),
+			'hostCapPhpVersion'                   => \__( 'PHP version', 'backupridge' ),
+			'hostCapMaxExecutionTime'             => \__( 'max_execution_time', 'backupridge' ),
+			'hostCapSetTimeLimitWorks'            => \__( 'set_time_limit works', 'backupridge' ),
+			'hostCapEffectiveWindow'              => \__( 'Effective execution window', 'backupridge' ),
+			'hostCapMemoryLimit'                  => \__( 'Memory limit', 'backupridge' ),
+			'hostCapSapi'                         => \__( 'SAPI', 'backupridge' ),
+			'hostCapLoopback'                     => \__( 'Loopback (self-call)', 'backupridge' ),
+			'hostCapWpCronDisabledRow'            => \__( 'WP-Cron disabled', 'backupridge' ),
+			'hostCapMysqldump'                    => \__( 'mysqldump', 'backupridge' ),
+			'hostCapFreeDisk'                     => \__( 'Free disk space', 'backupridge' ),
+			'hostCapPhpExtensions'                => \__( 'PHP extensions', 'backupridge' ),
+			'hostCapAffirmative'                  => \__( '✅ Yes', 'backupridge' ),
+			'hostCapNegative'                     => \__( '❌ No', 'backupridge' ),
+			'hostCapOkShort'                      => \__( '✅ OK', 'backupridge' ),
+			'hostCapLoopbackReachableDetail'      => \__( '⚠️ Reachable (non-blocking dispatch may fail)', 'backupridge' ),
+			'hostCapLoopbackFailedShort'          => \__( '❌ Failed', 'backupridge' ),
+			'hostCapWpCronDisabledCell'           => \__( '⚠️ Yes (DISABLE_WP_CRON)', 'backupridge' ),
+			'hostCapWpCronEnabledCell'            => \__( 'No', 'backupridge' ),
+			'hostCapMysqldumpYes'                 => \__( '✅ Available', 'backupridge' ),
+			'hostCapMysqldumpNo'                  => \__( '❌ Not available', 'backupridge' ),
+			'hostCapSuggestedApplied'             => \__( 'Suggested settings applied to form below.', 'backupridge' ),
+			'hostCapValueEmDash'                  => \__( '—', 'backupridge' ),
+
+			'byteUnitB'                           => \__( 'B', 'backupridge' ),
+			'byteUnitKb'                          => \__( 'KB', 'backupridge' ),
+			'byteUnitMb'                          => \__( 'MB', 'backupridge' ),
+			'byteUnitGb'                          => \__( 'GB', 'backupridge' ),
+			'byteUnitTb'                          => \__( 'TB', 'backupridge' ),
+
+			'settingsSearchNoMatch'               => \__( 'No matching sections.', 'backupridge' ),
+			'settingsSearchOneMatch'              => \__( '1 section matches.', 'backupridge' ),
+			/* translators: %d: number of matching sections */
+			'settingsSearchManyMatches'           => \__( '%d sections match.', 'backupridge' ),
+			'settingsSectionModified'             => \__( 'Modified', 'backupridge' ),
+
+			'performancePresetIntro'              => \__( 'Apply a preset to fill the performance-related fields below. You can then adjust and save.', 'backupridge' ),
+			/* translators: %s: preset label */
+			'performancePresetAutoDetectWithBaseline' => \__( 'Auto-detect applied (baseline: %s). Review and save.', 'backupridge' ),
+			'performancePresetAutoDetectSimple'   => \__( 'Auto-detect applied. Review and save.', 'backupridge' ),
+
+			'backupComponentDatabase'             => \__( 'Database', 'backupridge' ),
+			'backupComponentThemes'               => \__( 'Themes', 'backupridge' ),
+			'backupComponentPlugins'              => \__( 'Plugins', 'backupridge' ),
+			'backupComponentMuPlugins'            => \__( 'Must-Use Plugins', 'backupridge' ),
+			'backupComponentUploads'              => \__( 'Uploads', 'backupridge' ),
+			'backupComponentWpContentOther'       => \__( 'Other wp-content', 'backupridge' ),
+			'backupComponentWpCore'               => \__( 'WordPress core', 'backupridge' ),
+
+			'scheduleOverrideIncremental'         => \__( 'Incremental backups', 'backupridge' ),
+			'scheduleOverrideEncrypt'             => \__( 'Encrypt archive', 'backupridge' ),
+			'scheduleOverrideArchiveFormat'       => \__( 'Archive format', 'backupridge' ),
+			'scheduleOverrideArchiveMaxMb'        => \__( 'Max archive size (MB)', 'backupridge' ),
+			'scheduleOverrideExcludeLargeMb'      => \__( 'Exclude files larger than (MB)', 'backupridge' ),
+			'scheduleOverrideFilenameTemplate'    => \__( 'Filename template', 'backupridge' ),
+			'scheduleOverrideDbTableExclusions'   => \__( 'DB table exclusions (comma-separated)', 'backupridge' ),
+			'scheduleOverrideCustomExclusions'    => \__( 'Custom exclusion patterns (one per line)', 'backupridge' ),
+			/* translators: %s: global setting display value */
+			'scheduleOverrideGlobal'              => \__( '(Global: %s)', 'backupridge' ),
+			/* translators: %s: field label */
+			'scheduleOverrideAria'                => \__( 'Override %s', 'backupridge' ),
+
+			'scheduleDeleteConfirm'               => \__( 'Delete this schedule?', 'backupridge' ),
+			'scheduleNameRequired'                => \__( 'Name is required.', 'backupridge' ),
+			'scheduleSaveFailedGeneric'           => \__( 'Could not save schedule.', 'backupridge' ),
+			'scheduleBackupStartedToast'          => \__( 'Backup started.', 'backupridge' ),
+			'scheduleBackupStartFailed'           => \__( 'Failed to start backup.', 'backupridge' ),
+
+			'saveSettingsButton'                  => \__( 'Save Settings', 'backupridge' ),
+			'savingSettingsEllipsis'              => \__( 'Saving…', 'backupridge' ),
+
+			/* translators: 1: active count, 2: total count */
+			'schedulesSummary'                    => \__( '%1$d active, %2$d total', 'backupridge' ),
+			'schedulesLoadFailed'                 => \__( 'Failed to load schedules.', 'backupridge' ),
+			'schedulesEmpty'                      => \__( 'No schedules. Click "Add Schedule" to create one.', 'backupridge' ),
+			'schedulePillCustomized'              => \__( 'Customized', 'backupridge' ),
+			'scheduleStatusEnabled'               => \__( 'Enabled', 'backupridge' ),
+			'scheduleStatusDisabled'              => \__( 'Disabled', 'backupridge' ),
+			'scheduleActionEdit'                  => \__( 'Edit', 'backupridge' ),
+			'scheduleActionDisable'               => \__( 'Disable', 'backupridge' ),
+			'scheduleActionEnable'                => \__( 'Enable', 'backupridge' ),
+			'scheduleActionRunNow'                => \__( 'Run now', 'backupridge' ),
+			'scheduleActionDelete'                => \__( 'Delete', 'backupridge' ),
+
+			// Pro license page (AJAX + toast).
+			'licenseActivating'          => \__( 'Activating license…', 'backupridge' ),
+			'licenseTransferSelectSite'  => \__( 'Select a site to transfer the license from.', 'backupridge' ),
+			'licenseTransferAndActivate' => \__( 'Transfer and activate', 'backupridge' ),
+			'licenseDeactivating'        => \__( 'Deactivating…', 'backupridge' ),
+			'licenseTransferring'        => \__( 'Transferring license…', 'backupridge' ),
+			'licenseKeyRequired'         => \__( 'Please enter a license key.', 'backupridge' ),
+
+			// Dashboard JS i18n sweep (hardcoded string removal).
+			'scan_failed'                => \__( 'Scan failed.', 'backupridge' ),
+			'bulk_delete_confirm'        => \__( 'Delete selected backups?', 'backupridge' ),
+			'onboarding_next'            => \__( 'Next', 'backupridge' ),
+			'onboarding_finish'          => \__( 'Finish', 'backupridge' ),
+			'schedule_frequency_hourly'    => \__( 'Hourly', 'backupridge' ),
+			'schedule_frequency_2hours'    => \__( 'Every 2 hours', 'backupridge' ),
+			'schedule_frequency_4hours'    => \__( 'Every 4 hours', 'backupridge' ),
+			'schedule_frequency_6hours'    => \__( 'Every 6 hours', 'backupridge' ),
+			'schedule_frequency_8hours'    => \__( 'Every 8 hours', 'backupridge' ),
+			'schedule_frequency_12hours'   => \__( 'Every 12 hours', 'backupridge' ),
+			'schedule_frequency_daily'     => \__( 'Daily', 'backupridge' ),
+			'schedule_frequency_weekly'    => \__( 'Weekly', 'backupridge' ),
+			'schedule_frequency_fortnightly' => \__( 'Fortnightly', 'backupridge' ),
+			'schedule_frequency_monthly'   => \__( 'Monthly', 'backupridge' ),
+			/* translators: %d: byte count */
+			'dashboard_size_bytes'       => \__( '%d B', 'backupridge' ),
+			/* translators: %s: size with decimal */
+			'dashboard_size_kb'          => \__( '%s KB', 'backupridge' ),
+			/* translators: %s: size with decimal */
+			'dashboard_size_mb'          => \__( '%s MB', 'backupridge' ),
+			/* translators: %d: number of archive parts */
+			'archive_parts_parens'       => \__( '(%d pts)', 'backupridge' ),
+			'history_status_failed'      => \__( 'Failed', 'backupridge' ),
+			'history_status_stopped'     => \__( 'Stopped', 'backupridge' ),
+			'history_status_queued'      => \__( 'Queued', 'backupridge' ),
+			'history_status_pending'     => \__( 'Pending', 'backupridge' ),
+			'history_status_running'     => \__( 'Running', 'backupridge' ),
+			/* translators: %d: queue position */
+			'history_queued_position'    => \__( '(#%d)', 'backupridge' ),
+			'backup_type_scheduled'      => \__( 'Scheduled', 'backupridge' ),
+			'backup_type_manual'         => \__( 'Manual', 'backupridge' ),
+			'backup_role_full'           => \__( 'Full', 'backupridge' ),
+			'backup_role_differential'   => \__( 'Differential', 'backupridge' ),
+			'backup_role_based_on'       => \__( 'Based on baseline', 'backupridge' ),
+			'backup_components_full_site' => \__( 'Full site', 'backupridge' ),
+			/* translators: %d: number of additional storage destinations hidden in the summary. */
+			'history_storage_more'       => \__( '+%d more', 'backupridge' ),
+			/* translators: %d: number of additional backup components hidden in the summary. */
+			'history_components_n_more'  => \__( '%d more', 'backupridge' ),
+			'backup_default_display_name' => \__( 'backup', 'backupridge' ),
+			'select_backup_row'          => \__( 'Select', 'backupridge' ),
+			/* translators: %s: backup display name */
+			'delete_confirm_message'     => \__( 'Are you sure you want to delete: %s?', 'backupridge' ),
+			/* translators: %s: formatted size */
+			'delete_local_storage_label' => \__( 'Local (%s)', 'backupridge' ),
+			'backup_deleted_toast'       => \__( 'Backup deleted.', 'backupridge' ),
+			'delete_failed_toast'        => \__( 'Delete failed.', 'backupridge' ),
+			'loading_download_file_list' => \__( 'Loading file list…', 'backupridge' ),
+			'download_file_list_invalid_json' => \__( 'Could not load file list. The server returned an invalid response.', 'backupridge' ),
+			'download_file_list_session_expired' => \__( 'Your session may have expired. Refresh the page and try again.', 'backupridge' ),
+			'download_file_list_timeout' => \__( 'The request took too long or the server is busy. Try again, or download parts individually.', 'backupridge' ),
+			'download_file_list_failed'  => \__( 'Failed to load file list.', 'backupridge' ),
+			'download_file_list_failed_network' => \__( 'Failed to load file list. Check your connection and try again.', 'backupridge' ),
+			'download_file_list_failed_refresh' => \__( 'Failed to load file list. Refresh the page and try again.', 'backupridge' ),
+			'download_file_status_remote_only' => \__( 'Remote only', 'backupridge' ),
+			'download_file_status_missing' => \__( 'Missing', 'backupridge' ),
+			'download_file_status_local' => \__( 'Local', 'backupridge' ),
+			/* translators: %d: part number */
+			'download_file_part_label'   => \__( 'Part %d', 'backupridge' ),
+			'download_no_files_in_list'  => \__( 'No files.', 'backupridge' ),
+			/* translators: %s: job id */
+			'backup_log_modal_title'     => \__( 'Backup Log: %s', 'backupridge' ),
+			'quick_restore_select_placeholder' => \__( '— Select a backup —', 'backupridge' ),
+			'restore_load_list_failed'   => \__( 'Could not load backup list for restore.', 'backupridge' ),
+			'restore_upload_not_in_list' => \__( 'Uploaded backup was not found in restore list.', 'backupridge' ),
+			/* translators: %s: backup label */
+			'restore_about_to_restore'   => \__( 'You are about to restore from: %s', 'backupridge' ),
+			'restore_local_available'    => \__( 'Local Storage (available)', 'backupridge' ),
+			'restore_local_partial'      => \__( 'Local Storage (partial)', 'backupridge' ),
+			'restore_remote_fallback'    => \__( 'Remote', 'backupridge' ),
+			/* translators: %s: storage provider name */
+			'restore_source_available'   => \__( '%s (available)', 'backupridge' ),
+			/* translators: %s: storage provider name */
+			'restore_source_unavailable' => \__( '%s (unavailable)', 'backupridge' ),
+			'restore_upload_archive_radio' => \__( 'Upload backup archive', 'backupridge' ),
+			'restore_upload_zip_first'   => \__( 'Please upload a backup archive first.', 'backupridge' ),
+			'restore_select_component'   => \__( 'Select at least one component to restore.', 'backupridge' ),
+			'restore_starting'           => \__( 'Starting restore...', 'backupridge' ),
+			'restore_failed_start'       => \__( 'Failed to start restore.', 'backupridge' ),
+			'restore_started_checking'   => \__( 'Restore started. Checking progress...', 'backupridge' ),
+			'restore_checking_progress'  => \__( 'Checking progress...', 'backupridge' ),
+			'restore_failed_generic'     => \__( 'Restore failed.', 'backupridge' ),
+			'restore_complete_toast'     => \__( 'Restore complete.', 'backupridge' ),
+			'uploading_ellipsis'         => \__( 'Uploading...', 'backupridge' ),
+			'upload_failed_generic'      => \__( 'Upload failed.', 'backupridge' ),
+			'file_uploaded_start_restore_short' => \__( 'File uploaded. You can start restore.', 'backupridge' ),
+			'failed_to_start_backup'     => \__( 'Failed to start backup.', 'backupridge' ),
+			'duplicate_backup_running'   => \__( 'An identical backup is already running or queued.', 'backupridge' ),
+			'restore_from_archive_hint'  => \__( 'Upload a backup archive (.zip or .tar) to restore from.', 'backupridge' ),
+
+			// Import upload (Plupload) UI.
+			'upload_not_available'       => \__( 'Upload not available.', 'backupridge' ),
+			/* translators: %s: file name */
+			'upload_invalid_type'        => \__( 'Invalid type: %s. Use .zip, .tar, .tar.gz, .gz.', 'backupridge' ),
+			/* translators: %s: file name */
+			'upload_already_in_list'     => \__( 'Already in list: %s', 'backupridge' ),
+			'chunk_upload_failed'        => \__( 'Chunk upload failed.', 'backupridge' ),
+			'upload_error_generic'       => \__( 'Upload error.', 'backupridge' ),
+			'upload_cancelled_info'      => \__( 'Upload cancelled.', 'backupridge' ),
+			'upload_complete_success'    => \__( 'Upload complete.', 'backupridge' ),
+			'upload_no_job_for_restore'  => \__( 'No uploaded backup was found in history yet.', 'backupridge' ),
+			'plupload_filter_title_archives' => \__( 'Backup archives', 'backupridge' ),
+			/* translators: %s: size in megabytes */
+			'upload_file_size_mb'        => \__( '%s MB', 'backupridge' ),
+
+			// Logs page list rendering.
+			'logs_no_log_files'          => \__( 'No log files', 'backupridge' ),
+			'logs_error_loading_list'    => \__( 'Error loading log files', 'backupridge' ),
+			'logs_error_rendering_list'  => \__( 'Error rendering log files', 'backupridge' ),
+			'logs_backup_prefix'         => \__( 'Backup', 'backupridge' ),
+
+			// Storage toasts and validation.
+			'storage_path_must_start_slash' => \__( 'Path must start with "/".', 'backupridge' ),
+			'storage_path_no_dot_dot'    => \__( 'Path cannot include "..".', 'backupridge' ),
+			'storage_oauth_client_required' => \__( 'Enter Client ID / App key first.', 'backupridge' ),
+			'storage_oauth_start_failed' => \__( 'Could not start authorization.', 'backupridge' ),
+			'storage_gdrive_setup_docs_link' => \__( 'Google Drive setup guide', 'backupridge' ),
+			'storage_gdrive_setup_docs_intro' => \__( 'Enable the Google Drive API on your OAuth project, set the redirect URI, then Connect before Save.', 'backupridge' ),
+			'storage_dropbox_setup_docs_link' => \__( 'Dropbox setup guide', 'backupridge' ),
+			'storage_dropbox_setup_docs_intro' => \__( 'Enable file permissions in the Dropbox app console, click Submit, set the redirect URI, then Connect before Save.', 'backupridge' ),
+			'storage_onedrive_setup_docs_link' => \__( 'OneDrive setup guide', 'backupridge' ),
+			'storage_onedrive_setup_docs_intro' => \__( 'Azure: personal accounts app, redirect URI without query string (wp-admin/admin.php), Graph permissions, then Connect before Save.', 'backupridge' ),
+			'storage_s3_setup_docs_link' => \__( 'Amazon S3 setup guide', 'backupridge' ),
+			'storage_s3_setup_docs_intro' => \__( 'Dedicated backup bucket: IAM ListBucket on the bucket and PutObject on bucket/* so Remote path can change. BackupRidge creates the folder automatically. Leave custom endpoint empty for AWS.', 'backupridge' ),
+			'storage_b2_setup_docs_link' => \__( 'Backblaze B2 setup guide', 'backupridge' ),
+			'storage_b2_setup_docs_intro' => \__( 'Use the Bucket ID (not the bucket name) and an application key with read/write access to that bucket.', 'backupridge' ),
+			'storage_provider_removed'   => \__( 'Provider removed.', 'backupridge' ),
+			'storage_delete_failed'      => \__( 'Delete failed.', 'backupridge' ),
+			'storage_name_exists'        => \__( 'A storage destination with this name already exists.', 'backupridge' ),
+			'storage_saved_toast'        => \__( 'Saved.', 'backupridge' ),
+			'storage_save_failed_toast'  => \__( 'Save failed.', 'backupridge' ),
+			'storageHostUnavailableGeneric' => \__(
+				'This storage type is not available on this server. See the host requirements documentation for setup steps.',
+				'backupridge'
+			),
+			'storageHostRequirementsLink' => \__( 'View host requirements', 'backupridge' ),
+
+			// Core AJAX fallbacks (backupridge-core.js).
+			'ajax_config_not_available'  => \__( 'AJAX configuration not available.', 'backupridge' ),
+
+			// Progress panel (backupridge-progress.js).
+			'progress_initializing_short' => \__( 'Initializing', 'backupridge' ),
+			/* translators: 1: hours, 2: minutes (duration). */
+			'progress_duration_hours_minutes' => \__( '%1$dh %2$dm', 'backupridge' ),
+			/* translators: %s: formatted byte size (e.g. 1.5 MB). */
+			'progress_speed_format'      => \__( '%s/s', 'backupridge' ),
+
+			// Dashboard setup checklist strip (after welcome / wizard nudge).
+			'setup_checklist_title'      => \__( 'Finish setup', 'backupridge' ),
+			/* translators: 1: completed task count, 2: total tasks (3). */
+			'setup_checklist_progress'   => \__( '%1$d of %2$d tasks complete', 'backupridge' ),
+			'setup_checklist_schedule'   => \__( 'Enable scheduled backups', 'backupridge' ),
+			'setup_checklist_storage'    => \__( 'Add remote storage', 'backupridge' ),
+			'setup_checklist_first_backup' => \__( 'Run your first backup', 'backupridge' ),
+			/* translators: Hidden label for the checklist dismiss control. */
+			'setup_checklist_dismiss_aria' => \__( 'Dismiss setup checklist', 'backupridge' ),
+
+			// Settings resumption UI (backupridge-settings.js).
+			'resumption_hide_manual'     => \__( 'Hide manual controls', 'backupridge' ),
+			'resumption_show_manual'     => \__( 'Show manual controls', 'backupridge' ),
+		];
+	}
+
+	/**
+	 * Trigger WP-Cron when scheduled backup is overdue (e.g. after page refresh).
+	 *
+	 * Throttled to once per 60 seconds to avoid repeated requests.
+	 *
+	 * @return void
+	 */
+	public static function maybe_trigger_cron_if_overdue(): void {
+		$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
+		if ( ! $scheduler ) {
+			return;
+		}
+		$settings = \get_option( 'backupridge_settings', [] );
+		if ( empty( $settings['schedule_enabled'] ) ) {
+			return;
+		}
+		$next = $scheduler->get_next_run();
+		$utc  = $next['utc'] ?? null;
+		if ( null === $utc || $utc >= \time() ) {
+			return; // Not overdue.
+		}
+		// Throttle: do not trigger more than once per 60 seconds.
+		$last = \get_transient( 'backupridge_cron_triggered_at' );
+		if ( false !== $last && \time() - $last < 60 ) {
+			return;
+		}
+		// Fire cron (non-blocking so page load is not delayed). When cron runs,
+		// the cron_request filter ensures spawn completes so the backup chain can progress.
+		\BackupRidge\Core\Scheduler::trigger_cron_now( false );
+		\set_transient( 'backupridge_cron_triggered_at', \time(), 60 );
+	}
+
+	/**
+	 * Get JavaScript settings
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function get_js_settings(): array {
+		$settings_manager = new SettingsManager();
+		return $settings_manager->get_all();
+	}
+}

@@ -1,0 +1,119 @@
+<?php
+/**
+ * Option persistence with retry for slow or flaky storage
+ *
+ * Verifies update_option return and retries on failure so checkpoints, job,
+ * and status are reliably saved. See docs/PERSISTENCE_VERIFY_AND_RETRY_DESIGN.md.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Utils;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Option persistence with retry
+ *
+ * @since 1.0.0
+ */
+class OptionPersistence {
+
+	/**
+	 * Maximum delay between retries in milliseconds (cap for exponential backoff).
+	 *
+	 * @since 1.0.0
+	 */
+	const MAX_DELAY_MS = 2000;
+
+	/**
+	 * Persist an option with retry on failure
+	 *
+	 * Calls update_option (or the provided writer); on true, returns. On false, verifies
+	 * by read-back (WordPress update_option returns false when value is unchanged); if
+	 * stored value equals requested value, treats as success. Otherwise waits with
+	 * exponential backoff and retries. On final failure throws RuntimeException so callers
+	 * do not assume success. Tuned for slow or saturated hosts; use filter to adjust.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string        $option       Option name.
+	 * @param mixed         $value        Option value.
+	 * @param bool          $autoload     Optional. Autoload. Default false.
+	 * @param int           $max_attempts Maximum attempts. Default 6.
+	 * @param int           $delay_ms     Initial delay between retries in milliseconds; backoff is exponential (capped). Default 150.
+	 * @param callable|null $writer       Optional. Callable ( option, value, autoload ) => bool. Default null (use update_option).
+	 * @return void
+	 * @throws \RuntimeException When all attempts fail.
+	 */
+	public static function persist_with_retry(
+		string $option,
+		$value,
+		bool $autoload = false,
+		int $max_attempts = 6,
+		int $delay_ms = 150,
+		?callable $writer = null
+	): void {
+		if ( null === $writer ) {
+			$writer = function ( $opt, $val, $autoload_flag ) {
+				return \update_option( $opt, $val, $autoload_flag );
+			};
+		}
+
+		// Allow hosts to increase retries or initial delay for slow/saturated environments.
+		if ( \function_exists( 'apply_filters' ) ) {
+			$filtered = \apply_filters( 'backupridge_option_persistence_retry_args', [ $max_attempts, $delay_ms ], $option );
+			if ( \is_array( $filtered ) && isset( $filtered[0], $filtered[1] ) ) {
+				$max_attempts = (int) $filtered[0];
+				$delay_ms     = (int) $filtered[1];
+			}
+		}
+		$max_attempts = \max( 1, $max_attempts );
+		$delay_ms     = \max( 0, $delay_ms );
+
+		$attempt = 0;
+		while ( $attempt < $max_attempts ) {
+			$ok = $writer( $option, $value, $autoload );
+			if ( $ok ) {
+				return;
+			}
+			// WordPress update_option returns false when the value is unchanged (no write). Treat as success.
+			if ( ! \function_exists( 'get_option' ) ) {
+				$existing = null;
+			} else {
+				$existing = \get_option( $option, null );
+			}
+			// Read-back success: stored value matches exactly (WordPress returns unserialized value).
+			if ( null !== $existing && $existing === $value ) {
+				return;
+			}
+			++$attempt;
+			if ( $attempt >= $max_attempts ) {
+				break;
+			}
+			// Exponential backoff: wait longer after each failure, capped at MAX_DELAY_MS.
+			$wait_ms = $delay_ms > 0
+				? (int) \min( $delay_ms * ( 2 ** ( $attempt - 1 ) ), self::MAX_DELAY_MS )
+				: 0;
+			if ( $wait_ms > 0 ) {
+				if ( $wait_ms >= 1000 ) {
+					\sleep( (int) ( $wait_ms / 1000 ) );
+				} else {
+					\usleep( $wait_ms * 1000 );
+				}
+			}
+		}
+
+		// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML output.
+		throw new \RuntimeException(
+			\sprintf(
+				/* translators: 1: option name, 2: number of attempts */
+				\__( 'Failed to persist option %1$s after %2$d attempts.', 'backupridge' ),
+				$option,
+				$max_attempts
+			)
+		);
+		// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+	}
+}

@@ -1,0 +1,1530 @@
+<?php
+/**
+ * File backup orchestrator
+ *
+ * Orchestrates file backup operations including scanning, archiving, and resumption.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Files;
+
+defined( 'ABSPATH' ) || exit;
+
+// phpcs:disable WordPress.WP.AlternativeFunctions -- Part file rename and temp cleanup require direct unlink/rename.
+
+use BackupRidge\Archive\ArchiveManager;
+use BackupRidge\Contracts\ArchiveHandlerInterface;
+use BackupRidge\Files\ExclusionManager;
+use BackupRidge\Utils\OptionPersistence;
+use BackupRidge\Utils\ResumptionManager;
+use BackupRidge\Utils\MemoryManager;
+use BackupRidge\Progress\LogManager;
+use BackupRidge\Progress\StatusManager;
+use BackupRidge\Utils\HostEnvironmentSnapshot;
+
+/**
+ * Orchestrates file backup operations
+ *
+ *
+ * @since 1.0.0
+ */
+class FileBackup {
+
+	/**
+	 * File scanner instance
+	 *
+	 * @var FileScanner
+	 */
+	private FileScanner $scanner;
+
+	/**
+	 * Archive manager instance
+	 *
+	 * @var ArchiveManager
+	 */
+	private ArchiveManager $archive;
+
+	/**
+	 * Resumption manager instance
+	 *
+	 * @var ResumptionManager
+	 */
+	private ResumptionManager $resumption;
+
+	/**
+	 * Status manager instance
+	 *
+	 * @var StatusManager
+	 */
+	private StatusManager $status;
+
+	/**
+	 * Optional memory manager for low-memory resumption (null = no check).
+	 *
+	 * @var MemoryManager|null
+	 */
+	private $memory = null;
+
+	/**
+	 * Base exclusion manager for job-specific overrides via with_settings (null = use scanner default only).
+	 *
+	 * @var ExclusionManager|null
+	 */
+	private $exclusion_manager = null;
+
+	/**
+	 * Minimum interval in seconds between checkpoint option writes (throttle).
+	 *
+	 * @var int
+	 */
+	private const CHECKPOINT_THROTTLE_INTERVAL = 5;
+
+	/**
+	 * Consecutive HTTP requests with identical file-phase checkpoint fingerprint before failing the job.
+	 *
+	 * @var int
+	 */
+	private const CHECKPOINT_STALL_MAX = 10;
+
+	/**
+	 * Last time checkpoint option was persisted (microtime).
+	 *
+	 * @var float
+	 */
+	private $last_checkpoint_persist_time = 0.0;
+
+	/**
+	 * Component root directory mapping
+	 *
+	 * Maps component keys to WordPress functions/constants.
+	 *
+	 * @var array<string, string>
+	 */
+	private const COMPONENT_ROOTS = [
+		'themes'           => 'get_theme_root',
+		'plugins'          => 'WP_PLUGIN_DIR',
+		'uploads'          => 'wp_upload_dir',
+		'wp_content_other' => 'WP_CONTENT_DIR',
+		'wp_core'          => 'ABSPATH',
+	];
+
+	/**
+	 * Components whose root directory is commonly absent on a normal WordPress site
+	 * (e.g. mu-plugins). A missing root for these is expected, so it is logged at info
+	 * rather than ERROR — it is not a failed selection (#271).
+	 *
+	 * @var string[]
+	 */
+	private const OPTIONAL_COMPONENTS = [ 'mu_plugins' ];
+
+	/**
+	 * Constructor
+	 *
+	 * @param FileScanner           $scanner    File scanner instance.
+	 * @param ArchiveManager        $archive    Archive manager instance.
+	 * @param ResumptionManager     $resumption Resumption manager instance.
+	 * @param StatusManager         $status     Status manager instance.
+	 * @param MemoryManager|null    $memory             Optional. When set, backup stops and reschedules if memory is low (avoids OOM).
+	 * @param ExclusionManager|null $exclusion_manager  Optional. When set, job settings_snapshot is used for exclusion overrides during scan.
+	 */
+	public function __construct(
+		FileScanner $scanner,
+		ArchiveManager $archive,
+		ResumptionManager $resumption,
+		StatusManager $status,
+		MemoryManager $memory = null,
+		ExclusionManager $exclusion_manager = null
+	) {
+		$this->scanner           = $scanner;
+		$this->archive           = $archive;
+		$this->resumption        = $resumption;
+		$this->status            = $status;
+		$this->memory            = $memory;
+		$this->exclusion_manager = $exclusion_manager;
+	}
+
+	/**
+	 * Back up all file components specified in the Job
+	 *
+	 * @param array<string, mixed> $job         Job configuration array.
+	 * @param callable|null        $abort_check Optional. Callable(): bool; when true, persist checkpoints and throw BackupAbortedException.
+	 * @return array<int, string> Archive file paths (empty if no file components).
+	 * @throws \BackupRidge\Utils\BackupAbortedException When abort is requested via $abort_check.
+	 * @throws \RuntimeException When backup stalls without checkpoint progress.
+	 */
+	public function backup( array $job, ?callable $abort_check = null ): array {
+		$settings   = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
+		$batch_size = (int) ( $settings['file_batch_size'] ?? 200 );
+		// Auto-tune: use observed throughput from last run (capped by configured batch size).
+		$auto = get_option( 'backupridge_auto_tune', [] );
+		if ( ! empty( $auto['last_slice_files'] ) && $auto['last_slice_files'] > 0 ) {
+			$suggested  = (int) ceil( $auto['last_slice_files'] * 1.5 );
+			$batch_size = min( $batch_size, max( 200, $suggested ) );
+		}
+		// Cap batch size when memory is already low (reduces peak usage and OOM risk).
+		if ( null !== $this->memory ) {
+			$batch_size = $this->memory->suggest_batch_size( $batch_size, 512 );
+		}
+		$job_id                             = $job['id'] ?? '';
+		$checkpoints                        = get_option( 'backupridge_checkpoints_' . $job_id, [] );
+		$this->last_checkpoint_persist_time = 0.0;
+
+		$components     = $job['backup_components'] ?? [];
+		$archive_format = $job['archive_format'] ?? 'zip';
+		$archive_path   = $job['archive_path'] ?? '';
+
+		$exclusion_override = null;
+		if ( null !== $this->exclusion_manager && ! empty( $job['settings_snapshot'] ) && is_array( $job['settings_snapshot'] ) ) {
+			$exclusion_override = $this->exclusion_manager->with_settings( $job['settings_snapshot'] );
+		}
+
+		// If the archive was already finalized on an earlier segment, return the
+		// recorded part paths instead of rebuilding. This stops a redundant
+		// resumption (e.g. a watchdog-spawned duplicate worker) from discarding the
+		// completed archive and reporting "no archives created" (#280).
+		if ( ! empty( $checkpoints['archive_finalized'] ) ) {
+			$recorded_paths = [];
+			foreach ( (array) ( $checkpoints['archive_final_paths'] ?? [] ) as $recorded_path ) {
+				if ( \is_string( $recorded_path ) && \file_exists( $recorded_path ) ) {
+					$recorded_paths[] = $recorded_path;
+				}
+			}
+			\delete_option( 'backupridge_finalizing_' . $job_id );
+			$this->status->log( $job_id, 'info', sprintf( 'Archive already finalized; returning %d existing part(s).', count( $recorded_paths ) ) );
+			return $recorded_paths;
+		}
+
+		// Check if any components need processing before getting handler.
+		$has_uncompleted_components = false;
+		// Cumulative count of files added across every resumption segment, persisted
+		// in checkpoints. Used so the empty-archive guard stays correct even when the
+		// finalize step runs on a segment that itself added no new files (#280).
+		$files_added_total = (int) ( $checkpoints['files_added_total'] ?? 0 );
+		foreach ( $components as $component => $enabled ) {
+			if ( ! $enabled || 'database' === $component ) {
+				continue;
+			}
+			$cp_key = 'files_' . $component . '_complete';
+			if ( empty( $checkpoints[ $cp_key ] ) ) {
+				$has_uncompleted_components = true;
+				break;
+			}
+		}
+
+		// Open (or reopen) the archive handler when work remains. That means there are
+		// uncompleted file components; or the archive was opened on a prior segment but
+		// not yet finalized, so we must still embed the database and close it (finalize
+		// is resumable, #280); or this is a database-only backup whose SQL file still
+		// needs an archive container.
+		$archive_open_key = 'archive_open_' . $archive_format;
+		$finalize_pending = ! empty( $checkpoints[ $archive_open_key ] )
+			&& '' !== $archive_path
+			&& \file_exists( $archive_path . '.building' );
+		$handler          = null;
+		if ( $has_uncompleted_components || $finalize_pending || ( ! empty( $components['database'] ) && ! $this->has_file_components( $components ) ) ) {
+			$handler = $this->archive->get_handler( $archive_format );
+
+			// Log archive handler selection and max size setting.
+			$settings    = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
+			$max_size_mb = (int) ( $settings['archive_max_size_mb'] ?? 100 );
+			$this->status->log( $job_id, 'info', sprintf( 'Archive handler: %s, Max size: %d MB (compressed)', get_class( $handler ), $max_size_mb ) );
+
+			// Surface slow pure-PHP fallback so the operator can enable a faster handler (#260).
+			$handler_notice = $this->archive->describe_selected_handler( $handler );
+			if ( '' !== $handler_notice ) {
+				$this->status->log( $job_id, 'warning', $handler_notice );
+			}
+
+			// Open archive if not already open (checkpoint might indicate it's open).
+			// Use a .building path so the final file is written atomically (avoids 0-byte zip on some hosts/libzip).
+			$building_path    = ( '' !== $archive_path ) ? $archive_path . '.building' : '';
+			$archive_open_key = 'archive_open_' . $archive_format;
+			$archive_part_key = 'archive_part_' . $archive_format;
+			if ( empty( $checkpoints[ $archive_open_key ] ) && '' !== $building_path ) {
+				$handler->open( $building_path );
+				$checkpoints[ $archive_open_key ] = true;
+				$checkpoints[ $archive_part_key ] = 1;
+				$this->persist_checkpoints( $job_id, $checkpoints, true );
+				$this->status->log( $job_id, 'info', sprintf( 'Opened archive: %s', basename( $archive_path ) ) );
+			} elseif ( ! empty( $checkpoints[ $archive_open_key ] ) && '' !== $building_path ) {
+				// Resuming: handler is a new instance; reopen current part for append (same .building path).
+				$part = (int) ( $checkpoints[ $archive_part_key ] ?? 1 );
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					$dir  = \dirname( $archive_path );
+					$base = \pathinfo( $archive_path, \PATHINFO_FILENAME );
+					$ext  = \pathinfo( $archive_path, \PATHINFO_EXTENSION );
+					$info = [];
+					for ( $p = 1; $p <= $part + 2; $p++ ) {
+						$path   = ( 1 === $p ) ? $building_path : $dir . '/' . $base . '.part' . $p . '.' . $ext . '.building';
+						$info[] = 'p' . $p . '=' . ( \file_exists( $path ) ? ( \filesize( $path ) . 'b' ) : 'MISSING' );
+					}
+					\backupridge_debug_log(
+						sprintf(
+							'FileBackup resume job=%s checkpoint_part=%d archive_path=%s parts(%s)',
+							$job_id,
+							$part,
+							$archive_path,
+							implode( ', ', $info )
+						)
+					);
+				}
+				$handler->reopen_for_resumption( $building_path, $part );
+				$actual_part = $handler->get_part_count();
+				$this->status->log( $job_id, 'info', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $actual_part ) );
+				if ( \function_exists( 'backupridge_debug_log' ) && $actual_part !== $part ) {
+					\backupridge_debug_log( sprintf( 'FileBackup resume: reopened part %d (checkpoint had %d)', $actual_part, $part ) );
+				}
+
+				// If the reopened part already exceeds the split threshold (e.g. duplicate writes from
+				// lost checkpoints), split immediately so ZipArchive::close() stays bounded.
+				$max_size_bytes_resume = (int) ( $settings['archive_max_size_mb'] ?? 100 ) * 1024 * 1024;
+				if ( $max_size_bytes_resume > 0 ) {
+					$current_part_size = $handler->get_current_part_disk_size();
+					$split_threshold   = (int) ( $max_size_bytes_resume * 0.95 );
+					if ( $current_part_size >= $split_threshold ) {
+						$handler->end_batch();
+						$checkpoints[ $archive_part_key ] = $handler->get_part_count();
+						$this->persist_checkpoints( $job_id, $checkpoints, true );
+						$this->status->log(
+							$job_id,
+							'info',
+							sprintf(
+								/* translators: 1: formatted current part size, 2: formatted maximum part size */
+								__( 'Resumed archive part reached the split threshold (%1$s of %2$s max); starting a new part.', 'backupridge' ),
+								size_format( $current_part_size, 2 ),
+								size_format( $max_size_bytes_resume, 2 )
+							)
+						);
+					}
+				}
+			}
+		}
+
+		// ── Pass 1: Scan components (with split manifest cache for fast resumption) ──
+		// On slow hosts, scanning ~200K files can take minutes. Caching scan results
+		// in manifest files avoids re-scanning on every resumption. V2 stores an index
+		// plus per-component files so we only deserialize the current component's list
+		// (e.g. 27K entries instead of 193K).
+		$manifest_path       = $this->get_manifest_path( $job );
+		$manifest_dir        = $this->get_manifest_dir( $job );
+		$component_index     = [];
+		$total_file_count    = 0;
+		$needs_manifest_save = false;
+
+		// In-memory cache for component scan data that was freshly scanned (not from manifest).
+		$fresh_scan_data = [];
+		// V2 component summaries loaded from manifest (already have .dat files on disk).
+		$cached_components = [];
+
+		$manifest = $this->load_scan_manifest( $manifest_path, $job_id );
+
+		if ( null !== $manifest ) {
+			$version = (int) $manifest['version'];
+
+			// Build component index (v2 already has summary; v1 has full file lists).
+			foreach ( $manifest['components'] as $comp => $comp_data ) {
+				if ( ! empty( $checkpoints[ 'files_' . $comp . '_complete' ] ) ) {
+					continue;
+				}
+				if ( 1 === $version ) {
+					// V1 monolithic: store in fresh_scan_data for immediate use.
+					$component_index[ $comp ] = [
+						'root'       => $comp_data['root'],
+						'file_count' => count( $comp_data['files'] ),
+						'total_size' => array_sum( array_column( $comp_data['files'], 'size' ) ),
+					];
+					$fresh_scan_data[ $comp ] = $comp_data;
+				} else {
+					$component_index[ $comp ]   = $comp_data;
+					$cached_components[ $comp ] = $comp_data;
+				}
+			}
+
+			// Recompute total from actual component summaries to prevent inflation.
+			foreach ( $component_index as $comp_summary ) {
+				$total_file_count += (int) ( $comp_summary['file_count'] ?? count( $comp_summary['files'] ?? [] ) );
+			}
+
+			$this->status->log(
+				$job_id,
+				'info',
+				sprintf(
+					'Loaded file scan from cache (%d files across %d components)',
+					$total_file_count,
+					count( $component_index )
+				)
+			);
+		}
+
+		// Scan any components not yet in manifest (first run or partial resume).
+		foreach ( $components as $component => $enabled ) {
+			if ( ! $enabled || 'database' === $component ) {
+				continue;
+			}
+
+			$cp_key = 'files_' . $component . '_complete';
+			if ( ! empty( $checkpoints[ $cp_key ] ) ) {
+				continue;
+			}
+
+			if ( isset( $component_index[ $component ] ) ) {
+				continue; // Already in manifest.
+			}
+
+			$root = $this->resolve_component_root( $component );
+			if ( ! $root || ! is_dir( $root ) ) {
+				if ( in_array( $component, self::OPTIONAL_COMPONENTS, true ) ) {
+					// Optional component (e.g. mu-plugins) simply not present — normal, not an error (#271).
+					$this->status->log( $job_id, 'info', sprintf( 'Component %s: not present, skipping.', $component ) );
+				} else {
+					// A required component the user selected is missing — that is a real problem.
+					$this->status->log( $job_id, LogManager::LEVEL_ERROR, sprintf( 'Component %s: root directory not found (%s)', $component, $root ?? 'null' ) );
+				}
+				$checkpoints[ 'files_' . $component . '_complete' ] = true;
+				$this->persist_checkpoints( $job_id, $checkpoints, true );
+				continue;
+			}
+
+			$this->status->update_sub_phase( 'Scanning ' . $component );
+			$files = $this->scan_and_filter_component( $component, $root, $exclusion_override );
+			$this->status->log( $job_id, 'info', sprintf( 'Starting backup of component: %s (root: %s)', $component, $root ) );
+			$this->status->log( $job_id, 'info', sprintf( 'Component %s: Found %d files', $component, count( $files ) ) );
+			$this->log_top_subdirectories( $job_id, $component, $root, $files );
+
+			// Pass the component root (4th arg) so listeners can compute in-archive relative
+			// paths via FileBackup::archive_relative_path() for the self-describing manifest (#345).
+			$files = apply_filters( 'backupridge_file_backup_files', $files, $component, $job, $root );
+
+			$fresh_scan_data[ $component ] = [
+				'root'  => $root,
+				'files' => $files,
+			];
+			$component_index[ $component ] = [
+				'root'       => $root,
+				'file_count' => count( $files ),
+				'total_size' => array_sum( array_column( $files, 'size' ) ),
+			];
+			$total_file_count             += count( $files );
+			$needs_manifest_save           = true;
+
+			// During scan only the total count is updated; processed stays 0 until files are actually processed.
+			$this->status->update_phase_progress( 0, $total_file_count );
+
+			// Update bytes_total so "Data: X / Y" includes this component's size as we progress.
+			$running_bytes_total = $this->compute_bytes_total_for_files_phase( $manifest, $component_index, $components, $job );
+			if ( $running_bytes_total > 0 ) {
+				$status_now    = $this->status->get_status();
+				$current_total = (int) ( $status_now['bytes_total'] ?? 0 );
+				$this->status->set_bytes_total( max( $current_total, $running_bytes_total ) );
+				$this->status->force_persist();
+			}
+
+			// Check time after each component to avoid spending entire budget on scanning.
+			if ( $this->resumption->should_resume() ) {
+				$this->save_scan_manifest( $manifest_path, $fresh_scan_data, $total_file_count, $job_id, $cached_components );
+				$this->record_auto_tune( 0 );
+				$this->status->log( $job_id, 'info', __( 'Approaching time limit during scan; stopping and scheduling resumption.', 'backupridge' ) );
+				$this->resumption->schedule_resumption( $job_id );
+				return []; // Unreachable: schedule_resumption throws.
+			}
+		}
+
+		// Persist manifest after scanning new components so next run can skip them.
+		if ( $needs_manifest_save ) {
+			$this->save_scan_manifest( $manifest_path, $fresh_scan_data, $total_file_count, $job_id, $cached_components );
+		}
+
+		// Set progress total so "Data: X MB / Y MB" reflects all selected components (including completed).
+		$full_bytes_total = $this->compute_bytes_total_for_files_phase( $manifest, $component_index, $components, $job );
+		if ( $full_bytes_total > 0 ) {
+			$status_now    = $this->status->get_status();
+			$current_total = (int) ( $status_now['bytes_total'] ?? 0 );
+			$this->status->set_bytes_total( max( $current_total, $full_bytes_total ) );
+			$this->status->force_persist();
+		}
+
+		// ── Pass 2: Process files — load each component lazily from manifest ──
+		$cumulative_processed = 0;
+		$status_now           = $this->status->get_status();
+		$base_processed       = (int) ( $status_now['items_processed'] ?? 0 );
+
+		// Set total so UI shows "0 / N" (or "X / N" on resume) as soon as scan is done or loaded from cache.
+		$this->status->update_phase_progress( $base_processed, max( 1, $total_file_count ) );
+
+		$stall_request_fingerprint = '';
+		$archive_open_stall_key    = 'archive_open_' . $archive_format;
+		if ( null !== $handler && $has_uncompleted_components && ! empty( $checkpoints[ $archive_open_stall_key ] ) ) {
+			$stall_request_fingerprint = $this->build_checkpoint_stall_fingerprint( $checkpoints, $archive_format );
+			$prev_fp                   = (string) ( $checkpoints['stall_last_http_start_fingerprint'] ?? '' );
+			$stall_count               = (int) ( $checkpoints['stall_count'] ?? 0 );
+			if ( '' !== $prev_fp && $stall_request_fingerprint === $prev_fp ) {
+				++$stall_count;
+			} else {
+				$stall_count = 0;
+			}
+			$checkpoints['stall_count'] = $stall_count;
+			if ( $stall_count >= 3 && $stall_count < self::CHECKPOINT_STALL_MAX ) {
+				$this->status->log(
+					$job_id,
+					'warning',
+					sprintf(
+						/* translators: %d: number of consecutive runs */
+						__( 'Backup checkpoint unchanged for %d consecutive runs; possible stall.', 'backupridge' ),
+						$stall_count
+					)
+				);
+			}
+			if ( $stall_count >= self::CHECKPOINT_STALL_MAX ) {
+				$this->persist_checkpoints(
+					$job_id,
+					$checkpoints,
+					true,
+					$stall_request_fingerprint
+				);
+				throw new \RuntimeException( 'Backup stalled: no checkpoint progress after 10 consecutive resumptions' );
+			}
+		}
+
+		$last_checkpoint_time = \microtime( true );
+		// Guarantee at least one batch is processed before yielding (prevents infinite stall
+		// when scan overhead consumes most of the time budget).
+		$made_progress = false;
+
+		$max_size_bytes = (int) ( $settings['archive_max_size_mb'] ?? 100 ) * 1024 * 1024;
+		$stall_fp_arg   = ( '' !== $stall_request_fingerprint ) ? $stall_request_fingerprint : null;
+
+		foreach ( $component_index as $component => $comp_summary ) {
+			$this->status->set_current_component( $component );
+			// Lazy-load file list: from fresh scan memory, or from per-component manifest file.
+			if ( isset( $fresh_scan_data[ $component ] ) ) {
+				$root  = $fresh_scan_data[ $component ]['root'];
+				$files = $fresh_scan_data[ $component ]['files'];
+			} else {
+				$root  = $comp_summary['root'];
+				$files = $this->load_component_files( $manifest_dir, $component, $manifest ?? [] );
+				if ( null === $files ) {
+					$this->status->log( $job_id, 'warning', sprintf( 'Component %s: manifest data missing, skipping.', $component ) );
+					continue;
+				}
+			}
+			$component_total = count( $files );
+			$batches         = array_chunk( $files, $batch_size );
+
+			// Resume from saved batch index and optional offset within batch.
+			$batch_cp_key   = 'files_' . $component . '_batch';
+			$offset_cp_key  = 'files_' . $component . '_offset';
+			$current_batch  = (int) ( $checkpoints[ $batch_cp_key ] ?? 0 );
+			$current_offset = (int) ( $checkpoints[ $offset_cp_key ] ?? 0 );
+			$batch_count    = count( $batches );
+
+			$flush_threshold       = $this->calculate_flush_threshold( $handler, $max_size_bytes );
+			$total_unflushed_bytes = 0;
+
+			for ( $i = $current_batch; $i < $batch_count; $i++ ) {
+				$persist_mid_batch = function ( int $next_file_index ) use (
+					&$checkpoints,
+					$job_id,
+					$i,
+					$batch_cp_key,
+					$offset_cp_key,
+					$archive_format,
+					$handler,
+					$stall_fp_arg
+				): void {
+					$checkpoints[ $batch_cp_key ]                     = $i;
+					$checkpoints[ $offset_cp_key ]                    = $next_file_index;
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+				};
+				$start_offset      = ( $i === $current_batch ) ? $current_offset : 0;
+				if ( null !== $abort_check && $abort_check() ) {
+					$checkpoints[ $batch_cp_key ]                     = $i;
+					$checkpoints[ $offset_cp_key ]                    = $start_offset;
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$this->status->force_persist();
+					throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
+				}
+				// Stop and reschedule if time limit is approaching.
+				if ( 0 === $start_offset && $made_progress && $this->resumption->should_resume() ) {
+					if ( $total_unflushed_bytes > 0 ) {
+						$handler->close();
+						$total_unflushed_bytes = 0;
+					}
+					$checkpoints[ $batch_cp_key ]                     = $i;
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					unset( $checkpoints[ $offset_cp_key ] );
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$this->record_auto_tune( $cumulative_processed );
+					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
+					$this->status->force_persist();
+					$this->status->log( $job_id, 'info', __( 'Approaching time limit; stopping and scheduling resumption.', 'backupridge' ) );
+					$this->resumption->schedule_resumption( $job_id );
+					return []; // Resuming: archive not complete, paths updated on final run.
+				}
+				// Stop and reschedule if memory is low to avoid OOM (next segment starts with fresh process).
+				if ( null !== $this->memory && $this->memory->is_memory_low() && $made_progress ) {
+					if ( $total_unflushed_bytes > 0 ) {
+						$handler->close();
+						$total_unflushed_bytes = 0;
+					}
+					$checkpoints[ $batch_cp_key ]                     = $i;
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					unset( $checkpoints[ $offset_cp_key ] );
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$this->record_auto_tune( $cumulative_processed );
+					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
+					$this->status->force_persist();
+					$this->status->log( $job_id, 'info', __( 'Memory limit approaching; stopping and scheduling resumption.', 'backupridge' ) );
+					$this->resumption->schedule_resumption( $job_id );
+					return []; // Resuming: next segment runs in a new process with fresh memory.
+				}
+
+				list( $processed, $stopped_early, $batch_unflushed, $aborted ) = $this->process_batch(
+					$batches[ $i ],
+					$start_offset,
+					$root,
+					$component,
+					$job,
+					$handler,
+					$flush_threshold,
+					$base_processed + $cumulative_processed,
+					$total_file_count,
+					$abort_check,
+					$persist_mid_batch
+				);
+				$files_added_total               += $processed;
+				$checkpoints['files_added_total'] = $files_added_total;
+				$cumulative_processed            += $processed;
+				$made_progress                    = true;
+
+				if ( ! empty( $aborted ) ) {
+					$total_unflushed_bytes                            = 0;
+					$checkpoints[ $batch_cp_key ]                     = $i;
+					$checkpoints[ $offset_cp_key ]                    = $start_offset + $processed;
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$this->status->force_persist();
+					throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
+				}
+				if ( $stopped_early ) {
+					$total_unflushed_bytes                            = 0;
+					$checkpoints[ $batch_cp_key ]                     = $i;
+					$checkpoints[ $offset_cp_key ]                    = $start_offset + $processed;
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$this->record_auto_tune( $cumulative_processed );
+					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
+					$this->status->force_persist();
+					$this->status->log( $job_id, 'info', __( 'Approaching time limit; stopping and scheduling resumption.', 'backupridge' ) );
+					$this->resumption->schedule_resumption( $job_id );
+					return []; // Resuming: archive not complete.
+				}
+
+				$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
+				$this->resumption->record_activity();
+
+				// Log progress milestones (every 10% or every 500 files).
+				$component_processed = min( ( $i + 1 ) * $batch_size, $component_total );
+				$progress_pct        = $component_total > 0 ? round( ( $component_processed / $component_total ) * 100 ) : 0;
+				if ( 0 === ( $i % max( 1, (int) ceil( $batch_count / 20 ) ) ) || 0 === $component_processed % 500 ) {
+					$label = \ucfirst( \str_replace( '_', ' ', $component ) );
+					$this->status->log( $job_id, 'info', sprintf( '%s: %d/%d files (%d%%)', $label, $component_processed, $component_total, $progress_pct ) );
+				}
+
+				$total_unflushed_bytes       += $batch_unflushed;
+				$checkpoints[ $batch_cp_key ] = $i + 1;
+				unset( $checkpoints[ $offset_cp_key ] );
+
+				// Flush and persist: tie checkpoint persistence to archive flushes for
+				// data consistency. Triggers: (1) size threshold, (2) 20 s safety net.
+				$now                = \microtime( true );
+				$time_since_persist = $now - $last_checkpoint_time;
+				$should_persist     = ( $total_unflushed_bytes >= $flush_threshold )
+					|| ( $total_unflushed_bytes > 0 && $time_since_persist >= 20.0 );
+
+				if ( $should_persist ) {
+					// Persist checkpoint before expensive archive close so a host kill during
+					// ZipArchive::close() does not lose the file position.
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$last_checkpoint_time = $now;
+
+					$handler->end_batch();
+					$total_unflushed_bytes = 0;
+					$flush_threshold       = $this->calculate_flush_threshold( $handler, $max_size_bytes );
+				}
+			}
+
+			if ( $total_unflushed_bytes > 0 ) {
+				$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+				$handler->end_batch();
+				$total_unflushed_bytes = 0;
+			}
+
+			$cp_key                 = 'files_' . $component . '_complete';
+			$checkpoints[ $cp_key ] = true;
+			unset( $checkpoints[ $batch_cp_key ] );
+			$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+			$component_bytes = array_sum( array_column( $files, 'size' ) );
+			$this->status->log(
+				$job_id,
+				'info',
+				sprintf(
+					'Completed backup of component: %s (%d files processed, %s on disk)',
+					$component,
+					$component_total,
+					size_format( $component_bytes, 2 )
+				)
+			);
+		}
+
+		// Entering the archive-finalize step (embed DB + close). Mark it so the
+		// watchdog grants a grace period instead of mistaking the long, heartbeat-
+		// light close() for a dead worker and double-dispatching a resumption (#278).
+		if ( null !== $handler ) {
+			\update_option( 'backupridge_finalizing_' . $job_id, \time(), false );
+			$this->resumption->record_activity();
+		}
+
+		// Add database file to archive if database component is selected.
+		// This must be done before closing the archive. Guarded by a checkpoint so a
+		// resumption that only needs to close the archive does not embed it twice (#280).
+		if ( null !== $handler && ! empty( $components['database'] ) && empty( $checkpoints['db_embedded'] ) ) {
+			$temp_dir  = $this->resolve_temp_dir( $job );
+			$base_name = ! empty( $job['backup_name'] ) ? (string) $job['backup_name'] : $job_id;
+			$db_file   = $temp_dir . '/' . $base_name . '_database.sql';
+			if ( \file_exists( $db_file ) && \is_readable( $db_file ) ) {
+				$db_size = (int) \filesize( $db_file );
+				$this->status->log( $job_id, 'info', sprintf( 'Adding database file to archive: %s (%s)', basename( $db_file ), size_format( $db_size, 2 ) ) );
+				// Add database file to archive with path: database/{job_id}_database.sql.
+				$handler->add_file( $db_file, 'database/' . \basename( $db_file ), true );
+				$this->status->add_bytes_processed( $db_size ); // Include in uncompressed "size on disk" total.
+				$handler->end_batch(); // Check size after adding DB file (may be large).
+				// Count database file as added and persist so a resumption mid-finalize
+				// does not re-embed it (#280); refresh the lock/timer around the add (#278).
+				++$files_added_total;
+				$checkpoints['db_embedded']       = true;
+				$checkpoints['files_added_total'] = $files_added_total;
+				$this->persist_checkpoints( $job_id, $checkpoints, true );
+				$this->resumption->record_activity();
+			} else {
+				$this->status->log( $job_id, LogManager::LEVEL_ERROR, sprintf( 'Database file not found or not readable: %s', $db_file ) );
+			}
+		}
+
+		// Log total size on disk (files + database) before closing the archive.
+		$status     = $this->status->get_status();
+		$total_disk = (int) ( $status['bytes_processed'] ?? 0 );
+		if ( $total_disk > 0 ) {
+			$this->status->log( $job_id, 'info', sprintf( 'Total size on disk: %s', size_format( $total_disk, 2 ) ) );
+		}
+
+		// Close archive when all components are done and collect paths for the job.
+		if ( null !== $handler ) {
+			// Check if any files were added (cumulatively across all segments). If not,
+			// abort backup instead of creating an empty archive. Note: the database file
+			// counts as a file, so a database-only backup still has content (#280).
+			if ( 0 === $files_added_total ) {
+				$handler->close();
+				// Delete empty archive file if it was created.
+				$empty_paths = $handler->get_all_part_paths();
+				foreach ( $empty_paths as $path ) {
+					if ( file_exists( $path ) ) {
+						@unlink( $path );
+					}
+				}
+				// Mark finalized (with no parts) so a redundant resumption returns [] via
+				// the early-out instead of trying to reopen the deleted archive (#280).
+				$checkpoints['archive_finalized']   = true;
+				$checkpoints['archive_final_paths'] = [];
+				$this->persist_checkpoints( $job_id, $checkpoints, true );
+				\delete_option( 'backupridge_finalizing_' . $job_id );
+				$this->status->log( $job_id, LogManager::LEVEL_ERROR, 'No files found in selected components. Backup skipped to avoid creating empty archive.' );
+				// Return empty array instead of throwing - BackupEngine will handle gracefully.
+				return [];
+			}
+
+			// Embed a dataset manifest inside the archive so it is always available
+			// for manual copy/restore operations (component detection, etc.).
+			$enabled_component_keys = [];
+			foreach ( $components as $comp_key => $enabled ) {
+				if ( ! empty( $enabled ) ) {
+					$enabled_component_keys[] = (string) $comp_key;
+				}
+			}
+			$backup_manifest      = [
+				'version'           => 1,
+				'job_id'            => $job_id,
+				'created_at'       => \gmdate( 'c' ),
+				'components'       => $enabled_component_keys,
+				'backup_components' => $components,
+				'host_environment' => HostEnvironmentSnapshot::capture(),
+			];
+			$backup_manifest_json = \wp_json_encode( $backup_manifest, \JSON_UNESCAPED_SLASHES );
+
+			// Close first so ZipArchive flushes to disk; then read size and paths (avoids 0-byte files on some hosts).
+			$handler->add_string( (string) $backup_manifest_json, 'backupridge-manifest.json', false );
+
+			// Let listeners embed additional self-describing files inside the archive (#345):
+			// the incremental integration contributes backupridge-fullstate.json (the complete
+			// per-component path set + baseline/stream metadata) so a chain restore (#339) and
+			$embedded_files = apply_filters( 'backupridge_archive_embedded_files', [], $job );
+			if ( \is_array( $embedded_files ) ) {
+				foreach ( $embedded_files as $embed_name => $embed_content ) {
+					if ( \is_string( $embed_name ) && '' !== $embed_name && \is_string( $embed_content ) ) {
+						$handler->add_string( $embed_content, $embed_name, true );
+					}
+				}
+			}
+			// Refresh the lock + PHP time limit immediately before the long close() so a
+			// slow finalize is less likely to look stale to the watchdog (#278).
+			$this->resumption->record_activity();
+			$handler->close();
+			\clearstatcache( true );
+			$part_count = $handler->get_part_count();
+			$total_size = $handler->get_size();
+			$this->status->log( $job_id, 'info', sprintf( 'Closing archive. Parts: %d, Total size: %s', $part_count, size_format( $total_size, 2 ) ) );
+
+			// Clean up scan manifest files; no longer needed after successful archive.
+			if ( \file_exists( $manifest_path ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
+				@\unlink( $manifest_path );
+			}
+			// Remove per-component manifest files (v2 split format).
+			$all_comp_keys = [ 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
+			foreach ( $all_comp_keys as $comp_key ) {
+				$comp_manifest = $manifest_dir . '/scan_manifest_' . $comp_key . '.dat';
+				if ( \file_exists( $comp_manifest ) ) {
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
+					@\unlink( $comp_manifest );
+				}
+			}
+
+			// Handlers support get_all_part_paths() for single or multi-part archives.
+			$building_paths = $handler->get_all_part_paths();
+			// Rename .building files to final paths so the zip is on disk atomically (avoids 0-byte file on some hosts).
+			$archive_dir  = \dirname( $archive_path );
+			$archive_stem = \pathinfo( $archive_path, \PATHINFO_FILENAME );
+			$archive_ext  = \pathinfo( $archive_path, \PATHINFO_EXTENSION );
+			$paths        = [];
+			$path_count   = count( $building_paths );
+			for ( $i = 0; $i < $path_count; $i++ ) {
+				$src   = $building_paths[ $i ];
+				$final = ( 0 === $i )
+					? $archive_path
+					: $archive_dir . '/' . $archive_stem . '.part' . ( $i + 1 ) . '.' . $archive_ext;
+				if ( \file_exists( $src ) && $src !== $final ) {
+					// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Intentional; fallback to src path on rename failure.
+					@\rename( $src, $final );
+				}
+				$paths[] = \file_exists( $final ) ? $final : $src;
+			}
+			if ( count( $paths ) > 1 ) {
+				$this->status->log( $job_id, 'info', sprintf( 'Archive split into %d parts', count( $paths ) ) );
+			}
+			// Record the finalized archive so a redundant resumption (e.g. a watchdog-
+			// spawned duplicate worker) returns these paths via the early-out instead of
+			// rebuilding or reporting "no archives created" (#280). Clear the finalize
+			// marker so the watchdog resumes normal supervision (#278).
+			$checkpoints['archive_finalized']   = true;
+			$checkpoints['archive_final_paths'] = $paths;
+			$this->persist_checkpoints( $job_id, $checkpoints, true );
+			\delete_option( 'backupridge_finalizing_' . $job_id );
+			return $paths;
+		}
+
+		return [];
+	}
+
+	/**
+	 * Process a single batch of files (or a slice from start_offset).
+	 *
+	 * Time checks (should_resume) happen every N files and are cheap (timestamp
+	 * comparison only). ZIP close/reopen (end_batch) is expensive and only triggered
+	 * when enough uncompressed data has accumulated (flush_threshold) that compressed
+	 * size might approach the split threshold. The caller is responsible for flushing
+	 * remaining data between batches (via end_batch) and before checkpoint persists.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, array{path: string, size: int}> $files           Files in the batch.
+	 * @param int                                        $start_offset    Index into $files to start from (for mid-batch resume).
+	 * @param string                                     $root            Component root directory.
+	 * @param string                                     $component       Component name.
+	 * @param array<string, mixed>                       $job             Job configuration.
+	 * @param ArchiveHandlerInterface                    $handler         Archive handler instance.
+	 * @param int                                        $flush_threshold         Bytes of uncompressed data before triggering a size-check flush.
+	 * @param int                                        $processed_before_batch  Cumulative files processed before this batch (for progress UI). Use -1 to skip progress updates.
+	 * @param int                                        $total_file_count        Total file count for progress (0 = do not report).
+	 * @param callable|null                              $abort_check             Optional. Callable(): bool; when true, stop and return aborted flag.
+	 * @param callable|null                              $persist_before_end_batch Optional. Callable( int $next_file_index ): void; persist checkpoints before inner end_batch().
+	 * @return array{0: int, 1: bool, 2: int, 3: bool} [files_processed, stopped_early, unflushed_bytes, aborted].
+	 */
+	private function process_batch( array $files, int $start_offset, string $root, string $component, array $job, ArchiveHandlerInterface $handler, int $flush_threshold, int $processed_before_batch = -1, int $total_file_count = 0, ?callable $abort_check = null, ?callable $persist_before_end_batch = null ): array {
+		$settings     = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
+		$skip_ext_str = $settings['skip_compression_extensions'] ?? 'jpg,jpeg,png,gif,zip,rar,7z,tar,gz,bz2';
+		$skip_exts    = array_map( 'trim', explode( ',', strtolower( $skip_ext_str ) ) );
+
+		$time_check_interval = (int) apply_filters( 'backupridge_file_batch_interval', 50 );
+		$time_check_interval = max( 1, min( 500, $time_check_interval ) );
+
+		$count             = 0;
+		$bytes_since_flush = 0;
+		$file_count        = count( $files );
+		for ( $idx = $start_offset; $idx < $file_count; $idx++ ) {
+			$file_info = $files[ $idx ];
+			$path      = $file_info['path'];
+
+			if ( ! \file_exists( $path ) || ! \is_readable( $path ) ) {
+				++$count;
+				continue;
+			}
+
+			$rel_path = self::archive_relative_path( $component, $root, $path );
+			$ext      = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
+			$compress = ! in_array( $ext, $skip_exts, true );
+
+			$handler->add_file( $path, $rel_path, $compress );
+			$this->status->add_bytes_processed( $file_info['size'] );
+			$this->status->set_current_item( basename( $path ) );
+			$bytes_since_flush += $file_info['size'];
+			++$count;
+
+			// Run the periodic checks on a file-count tick OR once enough bytes have
+			// accumulated to warrant a flush. The byte trigger is essential for
+			// components with few but large files (a handful of big media files): with a
+			// count-only gate they bypass every size/split and resumption check, so a
+			// part balloons far past the configured max and should_resume() is never
+			// evaluated while the large files are added (#270).
+			$flush_due = ( $bytes_since_flush >= $flush_threshold );
+			if ( 0 === ( $count % $time_check_interval ) || $flush_due ) {
+				// Refresh the lock heartbeat on this tick, not only once the whole batch
+				// finishes. A batch is only fully accounted for (record_activity() called)
+				// after all of its files are processed elsewhere in the caller; on a slow or
+				// contended host a single batch can run past the watchdog's lock-staleness
+				// window with no heartbeat, so the watchdog double-dispatches a duplicate
+				// resumption while this worker is still alive — two writers on the same tmp
+				// archive, silently dropping entries (#389).
+				$this->resumption->record_activity();
+
+				// Report progress so the UI bar updates during long batches (persist is throttled to 1s).
+				if ( $total_file_count > 0 && $processed_before_batch >= 0 ) {
+					$this->status->update_phase_progress( $processed_before_batch + $count, max( 1, $total_file_count ) );
+				}
+				if ( null !== $abort_check && $abort_check() ) {
+					$handler->close();
+					return [ $count, true, 0, true ];
+				}
+				if ( $this->resumption->should_resume() ) {
+					$handler->close();
+					return [ $count, true, 0, false ];
+				}
+
+				if ( $flush_due ) {
+					if ( null !== $persist_before_end_batch ) {
+						$persist_before_end_batch( $idx + 1 );
+					}
+					$handler->end_batch();
+					$bytes_since_flush = 0;
+				}
+			}
+		}
+
+		return [ $count, false, $bytes_since_flush, false ];
+	}
+
+	/**
+	 * Calculate adaptive flush threshold based on archive fill level.
+	 *
+	 * When the archive is mostly empty, we flush rarely (large threshold) to reduce
+	 * expensive ZIP close/reopen cycles. As the archive fills toward the split point,
+	 * the threshold shrinks so we detect the split threshold accurately.
+	 *
+	 * @since 1.4.5
+	 *
+	 * @param ArchiveHandlerInterface $handler        Archive handler instance.
+	 * @param int                     $max_size_bytes Maximum archive size in bytes (0 = no splitting).
+	 * @return int Flush threshold in bytes.
+	 */
+	private function calculate_flush_threshold( ArchiveHandlerInterface $handler, int $max_size_bytes ): int {
+		if ( 0 === $max_size_bytes ) {
+			return PHP_INT_MAX;
+		}
+
+		$current_size = $handler->get_size();
+		$fill_ratio   = $current_size / $max_size_bytes;
+
+		if ( $fill_ratio < 0.5 ) {
+			$threshold = max( 50 * 1024 * 1024, (int) ( $max_size_bytes * 0.30 ) );
+		} elseif ( $fill_ratio < 0.8 ) {
+			$threshold = max( 20 * 1024 * 1024, (int) ( $max_size_bytes * 0.20 ) );
+		} else {
+			$threshold = max( 10 * 1024 * 1024, (int) ( $max_size_bytes * 0.10 ) );
+		}
+
+		// Cap the threshold so one flush cannot push the current part past max_size.
+		// get_current_part_disk_size() is the post-close (on-disk) size; in-flight
+		// ZipArchive additions are not yet reflected, so remaining is accurate.
+		// For CM_STORE files (images) compressed ≈ uncompressed, so the threshold in
+		// uncompressed bytes maps 1:1 to archive growth. Using half the remaining space
+		// ensures end_batch() fires with enough headroom for the 95% split ceiling.
+		$current_part_size = $handler->get_current_part_disk_size();
+		$remaining         = $max_size_bytes - $current_part_size;
+		if ( $remaining < $threshold ) {
+			$threshold = max( 1 * 1024 * 1024, (int) ( $remaining * 0.5 ) );
+		}
+
+		return (int) apply_filters( 'backupridge_file_flush_threshold', $threshold );
+	}
+
+	/**
+	 * Persist checkpoints with throttle and retry
+	 *
+	 * Writes at most once per CHECKPOINT_THROTTLE_INTERVAL seconds unless $force is true.
+	 * Force when opening archive, scheduling resumption, or completing a component.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string      $job_id                   Job ID.
+	 * @param array       $checkpoints              Checkpoint data.
+	 * @param bool        $force                    If true, persist regardless of throttle.
+	 * @param string|null $stall_request_fingerprint Optional. When set, stored so the next run can detect identical checkpoint fingerprints (stall guard).
+	 * @return void
+	 */
+	private function persist_checkpoints( string $job_id, array $checkpoints, bool $force, ?string $stall_request_fingerprint = null ): void {
+		$now = \microtime( true );
+		if ( ! $force && $this->last_checkpoint_persist_time > 0 ) {
+			$elapsed = $now - $this->last_checkpoint_persist_time;
+			if ( $elapsed < self::CHECKPOINT_THROTTLE_INTERVAL ) {
+				return;
+			}
+		}
+		if ( null !== $stall_request_fingerprint && '' !== $stall_request_fingerprint ) {
+			$checkpoints['stall_last_http_start_fingerprint'] = $stall_request_fingerprint;
+		}
+		OptionPersistence::persist_with_retry( 'backupridge_checkpoints_' . $job_id, $checkpoints, false );
+		$this->last_checkpoint_persist_time = $now;
+	}
+
+	/**
+	 * Build a stable fingerprint of file-phase progress for stall detection.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $checkpoints    Raw checkpoint option.
+	 * @param string               $archive_format Archive format key (e.g. zip).
+	 * @return string MD5 hex digest.
+	 */
+	private function build_checkpoint_stall_fingerprint( array $checkpoints, string $archive_format ): string {
+		$payload = [];
+		foreach ( $checkpoints as $key => $value ) {
+			if ( ! \is_string( $key ) ) {
+				continue;
+			}
+			if ( 1 === \preg_match( '/^files_[a-z0-9_]+_(batch|offset)$/', $key ) ) {
+				$payload[ $key ] = $value;
+			}
+		}
+		$part_key = 'archive_part_' . $archive_format;
+		if ( \array_key_exists( $part_key, $checkpoints ) ) {
+			$payload[ $part_key ] = $checkpoints[ $part_key ];
+		}
+		\ksort( $payload );
+
+		$json = \function_exists( 'wp_json_encode' ) ? \wp_json_encode( $payload ) : \json_encode( $payload );
+		if ( ! \is_string( $json ) ) {
+			$json = '';
+		}
+
+		return \md5( $json );
+	}
+
+	/**
+	 * Record files processed in this slice for auto-tuning batch size on next run.
+	 *
+	 * @param int $files_this_slice Number of files processed in this execution slice.
+	 * @return void
+	 */
+	private function record_auto_tune( int $files_this_slice ): void {
+		if ( $files_this_slice <= 0 ) {
+			return;
+		}
+		OptionPersistence::persist_with_retry( 'backupridge_auto_tune', [ 'last_slice_files' => $files_this_slice ], false );
+	}
+
+	/**
+	 * Check if any file components (non-database) are enabled
+	 *
+	 * @param array<string, bool> $components Component configuration.
+	 * @return bool True if any file components are enabled.
+	 */
+	private function has_file_components( array $components ): bool {
+		foreach ( $components as $component => $enabled ) {
+			if ( $enabled && 'database' !== $component ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Compute total bytes for the files phase (DB + all file components) for progress display.
+	 *
+	 * Used to set bytes_total so "Data: X / Y" reflects known size. Call after each component
+	 * scan so the total grows as we progress (db + themes + plugins + …).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed>|null                                             $manifest         Loaded scan manifest or null.
+	 * @param array<string, array{root: string, file_count: int, total_size?: int}> $component_index Component summaries (from manifest and/or fresh scan).
+	 * @param array<string, bool>                                                   $components       Enabled components from job.
+	 * @param array<string, mixed>                                                  $job              Job config (temp_dir, etc.).
+	 * @return int Total bytes (database + file components).
+	 */
+	private function compute_bytes_total_for_files_phase( $manifest, array $component_index, array $components, array $job ): int {
+		$total               = 0;
+		$file_component_keys = [ 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
+		foreach ( $file_component_keys as $c ) {
+			if ( empty( $components[ $c ] ) ) {
+				continue;
+			}
+			if ( null !== $manifest && isset( $manifest['components'][ $c ] ) ) {
+				$total += $this->get_component_total_size( $manifest['components'][ $c ], (int) ( $manifest['version'] ?? 1 ) );
+			} elseif ( isset( $component_index[ $c ] ) ) {
+				$total += (int) ( $component_index[ $c ]['total_size'] ?? 0 );
+			}
+		}
+		if ( ! empty( $components['database'] ) ) {
+			$temp_dir  = $this->resolve_temp_dir( $job );
+			$job_id    = $job['id'] ?? '';
+			$base_name = ! empty( $job['backup_name'] ) ? (string) $job['backup_name'] : $job_id;
+			$db_file   = ( '' !== $temp_dir && '' !== $base_name ) ? $temp_dir . '/' . $base_name . '_database.sql' : '';
+			if ( '' !== $db_file && \file_exists( $db_file ) ) {
+				$total += (int) \filesize( $db_file );
+			}
+		}
+		return $total;
+	}
+
+	/**
+	 * Get total byte size for a component from manifest comp_data (v1 or v2).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $comp_data Component data from manifest.
+	 * @param int                  $version   Manifest version (1 = has 'files', 2 = has 'total_size').
+	 * @return int Total size in bytes.
+	 */
+	private function get_component_total_size( array $comp_data, int $version = 2 ): int {
+		if ( isset( $comp_data['total_size'] ) ) {
+			return (int) $comp_data['total_size'];
+		}
+		if ( 1 === $version && isset( $comp_data['files'] ) && is_array( $comp_data['files'] ) ) {
+			return (int) array_sum( array_column( $comp_data['files'], 'size' ) );
+		}
+		return 0;
+	}
+
+	/**
+	 * Minimum file count before a component's largest-subdirectory summary is logged.
+	 * Below this, the summary adds noise without helping identify bloat.
+	 */
+	private const TOP_SUBDIR_MIN_FILES = 5000;
+
+	/**
+	 * Log the subdirectories contributing the most files in a component, so the user
+	 * can spot bloat (caches, other plugins' backups, logs) and add an exclusion to
+	 * speed up backups. Only emitted for components large enough to matter (#261).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string                                     $job_id    Job ID.
+	 * @param string                                     $component Component name.
+	 * @param string                                     $root      Component root directory.
+	 * @param array<int, array{path: string, size: int}> $files     Scanned files.
+	 * @return void
+	 */
+	private function log_top_subdirectories( string $job_id, string $component, string $root, array $files ): void {
+		if ( count( $files ) < self::TOP_SUBDIR_MIN_FILES ) {
+			return;
+		}
+
+		$top_dirs = self::compute_top_subdirectories( $files, $root, 5 );
+		if ( empty( $top_dirs ) ) {
+			return;
+		}
+
+		$parts = [];
+		foreach ( $top_dirs as $dir => $file_count ) {
+			$parts[] = sprintf( '%s (%d)', $dir, $file_count );
+		}
+
+		$this->status->log(
+			$job_id,
+			'info',
+			sprintf(
+				/* translators: 1: component name, 2: comma-separated "directory (file count)" list. */
+				__( 'Component %1$s: largest subdirectories by file count: %2$s', 'backupridge' ),
+				$component,
+				implode( ', ', $parts )
+			)
+		);
+	}
+
+	/**
+	 * Tally files by their first-level subdirectory under the component root and
+	 * return the busiest ones in descending order. Files directly under the root are
+	 * grouped under "(root)". Pure helper for log_top_subdirectories() (#261).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, array{path: string, size: int}> $files Scanned files.
+	 * @param string                                     $root  Component root directory.
+	 * @param int                                        $limit Maximum number of entries to return.
+	 * @return array<string, int> Map of subdirectory name to file count, highest first.
+	 */
+	private static function compute_top_subdirectories( array $files, string $root, int $limit ): array {
+		$root_norm = rtrim( wp_normalize_path( $root ), '/' ) . '/';
+		$counts    = [];
+
+		foreach ( $files as $file ) {
+			$path = wp_normalize_path( $file['path'] );
+			$rel  = str_starts_with( $path, $root_norm ) ? substr( $path, strlen( $root_norm ) ) : $path;
+
+			$slash = strpos( $rel, '/' );
+			$top   = ( false === $slash ) ? '(root)' : substr( $rel, 0, $slash );
+
+			$counts[ $top ] = ( $counts[ $top ] ?? 0 ) + 1;
+		}
+
+		arsort( $counts );
+
+		return array_slice( $counts, 0, max( 1, $limit ), true );
+	}
+
+	/**
+	 * Scan a component directory and apply component-specific exclusion filters
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string                $component            Component name.
+	 * @param string                $root                 Component root directory.
+	 * @param ExclusionManager|null $exclusion_override   Optional. Exclusion rules override for this scan.
+	 * @return array<int, array{path: string, size: int}> Filtered file list.
+	 */
+	private function scan_and_filter_component( string $component, string $root, ?ExclusionManager $exclusion_override = null ): array {
+		$scan_result = $this->scanner->scan( $root, $exclusion_override );
+		$files       = $scan_result['files'];
+
+		// Exclude files under those roots to avoid double-counting when multiple components selected.
+		if ( 'wp_content_other' === $component || 'other' === $component ) {
+			$exclude_prefixes = array_filter(
+				[
+					get_theme_root(),
+					defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : null,
+					defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : null,
+					( wp_upload_dir() )['basedir'] ?? null,
+				]
+			);
+			$exclude_prefixes = array_map( 'wp_normalize_path', $exclude_prefixes );
+			$files            = array_filter(
+				$files,
+				function ( $file_info ) use ( $exclude_prefixes ) {
+					$path = wp_normalize_path( $file_info['path'] );
+					foreach ( $exclude_prefixes as $prefix ) {
+						if ( '' !== $prefix && str_starts_with( $path, $prefix . '/' ) ) {
+							return false; // Excluded: under themes, plugins, mu-plugins, or uploads.
+						}
+					}
+					return true;
+				}
+			);
+			$files            = array_values( $files );
+		}
+
+		// Exclude wp-content to avoid double-counting when Core is selected with themes/plugins/uploads/wp_content_other.
+		if ( ( 'wp_core' === $component || 'core' === $component ) && defined( 'WP_CONTENT_DIR' ) ) {
+			$content_dir = wp_normalize_path( WP_CONTENT_DIR );
+			$files       = array_filter(
+				$files,
+				function ( $file_info ) use ( $content_dir ) {
+					$path = wp_normalize_path( $file_info['path'] );
+					return '' === $content_dir || ! str_starts_with( $path, $content_dir . '/' );
+				}
+			);
+			$files       = array_values( $files );
+		}
+
+		return $files;
+	}
+
+	/**
+	 * Compute the in-archive relative path for a file (single source of truth).
+	 *
+	 * Files are stored under `<component>/<path-relative-to-component-root>`. The
+	 * self-describing full-state manifest (#345) and restore's deletion reconciliation
+	 * (#339) must use exactly this convention, so both call this helper rather than
+	 * re-deriving it.
+	 *
+	 * @since 1.29.0
+	 *
+	 * @param string $component Component name.
+	 * @param string $root      Absolute component root directory.
+	 * @param string $path      Absolute file path under the root.
+	 * @return string Archive-relative path, e.g. "themes/twentytwentyone/style.css".
+	 */
+	public static function archive_relative_path( string $component, string $root, string $path ): string {
+		return $component . '/' . ltrim( str_replace( wp_normalize_path( $root ), '', wp_normalize_path( $path ) ), '/' );
+	}
+
+	/**
+	 * Resolve component root directory
+	 *
+	 * @param string $component Component name.
+	 * @return string|null Root directory path or null if not found.
+	 */
+	private function resolve_component_root( string $component ): ?string {
+		if ( 'other' === $component ) {
+			$component = 'wp_content_other';
+		} elseif ( 'core' === $component ) {
+			$component = 'wp_core';
+		}
+		switch ( $component ) {
+			case 'themes':
+				return get_theme_root();
+			case 'plugins':
+				return defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : null;
+			case 'mu_plugins':
+				return defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : null;
+			case 'uploads':
+				$dir = wp_upload_dir();
+				return $dir['basedir'] ?? null;
+			case 'wp_content_other':
+				return defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : null;
+			case 'wp_core':
+				return defined( 'ABSPATH' ) ? ABSPATH : null;
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * Resolve the temporary directory for a job.
+	 *
+	 * Uses stored temp_dir when available (set during phase_init). For fallback,
+	 * constructs path from backup_name + unique suffix for consistent naming.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job configuration array.
+	 * @return string Temp directory path.
+	 */
+	private function resolve_temp_dir( array $job ): string {
+		$temp_dir = $job['temp_dir'] ?? '';
+		if ( '' === $temp_dir ) {
+			$base = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
+			if ( '' === $base && \function_exists( 'backupridge_get_uploads_basedir' ) ) {
+				$basedir = \backupridge_get_uploads_basedir();
+				$base    = '' !== $basedir ? $basedir . '/backupridge' : '';
+			}
+			$job_id = $job['id'] ?? '';
+			// Use backup_name + unique suffix (same format as BackupEngine::get_temp_dir).
+			$backup_name = ! empty( $job['backup_name'] ) ? (string) $job['backup_name'] : $job_id;
+			$suffix      = \preg_replace( '/[^a-z0-9]/i', '', \substr( $job_id, -6 ) );
+			$dir_name    = '' !== $suffix ? $backup_name . '_' . $suffix : $backup_name;
+			$temp_dir    = ( '' !== $base ? $base . '/tmp/' . $dir_name : '' );
+		}
+		return $temp_dir;
+	}
+
+	/**
+	 * Get the manifest directory for a job.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job configuration array.
+	 * @return string Manifest directory path.
+	 */
+	private function get_manifest_dir( array $job ): string {
+		return $this->resolve_temp_dir( $job );
+	}
+
+	/**
+	 * Get the path to the scan manifest index file for a job.
+	 *
+	 * The index is a small file with component names, file counts, and total sizes.
+	 * Per-component file lists are stored separately to avoid loading all 200K+ entries
+	 * on every resumption.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job configuration array.
+	 * @return string Manifest index file path.
+	 */
+	private function get_manifest_path( array $job ): string {
+		return $this->resolve_temp_dir( $job ) . '/scan_manifest.dat';
+	}
+
+	/**
+	 * Save scan manifest: a small index plus per-component files.
+	 *
+	 * On slow hosts, filesystem scanning can take minutes for large sites.
+	 * Caching the results avoids re-scanning on every resumption. Splitting
+	 * by component avoids deserializing 200K+ entries when only 27K are needed
+	 * for the current component.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string                                                                                $path              Manifest index file path.
+	 * @param array<string, array{root: string, files: array<int, array{path: string, size: int}>}> $component_data    Freshly scanned data keyed by component name.
+	 * @param int                                                                                   $total_file_count  Total file count across all components.
+	 * @param string                                                                                $job_id            Job ID for validation on reload.
+	 * @param array<string, array{root: string, file_count: int, total_size: int}>                  $cached_components V2 component summaries already on disk (their .dat files are not rewritten).
+	 * @return bool True on success.
+	 */
+	private function save_scan_manifest( string $path, array $component_data, int $total_file_count, string $job_id, array $cached_components = [] ): bool {
+		$dir = dirname( $path );
+		if ( ! is_dir( $dir ) ) {
+			\wp_mkdir_p( $dir );
+		}
+
+		// Build lightweight index with per-component summaries (no file lists).
+		$index_components = [];
+
+		// Preserve previously cached V2 components (their .dat files already exist on disk).
+		foreach ( $cached_components as $component => $summary ) {
+			if ( ! isset( $component_data[ $component ] ) ) {
+				$index_components[ $component ] = $summary;
+			}
+		}
+
+		// Write freshly scanned components (with verify and retry).
+		$max_write_attempts = 3;
+		$delay_ms           = 10;
+		foreach ( $component_data as $component => $data ) {
+			$index_components[ $component ] = [
+				'root'       => $data['root'],
+				'file_count' => count( $data['files'] ),
+				'total_size' => array_sum( array_column( $data['files'], 'size' ) ),
+			];
+
+			$component_path = $dir . '/scan_manifest_' . $component . '.dat';
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Internal temp cache; faster than JSON for large file lists.
+			$serialized = \serialize( $data['files'] );
+			if ( ! $this->write_file_with_retry( $component_path, $serialized, $max_write_attempts, $delay_ms ) ) {
+				return false;
+			}
+		}
+
+		$index = [
+			'version'     => 2,
+			'job_id'      => $job_id,
+			'total_files' => $total_file_count,
+			'components'  => $index_components,
+		];
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Internal temp cache.
+		$serialized = \serialize( $index );
+		return $this->write_file_with_retry( $path, $serialized, $max_write_attempts, $delay_ms );
+	}
+
+	/**
+	 * Write a file with retry on failure
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $path     File path.
+	 * @param string $contents File contents.
+	 * @param int    $max_attempts Maximum attempts. Default 3.
+	 * @param int    $delay_ms Delay between retries in milliseconds. Default 10.
+	 * @return bool True on success.
+	 */
+	private function write_file_with_retry( string $path, string $contents, int $max_attempts = 3, int $delay_ms = 10 ): bool {
+		$attempt = 0;
+		while ( $attempt < $max_attempts ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Internal temp cache file.
+			// Suppress warning so callers get bool return; PHPUnit converts warnings to exceptions (e.g. permission denied on CI).
+			$result = @\file_put_contents( $path, $contents );
+			if ( false !== $result && \strlen( $contents ) === $result ) {
+				return true;
+			}
+			++$attempt;
+			if ( $attempt < $max_attempts && $delay_ms > 0 ) {
+				if ( $delay_ms >= 1000 ) {
+					\sleep( (int) ( $delay_ms / 1000 ) );
+				} else {
+					\usleep( $delay_ms * 1000 );
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Load the manifest index (lightweight, no file lists).
+	 *
+	 * Returns null when the file is missing, corrupt, or belongs to a different job.
+	 * Also handles v1 manifests (monolithic) for backward compatibility.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $path   Manifest index file path.
+	 * @param string $job_id Expected job ID for validation.
+	 * @return array{version: int, job_id: string, total_files: int, components: array<string, mixed>}|null Manifest index or null on failure.
+	 */
+	private function load_scan_manifest( string $path, string $job_id ): ?array {
+		if ( ! \file_exists( $path ) || ! \is_readable( $path ) ) {
+			return null;
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Internal temp cache file.
+		$raw = \file_get_contents( $path );
+		if ( false === $raw || '' === $raw ) {
+			return null;
+		}
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal cache; error suppressed for corrupt data handling.
+		$data = @\unserialize( $raw, [ 'allowed_classes' => false ] );
+		if ( ! is_array( $data ) || empty( $data['components'] ) || ! isset( $data['total_files'] ) ) {
+			return null;
+		}
+		if ( isset( $data['job_id'] ) && $data['job_id'] !== $job_id ) {
+			return null;
+		}
+		return $data;
+	}
+
+	/**
+	 * Load a single component's file list from its per-component manifest file.
+	 *
+	 * Falls back to the monolithic manifest (v1) if the per-component file is missing.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string               $manifest_dir Manifest directory.
+	 * @param string               $component    Component name.
+	 * @param array<string, mixed> $index        Manifest index data (for v1 fallback).
+	 * @return array<int, array{path: string, size: int}>|null File list or null on failure.
+	 */
+	private function load_component_files( string $manifest_dir, string $component, array $index ): ?array {
+		$component_path = $manifest_dir . '/scan_manifest_' . $component . '.dat';
+		if ( \file_exists( $component_path ) && \is_readable( $component_path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Internal temp cache file.
+			$raw = \file_get_contents( $component_path );
+			if ( false !== $raw && '' !== $raw ) {
+				// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal cache.
+				$files = @\unserialize( $raw, [ 'allowed_classes' => false ] );
+				if ( is_array( $files ) ) {
+					return $files;
+				}
+			}
+		}
+
+		// V1 fallback: monolithic manifest with 'files' inside component data.
+		$version = (int) ( $index['version'] ?? 1 );
+		if ( 1 === $version && isset( $index['components'][ $component ]['files'] ) ) {
+			return $index['components'][ $component ]['files'];
+		}
+
+		return null;
+	}
+}

@@ -1,0 +1,208 @@
+<?php
+/**
+ * Splitting trait for archive handlers
+ *
+ * Provides archive splitting functionality via close-then-check. Splitting is
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Archive;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Trait for archive splitting functionality
+ *
+ *
+ * @since 1.0.0
+ */
+trait SplittingTrait {
+
+	/**
+	 * Base archive path
+	 *
+	 * @var string
+	 */
+	protected string $base_path = '';
+
+	/**
+	 * Maximum size in bytes before splitting (compressed)
+	 *
+	 * @var int
+	 */
+	protected int $max_size = 0;
+
+	/**
+	 * Current part number (1-based)
+	 *
+	 * @var int
+	 */
+	protected int $part_number = 1;
+
+	/**
+	 * Compressed size (bytes) of the current part at the previous end_batch check,
+	 * or -1 when there is no prior measurement (fresh handler, immediately after a
+	 * split, or right after reopening for resumption). Used to estimate how much a
+	 * single batch adds so a part can be split *before* it overshoots max_size,
+	 * instead of after (#259).
+	 *
+	 * @var int
+	 */
+	protected int $size_at_last_check = -1;
+
+	/**
+	 * End-of-batch: close, check compressed size, reopen or open new part
+	 *
+	 * Implements close-then-check splitting. ZipArchive and PclZip buffer until
+	 * close(), so we must close to get accurate filesize() before deciding to split.
+	 *
+	 * @return void
+	 */
+	public function end_batch(): void {
+		$this->close_current_part();
+
+		$part_path   = $this->get_part_path_for_size_check( $this->part_number );
+		$actual_size = ( file_exists( $part_path ) ) ? (int) filesize( $part_path ) : 0;
+
+		if ( $this->should_split_part( $actual_size ) ) {
+			++$this->part_number;
+			$this->open_new_part();
+			$this->size_at_last_check = -1; // New part has no prior measurement.
+		} else {
+			$this->reopen_current_part_for_append();
+			$this->size_at_last_check = $actual_size;
+		}
+	}
+
+	/**
+	 * Decide whether the current part should be closed and a new part started.
+	 *
+	 * ZipArchive/PclZip only expose an accurate size at close(), so size can be
+	 * checked only at batch boundaries. A fixed threshold therefore lets a part
+	 * overshoot max_size by up to a whole batch (observed: 528 MB parts against a
+	 * 500 MB max). This splits predictively: once a prior batch size is known, it
+	 * rolls to a new part as soon as adding another similarly sized batch would push
+	 * the part past max_size — bounding overshoot to the variance between consecutive
+	 * batches rather than a full batch. A hard 95% ceiling still forces a split (#259).
+	 *
+	 * @param int $actual_size Current compressed size of the part on disk (bytes).
+	 * @return bool True to split to a new part; false to keep appending.
+	 */
+	protected function should_split_part( int $actual_size ): bool {
+		if ( $this->max_size <= 0 ) {
+			return false;
+		}
+
+		// Hard ceiling: never let a part get within 5% of max without splitting.
+		if ( $actual_size >= (int) ( $this->max_size * 0.95 ) ) {
+			return true;
+		}
+
+		// Predictive split: once a previous batch on this part has been measured,
+		// roll to a new part as soon as adding another similarly sized batch would
+		// push the part past max_size. Because growth (actual - baseline) is never
+		// negative, this only fires as the part fills, never prematurely.
+		if ( $this->size_at_last_check >= 0 ) {
+			$batch_growth = max( 0, $actual_size - $this->size_at_last_check );
+			if ( $actual_size + $batch_growth >= $this->max_size ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Get the file path for size check (after close)
+	 *
+	 * Default: same as get_part_path. Override in TarGzHandler to return .gz path.
+	 *
+	 * @param int $part Part number (1-based).
+	 * @return string File path.
+	 */
+	protected function get_part_path_for_size_check( int $part ): string {
+		return $this->get_part_path( $part );
+	}
+
+	/**
+	 * Get the file path for a specific part number
+	 *
+	 * @param int $part Part number (1-based).
+	 * @return string File path.
+	 */
+	protected function get_part_path( int $part ): string {
+		if ( 1 === $part ) {
+			return $this->base_path;
+		}
+
+		$info = pathinfo( $this->base_path );
+		$ext  = array_key_exists( 'extension', $info ) && '' !== (string) $info['extension'] ? '.' . $info['extension'] : '';
+		return $info['dirname'] . '/' . $info['filename'] . '.part' . $part . $ext;
+	}
+
+	/**
+	 * Get the number of archive parts
+	 *
+	 * @return int Number of parts.
+	 */
+	public function get_part_count(): int {
+		return $this->part_number;
+	}
+
+	/**
+	 * Size on disk of the current part (same path logic as end_batch split check).
+	 *
+	 * @return int Size in bytes; 0 if the file is missing.
+	 */
+	public function get_current_part_disk_size(): int {
+		$part_path = $this->get_part_path_for_size_check( $this->part_number );
+
+		return ( file_exists( $part_path ) ) ? (int) filesize( $part_path ) : 0;
+	}
+
+	/**
+	 * Get paths to all archive parts
+	 *
+	 * @return string[] Array of file paths.
+	 */
+	public function get_all_part_paths(): array {
+		$paths = [];
+		for ( $i = 1; $i <= $this->part_number; $i++ ) {
+			$path = $this->get_part_path( $i );
+			if ( file_exists( $path ) ) {
+				$paths[] = $path;
+			}
+		}
+		return $paths;
+	}
+
+	/**
+	 * Close the current archive part
+	 *
+	 * Must be implemented by the handler class.
+	 *
+	 * @return void
+	 */
+	abstract protected function close_current_part(): void;
+
+	/**
+	 * Open a new archive part
+	 *
+	 * Must be implemented by the handler class.
+	 *
+	 * @return void
+	 */
+	abstract protected function open_new_part(): void;
+
+	/**
+	 * Reopen the current archive part for appending
+	 *
+	 * Must be implemented by the handler class. Used when the current part
+	 * is under the size limit after a batch; we continue adding to it.
+	 *
+	 * @return void
+	 */
+	abstract protected function reopen_current_part_for_append(): void;
+}

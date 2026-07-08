@@ -1,0 +1,1960 @@
+<?php
+/**
+ * Scheduler - WordPress cron scheduling for backups
+ *
+ * Manages WP-Cron events for scheduled backups, resumption, monitoring,
+ * cleanup, and health checks.
+ *
+ * @package BackupRidge
+ * @since 1.0.0
+ */
+
+namespace BackupRidge\Core;
+
+use Cron\CronExpression;
+use BackupRidge\Core\BackupEngine;
+use BackupRidge\Core\TaskManager;
+use BackupRidge\Progress\LogManager;
+use BackupRidge\Progress\StatusManager;
+use BackupRidge\Utils\LockManager;
+use BackupRidge\Utils\ProgressFingerprint;
+use BackupRidge\Utils\ResumptionManager;
+
+defined( 'ABSPATH' ) || exit;
+
+// phpcs:disable WordPress.WP.AlternativeFunctions -- Cron log and temp file cleanup require direct unlink/rmdir.
+
+/**
+ * Scheduler class
+ *
+ *
+ * @since 1.0.0
+ */
+class Scheduler {
+
+	/**
+	 * Backup engine instance
+	 *
+	 * @var BackupEngine
+	 */
+	private BackupEngine $engine;
+
+	/**
+	 * Task manager instance
+	 *
+	 * @var TaskManager
+	 */
+	private TaskManager $task_manager;
+
+	/**
+	 * Constructor
+	 *
+	 * @param BackupEngine $engine       Backup engine instance.
+	 * @param TaskManager  $task_manager Task manager instance.
+	 */
+	public function __construct( BackupEngine $engine, TaskManager $task_manager ) {
+		$this->engine       = $engine;
+		$this->task_manager = $task_manager;
+	}
+
+	/**
+	 * Remove ALL backupridge_backup_resume cron events for a given job, regardless of resumption_count.
+	 *
+	 * Unlike wp_clear_scheduled_hook which requires exact arg matching, this iterates
+	 * the cron array and removes every event whose first arg matches the job ID.
+	 *
+	 * @since 1.6.0
+	 *
+	 * @param string $job_id Job ID to clear events for.
+	 * @return void
+	 */
+	public static function clear_all_resume_events( string $job_id ): void {
+		if ( ! \function_exists( '_get_cron_array' ) || ! \function_exists( '_set_cron_array' ) ) {
+			return;
+		}
+
+		$cron = \_get_cron_array();
+		if ( ! \is_array( $cron ) ) {
+			return;
+		}
+
+		$changed = false;
+		foreach ( $cron as $timestamp => $hooks ) {
+			if ( ! isset( $hooks['backupridge_backup_resume'] ) ) {
+				continue;
+			}
+			foreach ( $hooks['backupridge_backup_resume'] as $hash => $event ) {
+				$args = $event['args'] ?? [];
+				if ( isset( $args[0] ) && $args[0] === $job_id ) {
+					unset( $cron[ $timestamp ]['backupridge_backup_resume'][ $hash ] );
+					$changed = true;
+					if ( empty( $cron[ $timestamp ]['backupridge_backup_resume'] ) ) {
+						unset( $cron[ $timestamp ]['backupridge_backup_resume'] );
+					}
+					if ( empty( $cron[ $timestamp ] ) ) {
+						unset( $cron[ $timestamp ] );
+					}
+				}
+			}
+		}
+
+		if ( $changed ) {
+			\_set_cron_array( $cron );
+		}
+	}
+
+	/**
+	 * Get the task manager instance.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return TaskManager Task manager instance.
+	 */
+	public function get_task_manager(): TaskManager {
+		return $this->task_manager;
+	}
+
+	/** Maximum watchdog reschedule retries before marking a running job as failed. */
+	private const WATCHDOG_MAX_RETRIES = 15;
+
+	/**
+	 * Minimum grace period (seconds) granted to a job in the archive-finalize step.
+	 *
+	 * The final embed-database + ZipArchive::close() can run well past the lock window
+	 * on a slow host without refreshing the heartbeat. While the worker advertises that
+	 * it is finalizing (option backupridge_finalizing_<job_id>), the watchdog must not
+	 * declare it dead and double-dispatch a duplicate resumption (#278). The effective
+	 * grace is the larger of this floor and the host's maximum slice budget
+	 * (resume_interval_max) so it covers a finalize that legitimately ran for a full
+	 * slice on a slow-host profile; it is filterable via the
+	 * 'backupridge_watchdog_finalize_grace' hook. Bounded so a genuinely dead finalize
+	 * is still recovered (finalize is idempotent — #280).
+	 */
+	private const WATCHDOG_FINALIZE_GRACE = 600;
+
+	/**
+	 * Get the BUR base directory (backups, logs, locks, tmp).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return string Full path to wp-content/backupridge (or configured default).
+	 */
+	private function get_backupridge_dir(): string {
+		if ( \function_exists( 'backupridge_get_default_local_backup_path' ) ) {
+			$dir = \backupridge_get_default_local_backup_path();
+			if ( '' !== $dir ) {
+				return $dir;
+			}
+		}
+		if ( \function_exists( 'backupridge_get_uploads_basedir' ) ) {
+			$basedir = \backupridge_get_uploads_basedir();
+			if ( '' !== $basedir ) {
+				return $basedir . '/backupridge';
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Register custom cron intervals (static, called from entry point).
+	 *
+	 *
+	 * @param array<string, array<string, int|string>> $schedules Existing cron schedules.
+	 * @return array<string, array<string, int|string>> Modified schedules array.
+	 */
+	public static function register_intervals( array $schedules ): array {
+		// backupridge_1min (60 s) is used exclusively by the backup watchdog and progress monitor.
+		// Backup jobs can run for hours on large sites; without a 1-minute poll the watchdog cannot
+		// detect a PHP-timeout mid-backup quickly enough to reschedule resumption before the site
+		// appears stuck. No 1-minute events are scheduled during idle (non-backup) periods.
+		$custom = [
+			'backupridge_1min'        => [
+				'interval' => 60,
+				'display'  => __( 'Every minute (BackupRidge watchdog — active during backups only)', 'backupridge' ),
+			],
+			'backupridge_2min'        => [
+				'interval' => 120,
+				'display'  => __( 'Every 2 minutes', 'backupridge' ),
+			],
+			'backupridge_hourly'      => [
+				'interval' => 3600,
+				'display'  => __( 'Every hour', 'backupridge' ),
+			],
+			'backupridge_2hours'      => [
+				'interval' => 7200,
+				'display'  => __( 'Every 2 hours', 'backupridge' ),
+			],
+			'backupridge_4hours'      => [
+				'interval' => 14400,
+				'display'  => __( 'Every 4 hours', 'backupridge' ),
+			],
+			'backupridge_6hours'      => [
+				'interval' => 21600,
+				'display'  => __( 'Every 6 hours', 'backupridge' ),
+			],
+			'backupridge_8hours'      => [
+				'interval' => 28800,
+				'display'  => __( 'Every 8 hours', 'backupridge' ),
+			],
+			'backupridge_12hours'     => [
+				'interval' => 43200,
+				'display'  => __( 'Every 12 hours', 'backupridge' ),
+			],
+			'backupridge_daily'       => [
+				'interval' => 86400,
+				'display'  => __( 'Daily', 'backupridge' ),
+			],
+			'backupridge_weekly'      => [
+				'interval' => 604800,
+				'display'  => __( 'Weekly', 'backupridge' ),
+			],
+			'backupridge_fortnightly' => [
+				'interval' => 1209600,
+				'display'  => __( 'Fortnightly', 'backupridge' ),
+			],
+			'backupridge_monthly'     => [
+				'interval' => 2592000,
+				'display'  => __( 'Monthly', 'backupridge' ),
+			],
+		];
+
+		foreach ( $custom as $key => $def ) {
+			if ( ! isset( $schedules[ $key ] ) ) {
+				$schedules[ $key ] = $def;
+			}
+		}
+
+		return $schedules;
+	}
+
+	/**
+	 * Register all WP-Cron hooks.
+	 *
+	 *
+	 * @return void
+	 */
+	public function register_hooks(): void {
+		// Register custom intervals early so WP-Cron can reschedule backupridge_backup_watchdog (backupridge_1min) and other events.
+		\add_filter( 'cron_schedules', [ self::class, 'register_intervals' ], 30 );
+		\add_action( 'backupridge_main_backup', [ $this, 'execute_backup' ] );
+		\add_action( 'backupridge_backup_resume', [ $this, 'resume_backup' ], 10, 2 );
+		\add_action( 'backupridge_backup_monitor', [ $this, 'monitor_backup' ], 10, 1 );
+		\add_action( 'backupridge_backup_watchdog', [ $this, 'run_watchdog' ] );
+		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_old_backups' ] );
+		\add_action( 'backupridge_cleanup', [ $this, 'purge_old_failed_jobs' ] );
+		\add_action( 'backupridge_retention_enforced', [ $this, 'cleanup_old_backups' ] );
+		\add_action( 'backupridge_health_check', [ $this, 'health_check' ] );
+		\add_filter( 'cron_request', [ $this, 'allow_cron_spawn_to_complete' ], 10, 2 );
+	}
+
+	/**
+	 * Execute a scheduled backup (backupridge_main_backup fires).
+	 *
+	 *
+	 * @return void
+	 */
+	public function execute_backup(): void {
+		try {
+			if ( Plugin::is_install_upgrade_cooldown_active() ) {
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log( 'BackupRidge: skipping scheduled backup (install/upgrade cooldown active).' );
+				}
+				return;
+			}
+
+			$settings = \get_option( 'backupridge_settings', [] );
+
+			// Ensure the event is rescheduled for next run (WordPress should do this automatically,
+			// but we ensure it happens in case of issues with custom intervals).
+			// Check if next scheduled run exists; if not, reschedule it.
+			if ( ! \wp_next_scheduled( 'backupridge_main_backup' ) && ! empty( $settings['schedule_enabled'] ) ) {
+				$this->recover_missing_main_backup_schedule( $settings );
+			}
+
+			// Map schedule_backup_type to backup_components.
+			$backup_type = $settings['schedule_backup_type'] ?? 'files+db';
+			$components  = $this->map_backup_type_to_components( $backup_type, $settings );
+
+			$job_data = [
+				'type'                => 'scheduled',
+				'backup_components'   => $components,
+				'remote_destinations' => $this->get_scheduled_destinations( $settings ),
+			];
+
+			$jqm = \BackupRidge\Core\Plugin::get_job_queue_manager();
+			if ( null !== $jqm ) {
+				$result = $jqm->request_backup( $job_data, [ 'scheduled_for' => \time() ] );
+				if ( null === $result['job'] ) {
+					return;
+				}
+				return;
+			}
+
+			$job = $this->task_manager->create_job( array_merge( $job_data, [ 'status' => 'pending' ] ) );
+			$this->schedule_monitor( $job['id'] );
+			$this->start_backup_async( $job['id'] );
+		} finally {
+			$this->schedule_next_main_backup_cron_if_needed();
+		}
+	}
+
+	/**
+	 * Run a scheduled backup with given config (used by Advanced Scheduler).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $config Must contain backup_components and remote_destinations.
+	 * @return array<string, mixed>|null Job data or null on failure.
+	 */
+	public function run_scheduled_backup( array $config ): ?array {
+		if ( Plugin::is_install_upgrade_cooldown_active() ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( 'BackupRidge: skipping advanced scheduled backup (install/upgrade cooldown active).' );
+			}
+			return null;
+		}
+
+		$components = $config['backup_components'] ?? [];
+		$dests      = $config['remote_destinations'] ?? [ 'local' ];
+		if ( empty( $components ) ) {
+			$settings    = \get_option( 'backupridge_settings', [] );
+			$backup_type = $config['backup_type'] ?? 'files+db';
+			$components  = $this->map_backup_type_to_components( $backup_type, $settings );
+		}
+		$job_data = [
+			'type'                => 'scheduled',
+			'backup_components'   => $components,
+			'remote_destinations' => is_array( $dests ) ? $dests : [ 'local' ],
+		];
+		if ( isset( $config['schedule_id'] ) ) {
+			$job_data['schedule_id'] = $config['schedule_id'];
+		}
+		if ( ! empty( $config['settings_snapshot'] ) && is_array( $config['settings_snapshot'] ) ) {
+			$job_data['settings_snapshot'] = $config['settings_snapshot'];
+		}
+
+		$settings = \array_merge( \BackupRidge\Admin\SettingsManager::get_defaults(), \get_option( 'backupridge_settings', [] ) );
+		$window   = \max( 1, (int) ( $settings['overlap_detection_window'] ?? 30 ) );
+		$active   = $this->task_manager->get_active_jobs_updated_within( $window );
+		if ( ! empty( $active ) ) {
+			return null;
+		}
+
+		$jqm = \BackupRidge\Core\Plugin::get_job_queue_manager();
+		if ( null !== $jqm ) {
+			$result = $jqm->request_backup( $job_data, [ 'scheduled_for' => \time() ] );
+			return $result['job'];
+		}
+
+		$job = $this->task_manager->create_job( array_merge( $job_data, [ 'status' => 'pending' ] ) );
+		$this->schedule_monitor( $job['id'] );
+		$this->start_backup_async( $job['id'] );
+		return $job;
+	}
+
+	/**
+	 * Start backup asynchronously via immediate resumption event
+	 *
+	 * This prevents WP-Cron from timing out during backup execution.
+	 * Schedules resumption for immediate execution and triggers WP-Cron.
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	public function start_backup_async( string $job_id ): void {
+		// Schedule resumption event for immediate execution (no delay).
+		\wp_schedule_single_event(
+			\time(), // Immediate execution.
+			'backupridge_backup_resume',
+			[ $job_id, 0 ] // resumption_number = 0 for initial execution.
+		);
+
+		// Trigger WP-Cron spawn for immediate execution (non-blocking).
+		// This ensures the resumption event fires right away.
+		if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+			\spawn_cron();
+		}
+	}
+
+	/**
+	 * Resume a backup (backupridge_backup_resume fires).
+	 *
+	 *
+	 * @param string $job_id            Job ID.
+	 * @param int    $resumption_number Resumption number.
+	 * @return void
+	 */
+	public function resume_backup( string $job_id, int $resumption_number ): void {
+		$job = $this->task_manager->get_job( $job_id );
+		if ( ! $job ) {
+			return;
+		}
+
+		$status = $job['status'] ?? 'unknown';
+		$job_rc = (int) ( $job['resumption_count'] ?? 0 );
+
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'Scheduler resume_backup job=%s resumption_number=%d status=%s job_resumption_count=%d',
+					$job_id,
+					$resumption_number,
+					$status,
+					$job_rc
+				)
+			);
+		}
+
+		// For initial start (resumption_number = 0), accept 'pending' status.
+		// For actual resumptions (resumption_number > 0), require 'running' status.
+		if ( 0 === $resumption_number ) {
+			if ( 'pending' !== $status && 'running' !== $status ) {
+				$this->log_resumption_rejected( $job_id, $resumption_number, $status, 'invalid state for initial start' );
+				return;
+			}
+		} else {
+			if ( 'running' !== $status ) {
+				// Job was likely marked failed by the stale-job reconciler while waiting
+				// for resumption. Attempt recovery: re-transition to running.
+				if ( 'failed' === $status && ( $job['resumption_count'] ?? 0 ) === $resumption_number ) {
+					$this->log_resumption_rejected( $job_id, $resumption_number, $status, 'recovering stale-failed job' );
+					$this->task_manager->transition_status( $job_id, 'running' );
+					// Extended idle window (10 min) so status poll does not re-fail immediately on flaky hosts.
+					\set_transient( 'backupridge_recovered_at_' . $job_id, (string) \time(), 600 );
+				} else {
+					$this->log_resumption_rejected( $job_id, $resumption_number, $status, 'must be running for resumption' );
+					return;
+				}
+			}
+			if ( $job_rc !== $resumption_number ) {
+				$this->log_resumption_rejected(
+					$job_id,
+					$resumption_number,
+					$status,
+					'stale event (job count: ' . $job_rc . ')'
+				);
+				return;
+			}
+		}
+
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log( \sprintf( 'Scheduler resume_backup job=%s resumption_number=%d accepted, calling engine->execute', $job_id, $resumption_number ) );
+		}
+
+		// Clear stale-recovery marker and fingerprint so a future stall gets one recovery attempt.
+		\delete_transient( 'backupridge_stale_recovery_attempted_' . $job_id );
+		\delete_transient( 'backupridge_stale_recovery_fingerprint_' . $job_id );
+		// Clear watchdog retry, first-retry, and fingerprint so next missed resumption gets fresh 15 retries.
+		\delete_transient( 'backupridge_watchdog_retry_' . $job_id );
+		\delete_transient( 'backupridge_watchdog_first_retry_' . $job_id );
+		\delete_transient( 'backupridge_watchdog_first_retry_fingerprint_' . $job_id );
+
+		try {
+			$this->engine->execute( $job_id );
+		} catch ( \Throwable $e ) {
+			// Do not mark job failed when the only error is failing to persist job state:
+			// the backup may still be running and will resume; marking failed would show
+			// "Backup Failed" while history still shows RUNNING.
+			if ( $this->is_job_persist_failure( $e ) ) {
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf(
+							'BackupRidge: could not persist job state for %s (job left running): %s',
+							$job_id,
+							$e->getMessage()
+						)
+					);
+				}
+				return;
+			}
+			// Ensure job is marked failed on any unexpected error so the UI and history update (no silent failure).
+			try {
+				$this->task_manager->transition_status( $job_id, 'failed', $e->getMessage() );
+			} catch ( \Throwable $persist_ex ) {
+				// If options/DB are unwritable, persisting failed state can also throw; avoid Fatal and log both.
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf(
+							'BackupRidge: could not persist failed status for job %s: %s',
+							$job_id,
+							$persist_ex->getMessage()
+						)
+					);
+				}
+			}
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log(
+					\sprintf(
+						'BackupRidge: resumption failed for job %s: %s in %s:%d',
+						$job_id,
+						$e->getMessage(),
+						$e->getFile(),
+						$e->getLine()
+					)
+				);
+			}
+		}
+	}
+
+	/**
+	 * Whether the throwable is a job-option persist failure (could not save state; backup may still run).
+	 *
+	 * When we fail to persist backupridge_job_*, we must not mark the job failed so the UI stays consistent
+	 * and the backup can continue on next resumption.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param \Throwable $e Caught exception.
+	 * @return bool True if this is a "Failed to persist option backupridge_job_..." failure.
+	 */
+	private function is_job_persist_failure( \Throwable $e ): bool {
+		$msg = $e->getMessage();
+		return ( $e instanceof \RuntimeException )
+			&& \str_contains( $msg, 'Failed to persist option' )
+			&& \str_contains( $msg, 'backupridge_job_' );
+	}
+
+	/**
+	 * Log when a resumption is rejected for diagnostics.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id            Job ID.
+	 * @param int    $resumption_number Resumption number.
+	 * @param string $status            Current job status.
+	 * @param string $reason            Rejection reason.
+	 * @return void
+	 */
+	private function log_resumption_rejected( string $job_id, int $resumption_number, string $status, string $reason ): void {
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'Scheduler resume_backup REJECTED job=%s resumption_number=%d status=%s reason=%s',
+					$job_id,
+					$resumption_number,
+					$status,
+					$reason
+				)
+			);
+		}
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'BackupRidge: resumption #%d rejected for job %s (status: %s): %s',
+					$resumption_number,
+					$job_id,
+					$status,
+					$reason
+				)
+			);
+		}
+	}
+
+	/**
+	 * Monitor a backup for staleness (backupridge_backup_monitor fires).
+	 *
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	public function monitor_backup( string $job_id ): void {
+		$job      = $this->task_manager->get_job( $job_id );
+		$settings = \get_option( 'backupridge_settings', [] );
+
+		if ( ! $job || 'running' !== $job['status'] ) {
+			return;
+		}
+
+		$stale_threshold = (int) ( $settings['stale_job_threshold'] ?? 900 );
+		$time_since      = \time() - ( $job['updated_at'] ?? 0 );
+
+		if ( $time_since > $stale_threshold ) {
+			$log_manager = new LogManager( $this->get_backupridge_dir() . '/logs' );
+			$log_manager->log(
+				$job_id,
+				'warning',
+				sprintf(
+					/* translators: %d: seconds since last update */
+					\__( 'Backup job appears stuck (no activity for %d seconds).', 'backupridge' ),
+					$time_since
+				)
+			);
+
+			$recovery_transient    = 'backupridge_stale_recovery_attempted_' . $job_id;
+			$fingerprint_transient = 'backupridge_stale_recovery_fingerprint_' . $job_id;
+			if ( false !== \get_transient( $recovery_transient ) ) {
+				// Check for progress via fingerprint (e.g. phase/checkpoint advanced without updated_at).
+				$stored_fp     = \get_transient( $fingerprint_transient );
+				$current_fp    = ProgressFingerprint::get( $job_id );
+				$progress_made = ( \is_string( $stored_fp ) && $current_fp !== $stored_fp );
+				if ( $progress_made ) {
+					\delete_transient( $recovery_transient );
+					\delete_transient( $fingerprint_transient );
+					$this->schedule_monitor( $job_id );
+					return;
+				}
+				// No progress — fail.
+				$log_manager->log(
+					$job_id,
+					'error',
+					\__( 'Job made no progress after recovery attempt. Marking as failed.', 'backupridge' )
+				);
+				$this->task_manager->transition_status(
+					$job_id,
+					'failed',
+					\__( 'Job made no progress after recovery attempt.', 'backupridge' )
+				);
+				\delete_transient( $recovery_transient );
+				\delete_transient( $fingerprint_transient );
+				return;
+			}
+
+			// First time stale: schedule one recovery attempt and set transients.
+			$resumption_count = (int) ( $job['resumption_count'] ?? 0 );
+			$next             = $resumption_count + 1;
+			\wp_schedule_single_event(
+				\time() + 60,
+				'backupridge_backup_resume',
+				[ $job_id, $next ]
+			);
+			$job['resumption_count'] = $next;
+			$this->task_manager->update_job( $job_id, $job );
+			\set_transient( $recovery_transient, '1', 86400 );
+			\set_transient( $fingerprint_transient, ProgressFingerprint::get( $job_id ), 86400 );
+
+			$log_manager->log(
+				$job_id,
+				'info',
+				sprintf(
+					/* translators: %d: resumption attempt number */
+					\__( 'Scheduling resumption attempt #%d.', 'backupridge' ),
+					$next
+				)
+			);
+		} else {
+			// Still active; check again in 10 minutes.
+			$this->schedule_monitor( $job_id );
+		}
+	}
+
+	/**
+	 * Watchdog: detect running jobs with missed resumption and retry or mark failed.
+	 *
+	 * Runs every 2 minutes. For each running job with no active lock and a resumption
+	 * that was due more than 60s ago, either re-schedules one immediate resumption attempt
+	 * (and logs to backup log) or marks the job failed if a retry was already attempted.
+	 *
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function run_watchdog(): void {
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			$schedules = \wp_get_schedules();
+			\backupridge_debug_log(
+				\sprintf(
+					'Scheduler run_watchdog backupridge_1min in schedules=%s (needed for reschedule)',
+					isset( $schedules['backupridge_1min'] ) ? 'yes' : 'no'
+				)
+			);
+		}
+		$result  = $this->task_manager->list_jobs( 1, 500 );
+		$jobs    = $result['jobs'] ?? [];
+		$running = array_filter( $jobs, fn( $j ) => 'running' === ( $j['status'] ?? '' ) );
+		if ( empty( $running ) ) {
+			$jqm = \BackupRidge\Core\Plugin::get_job_queue_manager();
+			if ( null !== $jqm ) {
+				$jqm->drain_queue();
+			}
+			return;
+		}
+
+		$backupridge_dir = $this->get_backupridge_dir();
+		$lock_manager    = new LockManager( $backupridge_dir . '/locks' );
+		$log_manager     = new LogManager( $backupridge_dir . '/logs' );
+
+		$watchdog_window = 120;
+		$past_due_sec    = 45;
+		$min_idle_sec    = 60;
+
+		foreach ( $running as $job ) {
+			$job_id = $job['id'] ?? '';
+			if ( '' === $job_id ) {
+				continue;
+			}
+
+			if ( $lock_manager->is_lock_active( $job_id, $watchdog_window ) ) {
+				continue;
+			}
+
+			// A worker in the archive-finalize step (embed DB + close) can run far past
+			// the lock window without a heartbeat. While it advertises finalizing, leave
+			// it alone rather than double-dispatching a duplicate resumption (#278). The
+			// grace is bounded so a genuinely dead finalize is still recovered.
+			$finalizing_at = (int) \get_option( 'backupridge_finalizing_' . $job_id, 0 );
+			if ( $finalizing_at > 0 && ( \time() - $finalizing_at ) < $this->finalize_grace_seconds( $job_id ) ) {
+				continue;
+			}
+
+			$time_since_update = \time() - (int) ( $job['updated_at'] ?? 0 );
+			if ( $time_since_update < $min_idle_sec ) {
+				continue;
+			}
+
+			$rc       = (int) ( $job['resumption_count'] ?? 0 );
+			$next_run = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
+			$pending  = $next_run && $next_run >= ( \time() - $past_due_sec );
+			if ( $pending ) {
+				continue;
+			}
+
+			$retry_key          = 'backupridge_watchdog_retry_' . $job_id;
+			$first_retry_key    = 'backupridge_watchdog_first_retry_' . $job_id;
+			$first_retry_fp_key = 'backupridge_watchdog_first_retry_fingerprint_' . $job_id;
+			$retry_count        = (int) \get_transient( $retry_key );
+
+			if ( $retry_count >= self::WATCHDOG_MAX_RETRIES ) {
+				$first_retry_at       = \get_transient( $first_retry_key );
+				$first_retry_fp       = \get_transient( $first_retry_fp_key );
+				$job_updated          = (int) ( $job['updated_at'] ?? 0 );
+				$updated_advanced     = ( '' !== $first_retry_at && \is_numeric( $first_retry_at ) && $job_updated > (int) $first_retry_at );
+				$current_fp           = ProgressFingerprint::get( $job_id );
+				$fingerprint_advanced = ( \is_string( $first_retry_fp ) && $current_fp !== $first_retry_fp );
+				$progress_made        = $updated_advanced || $fingerprint_advanced;
+				if ( $progress_made ) {
+					\delete_transient( $retry_key );
+					\delete_transient( $first_retry_key );
+					\delete_transient( $first_retry_fp_key );
+					\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
+					\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $rc ] );
+					if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+						\spawn_cron();
+					}
+					$log_manager->log(
+						$job_id,
+						'info',
+						\__( 'Watchdog: progress detected; retry count reset.', 'backupridge' )
+					);
+					continue;
+				}
+				$message = \__( 'Process terminated or timed out (watchdog).', 'backupridge' );
+				$this->task_manager->transition_status( $job_id, 'failed', $message );
+				$lock_manager->clear_abort_flag( $job_id );
+				$lock_manager->release( $job_id );
+				// Job is now `failed`; agree with the failure-summary line below
+				// (and with `transition_status('failed', ...)`) at ERROR level.
+				$log_manager->log( $job_id, LogManager::LEVEL_ERROR, $message );
+				$snapshot = \get_option( 'backupridge_status_' . $job_id, [] );
+				StatusManager::log_failure_summary_from_snapshot( $log_manager, $job_id, $message, \is_array( $snapshot ) ? $snapshot : [] );
+				\delete_transient( $retry_key );
+				\delete_transient( $first_retry_key );
+				\delete_transient( $first_retry_fp_key );
+				continue;
+			}
+
+			if ( 0 === $retry_count ) {
+				\set_transient( $first_retry_key, (string) ( $job['updated_at'] ?? \time() ), 600 );
+				\set_transient( $first_retry_fp_key, ProgressFingerprint::get( $job_id ), 600 );
+			}
+			\set_transient( $retry_key, (string) ( $retry_count + 1 ), 600 );
+			\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				$after_clear = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
+				\backupridge_debug_log(
+					\sprintf(
+						'Scheduler run_watchdog after clear job=%s rc=%d next_scheduled=%s (expect false if clear worked)',
+						$job_id,
+						$rc,
+						$after_clear ? \gmdate( 'Y-m-d H:i:s', $after_clear ) . ' UTC' : 'false'
+					)
+				);
+			}
+			\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $rc ] );
+			if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+				\spawn_cron();
+			}
+			$log_manager->log(
+				$job_id,
+				'info',
+				\sprintf(
+					/* translators: 1: retry number, 2: max retries */
+					\__( 'Watchdog: rescheduling resumption (attempt %1$d of %2$d; self-call or cron may have failed).', 'backupridge' ),
+					$retry_count + 1,
+					self::WATCHDOG_MAX_RETRIES
+				)
+			);
+		}
+
+		$jqm = \BackupRidge\Core\Plugin::get_job_queue_manager();
+		if ( null !== $jqm ) {
+			$jqm->drain_queue();
+		}
+	}
+
+	/**
+	 * Effective watchdog grace period (seconds) for a finalizing job.
+	 *
+	 * Defaults to the larger of the floor (WATCHDOG_FINALIZE_GRACE) and the host's
+	 * maximum slice budget (resume_interval_max), so a finalize that legitimately ran
+	 * for a full slice on a slow-host profile is not mistaken for a dead worker.
+	 * Overridable via the 'backupridge_watchdog_finalize_grace' filter.
+	 *
+	 * @since 1.28.6
+	 *
+	 * @param string $job_id Job ID (passed to the filter for per-job tuning).
+	 * @return int Grace period in seconds (never negative).
+	 */
+	private function finalize_grace_seconds( string $job_id ): int {
+		$settings  = \array_merge( \BackupRidge\Admin\SettingsManager::get_defaults(), \get_option( 'backupridge_settings', [] ) );
+		$slice_max = (int) ( $settings['resume_interval_max'] ?? 900 );
+		$grace     = \max( self::WATCHDOG_FINALIZE_GRACE, $slice_max );
+
+		/**
+		 * Filters the watchdog grace period (seconds) for a job in the archive-finalize step.
+		 *
+		 * @since 1.28.6
+		 *
+		 * @param int    $grace  Grace period in seconds (max of the floor and resume_interval_max).
+		 * @param string $job_id Job ID being evaluated.
+		 */
+		$grace = (int) \apply_filters( 'backupridge_watchdog_finalize_grace', $grace, $job_id );
+
+		return \max( 0, $grace );
+	}
+
+	/**
+	 * Trigger one immediate resumption attempt (schedule cron now + self-call).
+	 *
+	 * Used by the watchdog and by status-poll fallback when resumption is past due.
+	 * Caller should check that the job is running, lock inactive, and resumption past due.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job array (must contain id, resumption_count).
+	 * @return bool True if resumption was triggered, false if skipped (e.g. lock active or still pending).
+	 */
+	public function trigger_resumption_once( array $job ): bool {
+		$job_id = $job['id'] ?? '';
+		$rc     = (int) ( $job['resumption_count'] ?? 0 );
+		if ( '' === $job_id ) {
+			return false;
+		}
+
+		$lock_manager = new LockManager( $this->get_backupridge_dir() . '/locks' );
+
+		if ( $lock_manager->is_lock_active( $job_id, 120 ) ) {
+			return false;
+		}
+
+		$past_due_threshold = 45;
+		$next_run           = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
+		if ( $next_run && $next_run >= ( \time() - $past_due_threshold ) ) {
+			return false;
+		}
+
+		\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			$after_clear = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
+			\backupridge_debug_log(
+				\sprintf(
+					'Scheduler trigger_resumption_once after clear job=%s rc=%d next_scheduled=%s (expect false if clear worked)',
+					$job_id,
+					$rc,
+					$after_clear ? \gmdate( 'Y-m-d H:i:s', $after_clear ) . ' UTC' : 'false'
+				)
+			);
+		}
+		\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $rc ] );
+		if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+			\spawn_cron();
+		}
+		ResumptionManager::fire_resumption_request( $job_id, $rc );
+		return true;
+	}
+
+	/**
+	 * For all active jobs with past-due resumption, trigger one attempt each (throttled per job).
+	 *
+	 * Used by: any request (init), REST cron-trigger endpoint, and watchdog. Ensures backups
+	 * can resume when self-call and WP-Cron both fail, without requiring the dashboard to be open.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $throttle_seconds Min seconds between triggers per job from this path (default 60).
+	 * @return int Number of jobs for which resumption was triggered.
+	 */
+	public function trigger_past_due_resumptions( int $throttle_seconds = 60 ): int {
+		$result = $this->task_manager->list_jobs( 1, 500 );
+		$jobs   = $result['jobs'] ?? [];
+		$active = array_filter( $jobs, fn( $j ) => \in_array( $j['status'] ?? '', [ 'running', 'pending' ], true ) );
+		if ( empty( $active ) ) {
+			return 0;
+		}
+
+		$lock_manager = new LockManager( $this->get_backupridge_dir() . '/locks' );
+		$past_due_sec = 45;
+		$triggered    = 0;
+
+		foreach ( $active as $job ) {
+			$job_id = $job['id'] ?? '';
+			if ( '' === $job_id ) {
+				continue;
+			}
+			if ( $lock_manager->is_lock_active( $job_id, 120 ) ) {
+				continue;
+			}
+			$rc       = (int) ( $job['resumption_count'] ?? 0 );
+			$next_run = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
+			if ( $next_run && $next_run >= ( \time() - $past_due_sec ) ) {
+				continue;
+			}
+			$throttle_key = 'backupridge_any_request_trigger_' . $job_id;
+			if ( \get_transient( $throttle_key ) ) {
+				continue;
+			}
+			if ( $this->trigger_resumption_once( $job ) ) {
+				\set_transient( $throttle_key, '1', $throttle_seconds );
+				++$triggered;
+			}
+		}
+
+		return $triggered;
+	}
+
+	/**
+	 * Run one past-due backup segment in the current request (no self-call or WP-Cron).
+	 *
+	 * Used by the system-cron trigger URL so that when the URL is hit (e.g. every minute),
+	 * one backup segment runs in that same request. This avoids depending on loopback or
+	 * WP-Cron on hosts where self-call fails (e.g. LiteSpeed, shared hosting).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return int 1 if a segment was run, 0 otherwise.
+	 */
+	public function run_one_past_due_resumption(): int {
+		$result = $this->task_manager->list_jobs( 1, 500 );
+		$jobs   = $result['jobs'] ?? [];
+		$active = array_filter( $jobs, fn( $j ) => \in_array( $j['status'] ?? '', [ 'running', 'pending' ], true ) );
+		if ( empty( $active ) ) {
+			return 0;
+		}
+
+		$lock_manager = new LockManager( $this->get_backupridge_dir() . '/locks' );
+		$past_due_sec = 45;
+
+		$candidates = [];
+		foreach ( $active as $job ) {
+			$job_id = $job['id'] ?? '';
+			if ( '' === $job_id ) {
+				continue;
+			}
+			if ( $lock_manager->is_lock_active( $job_id, 120 ) ) {
+				continue;
+			}
+			$rc       = (int) ( $job['resumption_count'] ?? 0 );
+			$next_run = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
+			if ( $next_run && $next_run >= ( \time() - $past_due_sec ) ) {
+				continue;
+			}
+			$candidates[] = [ 'job' => $job, 'rc' => $rc ];
+		}
+
+		if ( empty( $candidates ) ) {
+			return 0;
+		}
+
+		// Run the segment for the first past-due job (oldest updated_at so we make progress on one job).
+		usort(
+			$candidates,
+			fn( $a, $b ) => (int) ( $a['job']['updated_at'] ?? 0 ) <=> (int) ( $b['job']['updated_at'] ?? 0 )
+		);
+		$pick   = $candidates[0];
+		$job_id = $pick['job']['id'] ?? '';
+		$rc     = $pick['rc'];
+		if ( '' === $job_id ) {
+			return 0;
+		}
+
+		$this->resume_backup( $job_id, $rc );
+		return 1;
+	}
+
+	/**
+	 * Enforce retention policy (backupridge_cleanup fires).
+	 *
+	 * Applies global retention_count only to jobs without a schedule_id.
+	 *
+	 *
+	 * @return void
+	 */
+	public function cleanup_old_backups(): void {
+		$settings        = \get_option( 'backupridge_settings', [] );
+		$retention_count = (int) ( $settings['retention_count'] ?? 3 );
+
+		$result    = $this->task_manager->list_jobs( 1, 1000 );
+		$completed = \array_filter(
+			$result['jobs'],
+			function ( $j ) {
+				$s = $j['status'] ?? '';
+				if ( 'complete' !== $s && 'complete_with_warnings' !== $s ) {
+					return false;
+				}
+				$sid = $j['schedule_id'] ?? null;
+				return null === $sid || '' === $sid;
+			}
+		);
+
+		// Sort oldest first.
+		\usort(
+			$completed,
+			fn( $a, $b ) => ( $a['created_at'] ?? 0 ) <=> ( $b['created_at'] ?? 0 )
+		);
+
+		// Baseline jobs a surviving incremental still depends on must never be pruned here,
+		// even when they're among the oldest — pruning them makes the dependent unrestorable (#328).
+		$protected_stems = array_fill_keys( $this->task_manager->get_protected_baseline_stems(), true );
+
+		$completed_count = \count( $completed );
+		$to_delete       = \max( 0, $completed_count - $retention_count );
+		if ( $to_delete > 0 && \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'Retention cleanup: %d complete jobs, retention_count=%d, deleting %d oldest',
+					$completed_count,
+					$retention_count,
+					$to_delete
+				)
+			);
+		}
+		for ( $i = 0; $i < $to_delete; $i++ ) {
+			$job_row = $completed[ $i ];
+			$stem    = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
+			if ( '' !== $stem && isset( $protected_stems[ $stem ] ) ) {
+				continue;
+			}
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log(
+					\sprintf(
+						'Retention cleanup: deleting job %s',
+						(string) ( $job_row['id'] ?? '' )
+					)
+				);
+			}
+			$this->delete_job_with_files( $job_row );
+		}
+	}
+
+	/**
+	 *
+	 * Deletes oldest completed jobs for this schedule_id beyond retention_count.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $schedule_id      Schedule ID.
+	 * @param int    $retention_count  Number of backups to keep.
+	 * @return void
+	 */
+	public function cleanup_schedule_retention( string $schedule_id, int $retention_count ): void {
+		if ( $retention_count < 1 ) {
+			return;
+		}
+		$result    = $this->task_manager->list_jobs( 1, 1000 );
+		$completed = \array_filter(
+			$result['jobs'],
+			function ( $j ) use ( $schedule_id ) {
+				$s = $j['status'] ?? '';
+				return ( 'complete' === $s || 'complete_with_warnings' === $s ) && ( $j['schedule_id'] ?? '' ) === $schedule_id;
+			}
+		);
+
+		\usort(
+			$completed,
+			fn( $a, $b ) => ( $a['created_at'] ?? 0 ) <=> ( $b['created_at'] ?? 0 )
+		);
+
+		// See cleanup_old_backups() — never prune a baseline a surviving incremental needs (#328).
+		$protected_stems = array_fill_keys( $this->task_manager->get_protected_baseline_stems(), true );
+
+		$to_delete = \max( 0, \count( $completed ) - $retention_count );
+		for ( $i = 0; $i < $to_delete; $i++ ) {
+			$job_row = $completed[ $i ];
+			$stem    = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
+			if ( '' !== $stem && isset( $protected_stems[ $stem ] ) ) {
+				continue;
+			}
+			$this->delete_job_with_files( $job_row );
+		}
+	}
+
+	/**
+	 * Purge failed/aborted job records older than the configured log retention window.
+	 *
+	 * Failed and aborted backups never count toward `retention_count` (see {@see cleanup_old_backups()}),
+	 * so without an independent housekeeping step they accumulate in the Backup History table forever.
+	 * This method deletes their job records, log files, and any leftover temp dir once they are older
+	 * than `log_retention_days` (default 30). The window is aligned with log retention so a backup's
+	 * record and its log expire together.
+	 *
+	 * Running/queued/pending jobs are never touched — only terminal-failure states.
+	 *
+	 * @since 1.24.0
+	 *
+	 * @return void
+	 */
+	public function purge_old_failed_jobs(): void {
+		$settings     = \get_option( 'backupridge_settings', [] );
+		$max_age_days = (int) ( $settings['log_retention_days'] ?? 30 );
+		if ( $max_age_days < 1 ) {
+			return;
+		}
+		$cutoff = \time() - ( $max_age_days * \DAY_IN_SECONDS );
+
+		$result = $this->task_manager->list_jobs( 1, 1000 );
+		$jobs   = \is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+
+		$deleted = 0;
+		foreach ( $jobs as $job ) {
+			if ( ! \is_array( $job ) ) {
+				continue;
+			}
+			$status = $job['status'] ?? '';
+			if ( 'failed' !== $status && 'aborted' !== $status ) {
+				continue;
+			}
+			$reference_ts = (int) ( $job['updated_at'] ?? $job['created_at'] ?? 0 );
+			if ( 0 === $reference_ts || $reference_ts >= $cutoff ) {
+				continue;
+			}
+			$this->delete_job_with_files( $job );
+			++$deleted;
+		}
+
+		if ( $deleted > 0 && \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'Failed-job purge: removed %d failed/aborted record(s) older than %d days.',
+					$deleted,
+					$max_age_days
+				)
+			);
+		}
+	}
+
+	/**
+	 * Health check (backupridge_health_check fires twice daily).
+	 *
+	 *
+	 * @return void
+	 */
+	public function health_check(): void {
+		$settings = \get_option( 'backupridge_settings', [] );
+
+		// 1. Verify main backup is scheduled.
+		if ( ! empty( $settings['schedule_enabled'] ) && ! \wp_next_scheduled( 'backupridge_main_backup' ) ) {
+			$this->recover_missing_main_backup_schedule( $settings );
+		}
+
+		// 2. Verify cleanup is scheduled.
+		if ( ! \wp_next_scheduled( 'backupridge_cleanup' ) ) {
+			\wp_schedule_event( \time(), 'daily', 'backupridge_cleanup' );
+		}
+
+		// 3. Delete stale lock files.
+		$max_interval = (int) ( $settings['resume_interval_max'] ?? 900 );
+		$stale_age    = $max_interval * 2;
+		$this->purge_stale_files( '.lock-*', $stale_age );
+
+		// 4. Delete stale abort flags.
+		$this->purge_stale_files( '.abort-*', 3600 );
+
+		// 5. Purge old logs.
+		$log_days = (int) ( $settings['log_retention_days'] ?? 30 );
+		$this->purge_old_logs( $log_days );
+
+		// 6. Ensure backup watchdog is scheduled (every minute for reliable resumption).
+		\add_filter( 'cron_schedules', [ self::class, 'register_intervals' ], 30 );
+		$this->ensure_watchdog_scheduled();
+
+		// 7. Test storage connections and mark providers available/unavailable.
+		\do_action( 'backupridge_storage_connection_check' );
+
+	}
+
+	/**
+	 * Save schedule configuration and update cron events
+	 *
+	 *
+	 * @param array<string, mixed> $settings Settings array.
+	 * @return void
+	 */
+	public function save_schedule( array $settings ): void {
+		// Ensure custom intervals are registered before scheduling.
+		\add_filter( 'cron_schedules', [ self::class, 'register_intervals' ], 30 );
+
+		// Clear existing main backup event.
+		\wp_clear_scheduled_hook( 'backupridge_main_backup' );
+
+		// Schedule new event if enabled.
+		if ( ! empty( $settings['schedule_enabled'] ) ) {
+			$timing_mode = $settings['schedule_timing_mode'] ?? 'preset';
+			if ( 'cron' === $timing_mode ) {
+				$this->schedule_next_main_backup_cron_if_needed( $settings );
+			} else {
+				$recurrence = $settings['schedule_frequency'] ?? 'backupridge_daily';
+
+				// Verify the recurrence exists in available schedules.
+				$schedules = \wp_get_schedules();
+				if ( ! isset( $schedules[ $recurrence ] ) ) {
+					if ( \function_exists( 'backupridge_debug_log' ) ) {
+						\backupridge_debug_log( 'WBP: Invalid recurrence "' . $recurrence . '" - cannot schedule backup event.' );
+					}
+					return;
+				}
+
+				$start_time = isset( $settings['schedule_start_time'] ) ? \trim( (string) $settings['schedule_start_time'] ) : '';
+				$next_ts    = '' !== $start_time ? $this->calculate_next_main_backup_run_timestamp( $recurrence, $start_time, $settings ) : \time() + 60;
+
+				$result = \wp_schedule_event( $next_ts, $recurrence, 'backupridge_main_backup' );
+				if ( false === $result && \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log( 'WBP: Failed to schedule backup event with recurrence "' . $recurrence . '".' );
+				}
+			}
+		}
+
+		// Ensure cleanup is scheduled (daily).
+		if ( ! \wp_next_scheduled( 'backupridge_cleanup' ) ) {
+			\wp_schedule_event( \time(), 'daily', 'backupridge_cleanup' );
+		}
+
+		// Ensure health check is scheduled (twice daily).
+		if ( ! \wp_next_scheduled( 'backupridge_health_check' ) ) {
+			\wp_schedule_event( \time(), 'twicedaily', 'backupridge_health_check' );
+		}
+
+		// Ensure watchdog is scheduled (every minute) for running-job oversight.
+		\add_filter( 'cron_schedules', [ self::class, 'register_intervals' ], 30 );
+		$this->ensure_watchdog_scheduled();
+	}
+
+	/**
+	 * Recover main backup schedule when the cron entry is missing.
+	 *
+	 * @param array<string, mixed> $settings Plugin settings.
+	 * @return void
+	 */
+	private function recover_missing_main_backup_schedule( array $settings ): void {
+		if ( empty( $settings['schedule_enabled'] ) ) {
+			return;
+		}
+		$timing_mode = $settings['schedule_timing_mode'] ?? 'preset';
+		if ( 'cron' === $timing_mode ) {
+			$this->schedule_next_main_backup_cron_if_needed( $settings );
+			return;
+		}
+		\add_filter( 'cron_schedules', [ self::class, 'register_intervals' ], 30 );
+		$recurrence = $settings['schedule_frequency'] ?? 'backupridge_daily';
+		$schedules  = \wp_get_schedules();
+		if ( ! isset( $schedules[ $recurrence ] ) ) {
+			return;
+		}
+		$start_time = isset( $settings['schedule_start_time'] ) ? \trim( (string) $settings['schedule_start_time'] ) : '';
+		if ( '' !== $start_time ) {
+			$next_ts = $this->calculate_next_main_backup_run_timestamp( $recurrence, $start_time, $settings );
+			\wp_schedule_event( $next_ts, $recurrence, 'backupridge_main_backup' );
+		} else {
+			\wp_schedule_event( \time() + (int) $schedules[ $recurrence ]['interval'], $recurrence, 'backupridge_main_backup' );
+		}
+	}
+
+	/**
+	 * Schedule the next single WP-Cron event for main backup when using a cron expression.
+	 *
+	 * @param array<string, mixed>|null $settings Optional settings; defaults to saved option.
+	 * @return void
+	 */
+	private function schedule_next_main_backup_cron_if_needed( ?array $settings = null ): void {
+		if ( null === $settings ) {
+			$settings = \get_option( 'backupridge_settings', [] );
+		}
+		if ( empty( $settings['schedule_enabled'] ) ) {
+			return;
+		}
+		if ( 'cron' !== ( $settings['schedule_timing_mode'] ?? 'preset' ) ) {
+			return;
+		}
+		$expr = \trim( (string) ( $settings['schedule_cron_expression'] ?? '' ) );
+		if ( '' === $expr || ! $this->cron_expression_is_valid( $expr ) ) {
+			return;
+		}
+		\wp_clear_scheduled_hook( 'backupridge_main_backup' );
+		$next = $this->cron_expression_next_timestamp( $expr );
+		if ( $next > \time() ) {
+			\wp_schedule_single_event( $next, 'backupridge_main_backup' );
+		}
+	}
+
+	/**
+	 * Whether a cron expression is valid.
+	 *
+	 * @param string $expression Five-field expression.
+	 * @return bool True if valid.
+	 */
+	private function cron_expression_is_valid( string $expression ): bool {
+		$trimmed = \trim( $expression );
+		if ( '' === $trimmed ) {
+			return false;
+		}
+		try {
+			CronExpression::factory( $trimmed );
+			return true;
+		} catch ( \Throwable $e ) {
+			return false;
+		}
+	}
+
+	/**
+	 * Next run timestamp for a cron expression in the site timezone.
+	 *
+	 * @param string $expression Five-field cron expression.
+	 * @return int Unix timestamp.
+	 */
+	private function cron_expression_next_timestamp( string $expression ): int {
+		$cron = CronExpression::factory( \trim( $expression ) );
+		$from = $this->site_now_immutable( \wp_timezone() );
+		// Pass the same timezone name WordPress uses for wp_date(); the library converts
+		$tz_name = \wp_timezone_string();
+		$next    = $cron->getNextRunDate( $from, 0, false, $tz_name );
+		return (int) $next->getTimestamp();
+	}
+
+	/**
+	 * Current moment as DateTimeImmutable using WordPress site time (wp_timezone()).
+	 *
+	 * @param \DateTimeZone $timezone Site timezone (must match wp_timezone()); used when current_datetime() is unavailable.
+	 * @return \DateTimeImmutable Now in the site timezone context.
+	 */
+	private function site_now_immutable( \DateTimeZone $timezone ): \DateTimeImmutable {
+		if ( \function_exists( '\current_datetime' ) ) {
+			return \current_datetime();
+		}
+		return new \DateTimeImmutable( 'now', $timezone );
+	}
+
+	/**
+	 * Calendar date and clock time in the site timezone (avoids DateTime::setTime offset quirks; see dragonmantank/cron-expression and PHP #81074).
+	 *
+	 * @param \DateTimeZone $timezone Site timezone.
+	 * @param int           $year     Year.
+	 * @param int           $month    Month 1-12.
+	 * @param int           $day      Day of month.
+	 * @param int           $hour     Hour 0-23.
+	 * @param int           $minute   Minute 0-59.
+	 * @return \DateTimeImmutable Local wall time.
+	 */
+	private function local_datetime_immutable( \DateTimeZone $timezone, int $year, int $month, int $day, int $hour, int $minute ): \DateTimeImmutable {
+		$str = \sprintf( '%04d-%02d-%02d %02d:%02d:00', $year, $month, $day, $hour, $minute );
+		$dt  = \DateTimeImmutable::createFromFormat( '!Y-m-d H:i:s', $str, $timezone );
+		if ( false === $dt ) {
+			return ( new \DateTimeImmutable( 'now', $timezone ) )->setDate( $year, $month, $day )->setTime( $hour, $minute, 0 );
+		}
+		return $dt;
+	}
+
+	/**
+	 * Next occurrence of a weekday at a given local time.
+	 *
+	 * @param \DateTimeZone $timezone Site timezone.
+	 * @param int           $hour     Hour 0-23.
+	 * @param int           $minute   Minute 0-59.
+	 * @param int           $weekday_n Weekday 1 (Monday) through 7 (Sunday).
+	 * @return \DateTime Candidate datetime.
+	 */
+	private function next_weekday_occurrence( \DateTimeZone $timezone, int $hour, int $minute, int $weekday_n ): \DateTime {
+		$weekday_n = min( 7, max( 1, $weekday_n ) );
+		$now       = $this->site_now_immutable( $timezone );
+		$date_part = $now->format( 'Y-m-d' );
+		$candidate = \DateTimeImmutable::createFromFormat(
+			'!Y-m-d H:i:s',
+			$date_part . \sprintf( ' %02d:%02d:00', $hour, $minute ),
+			$timezone
+		);
+		if ( false === $candidate ) {
+			$candidate = $now->setTime( $hour, $minute, 0 );
+		}
+		$dow        = (int) $candidate->format( 'N' );
+		$days_ahead = $weekday_n - $dow;
+		if ( $days_ahead < 0 ) {
+			$days_ahead += 7;
+		}
+		if ( 0 === $days_ahead && $candidate->getTimestamp() <= $now->getTimestamp() ) {
+			$days_ahead = 7;
+		}
+		if ( $days_ahead > 0 ) {
+			$candidate = $candidate->modify( '+' . $days_ahead . ' days' );
+		}
+		return \DateTime::createFromImmutable( $candidate );
+	}
+
+	/**
+	 * Next occurrence of a calendar day-of-month at a given local time.
+	 *
+	 * @param \DateTimeZone $timezone Site timezone.
+	 * @param int           $hour Hour.
+	 * @param int           $minute Minute.
+	 * @param int           $day_of_month Day 1-31 (clamped to month length).
+	 * @return \DateTime Candidate datetime.
+	 */
+	private function next_month_day_occurrence( \DateTimeZone $timezone, int $hour, int $minute, int $day_of_month ): \DateTime {
+		$day_of_month = min( 31, max( 1, $day_of_month ) );
+		$now          = $this->site_now_immutable( $timezone );
+		$year         = (int) $now->format( 'Y' );
+		$month        = (int) $now->format( 'n' );
+		$dim          = (int) $now->format( 't' );
+		$use_day      = min( $day_of_month, $dim );
+		$candidate    = $this->local_datetime_immutable( $timezone, $year, $month, $use_day, $hour, $minute );
+		if ( $candidate->getTimestamp() <= $now->getTimestamp() ) {
+			$cursor    = $now->modify( 'first day of next month' );
+			$year      = (int) $cursor->format( 'Y' );
+			$month     = (int) $cursor->format( 'n' );
+			$dim       = (int) $cursor->format( 't' );
+			$use_day   = min( $day_of_month, $dim );
+			$candidate = $this->local_datetime_immutable( $timezone, $year, $month, $use_day, $hour, $minute );
+		}
+		return \DateTime::createFromImmutable( $candidate );
+	}
+
+	/**
+	 * Calculate the next `backupridge_main_backup` timestamp aligned to schedule_start_time.
+	 *
+	 * @since 1.16.3
+	 *
+	 * @param string               $recurrence      WP-Cron recurrence slug (e.g. backupridge_daily).
+	 * @param string               $start_time_hhmm Start time in `HH:MM` (site local timezone).
+	 * @param array<string, mixed> $settings        Settings (weekday / month day for weekly+).
+	 *
+	 * @return int Unix timestamp for the next run.
+	 */
+	private function calculate_next_main_backup_run_timestamp( string $recurrence, string $start_time_hhmm, array $settings = [] ): int {
+		$timezone = \wp_timezone();
+
+		$parts = \explode( ':', $start_time_hhmm );
+		if ( 2 !== \count( $parts ) ) {
+			return \time() + 60;
+		}
+		$hour   = (int) $parts[0];
+		$minute = (int) $parts[1];
+
+		$weekday_n = isset( $settings['schedule_weekday'] ) ? (int) $settings['schedule_weekday'] : 1;
+		$weekday_n = min( 7, max( 1, $weekday_n ) );
+		$month_day = isset( $settings['schedule_month_day'] ) ? (int) $settings['schedule_month_day'] : 1;
+		$month_day = min( 31, max( 1, $month_day ) );
+
+		if ( 'backupridge_weekly' === $recurrence || 'backupridge_fortnightly' === $recurrence ) {
+			$candidate = $this->next_weekday_occurrence( $timezone, $hour, $minute, $weekday_n );
+			return (int) $candidate->getTimestamp();
+		}
+
+		if ( 'backupridge_monthly' === $recurrence ) {
+			$candidate = $this->next_month_day_occurrence( $timezone, $hour, $minute, $month_day );
+			return (int) $candidate->getTimestamp();
+		}
+
+		$now       = $this->site_now_immutable( $timezone );
+		$date_part = $now->format( 'Y-m-d' );
+		$candidate = \DateTimeImmutable::createFromFormat(
+			'!Y-m-d H:i:s',
+			$date_part . \sprintf( ' %02d:%02d:00', $hour, $minute ),
+			$timezone
+		);
+		if ( false === $candidate ) {
+			$candidate = $now->setTime( $hour, $minute, 0 );
+		}
+
+		if ( $candidate->getTimestamp() <= $now->getTimestamp() ) {
+			$interval = new \DateInterval( 'PT1H' );
+			switch ( $recurrence ) {
+				case 'backupridge_hourly':
+					$interval = new \DateInterval( 'PT1H' );
+					break;
+				case 'backupridge_2hours':
+					$interval = new \DateInterval( 'PT2H' );
+					break;
+				case 'backupridge_4hours':
+					$interval = new \DateInterval( 'PT4H' );
+					break;
+				case 'backupridge_6hours':
+					$interval = new \DateInterval( 'PT6H' );
+					break;
+				case 'backupridge_8hours':
+					$interval = new \DateInterval( 'PT8H' );
+					break;
+				case 'backupridge_12hours':
+					$interval = new \DateInterval( 'PT12H' );
+					break;
+				case 'backupridge_daily':
+					$interval = new \DateInterval( 'P1D' );
+					break;
+				case 'backupridge_weekly':
+					$interval = new \DateInterval( 'P7D' );
+					break;
+				case 'backupridge_fortnightly':
+					$interval = new \DateInterval( 'P14D' );
+					break;
+				case 'backupridge_monthly':
+					$interval = new \DateInterval( 'P1M' );
+					break;
+			}
+			$candidate = $candidate->add( $interval );
+		}
+
+		return (int) $candidate->getTimestamp();
+	}
+
+	/**
+	 * Ensure backupridge_backup_watchdog is scheduled on backupridge_1min (migrate from backupridge_2min if present).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	private function ensure_watchdog_scheduled(): void {
+		$next = \wp_next_scheduled( 'backupridge_backup_watchdog' );
+		if ( $next ) {
+			$event = \wp_get_scheduled_event( 'backupridge_backup_watchdog' );
+			if ( $event && isset( $event->schedule ) && 'backupridge_2min' === $event->schedule ) {
+				\wp_clear_scheduled_hook( 'backupridge_backup_watchdog' );
+				$next = false;
+			}
+		}
+		if ( ! $next ) {
+			\wp_schedule_event( \time() + 60, 'backupridge_1min', 'backupridge_backup_watchdog' );
+		}
+	}
+
+	/**
+	 * Fix cron spawn URL and allow spawn to complete when inside a cron run.
+	 *
+	 * 1. URL fix: In Docker/port-mapped setups, site_url() may be http://localhost:8080.
+	 *    From inside the container nothing listens on 8080, so the spawn fails and cron
+	 *    never runs on page load. Rewrite the request URL to use port 80 so the spawn
+	 *    succeeds and due events (e.g. backupridge_main_backup) run.
+	 * 2. When already inside a cron run (DOING_CRON), make the spawn blocking with a
+	 *    long timeout so the backup resumption chain can complete.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $request        Cron request array (url, key, args).
+	 * @param string               $_doing_wp_cron Timestamp lock for the cron run (required by filter signature; not used here).
+	 * @return array<string, mixed> Modified request.
+	 */
+	public function allow_cron_spawn_to_complete( array $request, string $_doing_wp_cron ): array {
+		// Fix spawn URL so it is reachable from inside the server (e.g. Docker: use port 80).
+		if ( ! empty( $request['url'] ) && \is_string( $request['url'] ) ) {
+			$parsed = \wp_parse_url( $request['url'] );
+			if ( ! empty( $parsed['port'] ) && 80 !== (int) $parsed['port'] ) {
+				$scheme         = $parsed['scheme'] ?? 'http';
+				$host           = $parsed['host'] ?? 'localhost';
+				$path           = $parsed['path'] ?? '/wp-cron.php';
+				$query          = isset( $parsed['query'] ) ? '?' . $parsed['query'] : '';
+				$request['url'] = $scheme . '://' . $host . $path . $query;
+			}
+		}
+
+		if ( \defined( 'DOING_CRON' ) && \DOING_CRON && isset( $request['args'] ) && \is_array( $request['args'] ) ) {
+			$request['args']['timeout']  = 300;
+			$request['args']['blocking'] = true;
+		}
+		return $request;
+	}
+
+	/**
+	 * Get next scheduled run time
+	 *
+	 * @return array<string, mixed> Keys: utc (int), local (`Y-m-d H:i:s` site TZ), local_display (site TZ per date/time format and locale).
+	 */
+	public function get_next_run(): array {
+		$utc_timestamp = \wp_next_scheduled( 'backupridge_main_backup' );
+		if ( false === $utc_timestamp ) {
+			return [
+				'utc'           => null,
+				'local'         => null,
+				'local_display' => null,
+			];
+		}
+
+		// Convert UTC to local time (same zone as wp_date() via wp_timezone()).
+		$timezone = \wp_timezone();
+		$datetime = new \DateTime( '@' . $utc_timestamp, new \DateTimeZone( 'UTC' ) );
+		$datetime->setTimezone( $timezone );
+		$local_formatted = $datetime->format( 'Y-m-d H:i:s' );
+
+		$date_format   = \get_option( 'date_format' );
+		$time_format   = \get_option( 'time_format' );
+		$local_display = \wp_date( $date_format . ' ' . $time_format, $utc_timestamp );
+
+		return [
+			'utc'           => $utc_timestamp,
+			'local'         => $local_formatted,
+			'local_display' => $local_display,
+		];
+	}
+
+	/**
+	 * Test WP-Cron health and return diagnostic data for the Test WP-Cron UI.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<string, mixed> Keys: wp_cron_disabled, events, next_run, warnings.
+	 */
+	public function test_cron(): array {
+		$wp_cron_disabled = \defined( 'DISABLE_WP_CRON' ) && \DISABLE_WP_CRON;
+
+		$hooks       = [ 'backupridge_main_backup', 'backupridge_cleanup', 'backupridge_health_check' ];
+		$events      = [];
+		$date_format = \get_option( 'date_format' );
+		$time_format = \get_option( 'time_format' );
+		foreach ( $hooks as $hook ) {
+			$next             = \wp_next_scheduled( $hook );
+			$next_run_display = null;
+			if ( false !== $next ) {
+				$next_run_display = \wp_date( $date_format . ' ' . $time_format, $next );
+			}
+			$events[ $hook ] = [
+				'scheduled'          => false !== $next,
+				'next_run'           => false !== $next ? $next : null,
+				'next_run_display'   => $next_run_display,
+			];
+		}
+
+		$next_run = $this->get_next_run();
+		$warnings = [];
+
+		if ( $wp_cron_disabled ) {
+			$warnings[] = \__( 'WP-Cron is disabled. Use system cron to trigger wp-cron.php for scheduled backups.', 'backupridge' );
+		}
+
+		$settings = \get_option( 'backupridge_settings', [] );
+		if ( ! empty( $settings['schedule_enabled'] ) && ! \wp_next_scheduled( 'backupridge_main_backup' ) ) {
+			$warnings[] = \__( 'Scheduled backups are enabled but the main backup event is not scheduled.', 'backupridge' );
+		}
+
+		$main_next = \wp_next_scheduled( 'backupridge_main_backup' );
+		if ( false !== $main_next && $main_next < \time() ) {
+			$warnings[] = \__( 'Next scheduled backup is overdue. WP-Cron runs on page load; ensure traffic or use system cron.', 'backupridge' );
+		}
+
+		return [
+			'wp_cron_disabled' => $wp_cron_disabled,
+			'events'           => $events,
+			'next_run'         => $next_run,
+			'warnings'         => $warnings,
+		];
+	}
+
+	/**
+	 * Trigger WP-Cron via HTTP so overdue events run.
+	 *
+	 * Sets the doing_cron transient to match the doing_wp_cron URL parameter so
+	 * wp-cron.php's lock check passes and events actually run (WordPress requires
+	 * this match). When blocking is true, waits for the request so the backup
+	 * resumption chain can progress.
+	 *
+	 * In Docker or port-mapped setups, loopback may fail; use the backupridge_cron_trigger_url
+	 * filter to supply a URL the server can reach (e.g. http://localhost/wp-cron.php).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param bool $blocking If true, wait for the request (up to 300s). Default false.
+	 * @return bool True if the request was sent (or completed when blocking).
+	 */
+	public static function trigger_cron_now( bool $blocking = false ): bool {
+		if ( \defined( 'DISABLE_WP_CRON' ) && \DISABLE_WP_CRON ) {
+			return false;
+		}
+
+		// WordPress wp-cron.php only runs when doing_wp_cron matches the doing_cron transient.
+		// Set the transient first (same as spawn_cron) so the request is allowed to run.
+		$doing_wp_cron = \sprintf( '%.22F', \microtime( true ) );
+		$lock_timeout  = \defined( 'WP_CRON_LOCK_TIMEOUT' ) ? (int) \WP_CRON_LOCK_TIMEOUT : 60;
+		\set_transient( 'doing_cron', $doing_wp_cron, $blocking ? \max( 300, $lock_timeout ) : $lock_timeout );
+
+		$base_url = \apply_filters( 'backupridge_cron_trigger_url', \site_url( 'wp-cron.php' ) );
+		$url      = \add_query_arg( 'doing_wp_cron', $doing_wp_cron, $base_url );
+		$args     = [
+			'timeout'   => $blocking ? 300 : 0.01,
+			'blocking'  => $blocking,
+			// 'https_local_ssl_verify' is a long-standing WordPress core filter for local loopback
+			// SSL verification — this apply_filters() CONSUMES the existing WP core hook, it does
+			// not register a new plugin-prefixed hook. PHPCS cannot distinguish the two.
+			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Consuming existing WordPress core filter, not registering a plugin hook.
+			'sslverify' => \apply_filters( 'https_local_ssl_verify', false ),
+		];
+		$args     = \apply_filters( 'backupridge_trigger_cron_args', $args );
+		$response = \wp_remote_get( $url, $args );
+
+		// Fallback: in Docker/port-mapped setups, site_url may use host port (e.g. :8080)
+		// which is not reachable from inside the container. Retry with same host and path, port 80.
+		if ( \is_wp_error( $response ) ) {
+			$parsed = \wp_parse_url( $base_url );
+			if ( ! empty( $parsed['port'] ) && 80 !== (int) $parsed['port'] ) {
+				$path     = $parsed['path'] ?? '/wp-cron.php';
+				$host_80  = ( $parsed['scheme'] ?? 'http' ) . '://' . ( $parsed['host'] ?? 'localhost' );
+				$url_80   = \add_query_arg( 'doing_wp_cron', $doing_wp_cron, $host_80 . $path );
+				$response = \wp_remote_get( $url_80, $args );
+			}
+		}
+		if ( \is_wp_error( $response ) ) {
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Schedule monitor event for a backup job
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	public function schedule_monitor( string $job_id ): void {
+		if ( ! \wp_next_scheduled( 'backupridge_backup_monitor', [ $job_id ] ) ) {
+			\wp_schedule_single_event( \time() + 600, 'backupridge_backup_monitor', [ $job_id ] );
+		}
+	}
+
+	/**
+	 * Get scheduled destinations from settings
+	 *
+	 * @param array<string, mixed> $settings Settings array.
+	 * @return array<string> Array of destination provider IDs.
+	 */
+	private function get_scheduled_destinations( array $settings ): array {
+		return $settings['schedule_storage'] ?? [ 'local' ];
+	}
+
+	/**
+	 * Map schedule_backup_type to backup_components array
+	 *
+	 * @param string               $backup_type Backup type ('files+db', 'files', 'db').
+	 * @param array<string, mixed> $settings    Settings array.
+	 * @return array<string, bool> Backup components array.
+	 */
+	private function map_backup_type_to_components( string $backup_type, array $settings ): array {
+		$raw = $settings['components'] ?? [
+			'database'         => true,
+			'themes'           => true,
+			'plugins'          => true,
+			'uploads'          => true,
+			'wp_content_other' => true,
+			'wp_core'          => true,
+		];
+		$default_components = [
+			'database'         => (bool) ( $raw['database'] ?? true ),
+			'themes'           => (bool) ( $raw['themes'] ?? true ),
+			'plugins'          => (bool) ( $raw['plugins'] ?? true ),
+			'uploads'          => (bool) ( $raw['uploads'] ?? true ),
+			'wp_content_other' => (bool) ( $raw['wp_content_other'] ?? $raw['other'] ?? true ),
+			'wp_core'          => (bool) ( $raw['wp_core'] ?? $raw['core'] ?? true ),
+		];
+
+		switch ( $backup_type ) {
+			case 'db':
+				return [
+					'database'         => true,
+					'themes'           => false,
+					'plugins'          => false,
+					'uploads'          => false,
+					'wp_content_other' => false,
+					'wp_core'          => false,
+				];
+			case 'files':
+				return [
+					'database'         => false,
+					'themes'           => $default_components['themes'],
+					'plugins'          => $default_components['plugins'],
+					'uploads'          => $default_components['uploads'],
+					'wp_content_other' => $default_components['wp_content_other'],
+					'wp_core'          => $default_components['wp_core'],
+				];
+			case 'files+db':
+			default:
+				return $default_components;
+		}
+	}
+
+	/**
+	 * Delete job and associated archive files, log, and temp dir.
+	 *
+	 * Removes the job record so the backup history table no longer shows this entry.
+	 *
+	 * @param array<string, mixed> $job Job array.
+	 * @return void
+	 */
+	private function delete_job_with_files( array $job ): void {
+		$job_id = $job['id'] ?? '';
+		if ( empty( $job_id ) ) {
+			return;
+		}
+
+		// Remove the job record first. If the database layer fails, do not delete archive files
+		// (avoids orphaned UI entries or missing files when delete_option silently fails).
+		$this->task_manager->delete_job( $job_id );
+		if ( null !== $this->task_manager->get_job( $job_id ) ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log(
+					\sprintf(
+						'Retention cleanup: delete_job did not remove job %s; skipping file deletion.',
+						(string) $job_id
+					)
+				);
+			}
+			return;
+		}
+
+		// Delete archive files only after the job record is gone.
+		$archives = $job['archives'] ?? [];
+		if ( empty( $archives ) && ! empty( $job['archive_path'] ) && \is_string( $job['archive_path'] ) ) {
+			$archives = [ $job['archive_path'] ];
+		}
+
+		foreach ( $archives as $archive_path ) {
+			if ( \is_string( $archive_path ) && \file_exists( $archive_path ) ) {
+				@\unlink( $archive_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; file may have been deleted already by another process.
+			}
+		}
+
+		// Delete manifest if exists.
+		$manifest_path = $job['manifest_path'] ?? '';
+		if ( \is_string( $manifest_path ) && \file_exists( $manifest_path ) ) {
+			@\unlink( $manifest_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; file may have been deleted already by another process.
+		}
+
+		$this->delete_job_log( $job );
+
+		$this->delete_job_temp_dir( $job );
+	}
+
+	/**
+	 * Delete the log file associated with a job.
+	 *
+	 * Resolves the log filename from the job's backup_name (same stem as backup files) or
+	 * falls back to the job_id-based name when no backup_name exists.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job data array.
+	 * @return void
+	 */
+	private function delete_job_log( array $job ): void {
+		$logs_dir = $this->get_backupridge_dir() . '/logs';
+		if ( ! \is_dir( $logs_dir ) ) {
+			return;
+		}
+
+		$job_id = (string) ( $job['id'] ?? '' );
+		if ( '' === $job_id ) {
+			return;
+		}
+
+		$log_manager = new LogManager( $logs_dir );
+		$log_path    = $log_manager->get_log_path( $job_id );
+		if ( \file_exists( $log_path ) ) {
+			@\unlink( $log_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; file may have been deleted already by another process.
+		}
+	}
+
+	/**
+	 * Delete the temp directory associated with a job.
+	 *
+	 * Checks the stored temp_dir first; falls back to job_id-based name.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job data array.
+	 * @return void
+	 */
+	private function delete_job_temp_dir( array $job ): void {
+		$job_id   = (string) ( $job['id'] ?? '' );
+		$temp_dir = ! empty( $job['temp_dir'] ) ? (string) $job['temp_dir'] : '';
+
+		if ( '' === $temp_dir && '' !== $job_id ) {
+			$temp_dir = $this->get_backupridge_dir() . '/tmp/' . $job_id;
+		}
+
+		if ( '' !== $temp_dir && \is_dir( $temp_dir ) ) {
+			$this->recursive_delete_dir( $temp_dir );
+		}
+	}
+
+	/**
+	 * Recursively delete a directory and its contents.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $dir Directory path.
+	 * @return void
+	 */
+	private function recursive_delete_dir( string $dir ): void {
+		if ( ! \is_dir( $dir ) ) {
+			return;
+		}
+		$files = \glob( $dir . '/*', GLOB_MARK );
+		if ( false === $files ) {
+			return;
+		}
+		foreach ( $files as $file ) {
+			if ( \is_dir( $file ) ) {
+				$this->recursive_delete_dir( $file );
+			} else {
+				@\unlink( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; file may have been deleted already by another process.
+			}
+		}
+		@\rmdir( $dir ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; directory may not be empty or may already be gone.
+	}
+
+	/**
+	 * Purge stale files matching pattern
+	 *
+	 * @param string $pattern File pattern (glob).
+	 * @param int    $max_age Maximum age in seconds.
+	 * @return void
+	 */
+	private function purge_stale_files( string $pattern, int $max_age ): void {
+		$locks_dir = $this->get_backupridge_dir() . '/locks';
+		if ( ! \is_dir( $locks_dir ) ) {
+			return;
+		}
+
+		$files = \glob( $locks_dir . '/' . $pattern );
+		if ( false === $files ) {
+			return;
+		}
+
+		$now = \time();
+		foreach ( $files as $file ) {
+			if ( \is_file( $file ) ) {
+				$age = $now - \filemtime( $file );
+				if ( $age > $max_age ) {
+					@\unlink( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort stale-file purge; file may have been removed by a concurrent process.
+				}
+			}
+		}
+	}
+
+	/**
+	 * Purge old log files
+	 *
+	 * @param int $days Number of days to retain.
+	 * @return int Number of files deleted.
+	 */
+	private function purge_old_logs( int $days ): int {
+		$logs_dir = $this->get_backupridge_dir() . '/logs';
+		if ( ! \is_dir( $logs_dir ) ) {
+			return 0;
+		}
+
+		$log_manager = new LogManager( $logs_dir );
+		return $log_manager->purge_old_logs( $days );
+	}
+}
