@@ -356,4 +356,14 @@ class ZipArchiveHandler implements ArchiveHandlerInterface {
 			);
 		}
 	}
+
+	/**
+	 * Count entries in a finished archive part, read-only.
+	 *
+	 * @param string $part_path Path to a finished (closed) archive part.
+	 * @return int Entry count, or -1 if it could not be determined.
+	 */
+	public function count_entries( string $part_path ): int {
+		return ZipEntryCounter::count( $part_path );
+	}
 }

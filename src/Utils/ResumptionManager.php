@@ -335,15 +335,6 @@ class ResumptionManager {
 			[ $job_id, $this->resumption_count ]
 		);
 
-		// Safety net: schedule a second event at 60s so when WP-Cron runs only periodically
-		// (e.g. system cron every minute), we still have an event due. The first run rejects
-		// the duplicate as stale; no double execution.
-		\wp_schedule_single_event(
-			\time() + 60,
-			'backupridge_backup_resume',
-			[ $job_id, $this->resumption_count ]
-		);
-
 		if ( \function_exists( 'backupridge_debug_log' ) ) {
 			$next      = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $this->resumption_count ] );
 			$count_job = 0;
@@ -401,7 +392,29 @@ class ResumptionManager {
 		}
 
 		// Step 7: Non-blocking self-call (CORE-F-034).
-		$this->issue_self_call( $job_id );
+		$self_call_dispatched = $this->issue_self_call( $job_id );
+
+		// Safety-net fallback event at +60s, only when the self-call did not even dispatch
+		// (DNS/connection failure) — i.e. only when we have concrete reason to believe the
+		// immediate event above might not run. When the self-call dispatches successfully,
+		// scheduling this unconditionally used to race a slow-but-alive worker: the worker
+		// can legitimately still be mid-slice (e.g. inside a multi-minute ZipArchive::close()
+		// on a slow host) 60s later, and job['resumption_count'] does not advance until the
+		// worker itself finishes and calls schedule_resumption() again — so this event was
+		// still accepted as "current" and ran a genuine second worker on the same job
+		// (#403 sub-problem 3). WP-Cron running only periodically (e.g. external system cron
+		// every minute) is exactly the scenario a failed self-call needs this net for; a
+		// dispatched self-call does not.
+		if ( ! $self_call_dispatched ) {
+			\wp_schedule_single_event(
+				\time() + 60,
+				'backupridge_backup_resume',
+				[ $job_id, $this->resumption_count ]
+			);
+			if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+				\spawn_cron();
+			}
+		}
 
 		// Step 7: Terminate.
 		throw new ResumptionRequiredException( 'Resumption scheduled.' );
@@ -413,9 +426,11 @@ class ResumptionManager {
 	 * Tries primary URL then 127.0.0.1 fallback when loopback blocks the site URL.
 	 *
 	 * @param string $job_id Job ID.
-	 * @return void
+	 * @return bool True if the request dispatched without an immediate WP_Error (DNS/
+	 *              connection failure). Does not mean the worker finished or even started —
+	 *              only that the non-blocking POST left without erroring at dispatch time.
 	 */
-	private function issue_self_call( string $job_id ): void {
+	private function issue_self_call( string $job_id ): bool {
 		$primary_url  = self::build_resume_url( $job_id, $this->resumption_count, false );
 		$fallback_url = self::build_resume_url( $job_id, $this->resumption_count, true );
 
@@ -458,10 +473,16 @@ class ResumptionManager {
 				);
 				( $this->job_logger )( $job_id, 'warning', $msg );
 			}
-		} elseif ( $this->self_call_failures > 0 ) {
+
+			return false;
+		}
+
+		if ( $this->self_call_failures > 0 ) {
 			$this->self_call_failures = 0;
 			\delete_transient( 'backupridge_self_call_failures' );
 		}
+
+		return true;
 	}
 
 	/**

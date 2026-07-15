@@ -292,6 +292,22 @@
       });
     }
 
+    // Support Bundle: copy to clipboard
+    const bundleCopyBtn = document.getElementById('backupridge-support-bundle-copy-btn');
+    if (bundleCopyBtn) {
+      bundleCopyBtn.addEventListener('click', function() {
+        backupridgeAdmin.Logs.handleCopySupportBundle(bundleCopyBtn);
+      });
+    }
+
+    // Support Bundle: download as .txt
+    const bundleDownloadBtn = document.getElementById('backupridge-support-bundle-download-btn');
+    if (bundleDownloadBtn) {
+      bundleDownloadBtn.addEventListener('click', function() {
+        backupridgeAdmin.Logs.handleDownloadSupportBundle();
+      });
+    }
+
     // Log file row clicks (delegated)
     const tbody = document.getElementById('backupridge-log-files-tbody');
     if (tbody) {
@@ -737,6 +753,40 @@
       logEntriesDiv.style.display = 'block';
       logEntriesDiv.style.visibility = 'visible';
     }
+  };
+
+  /**
+   * Copy the Support Bundle (diagnostics report) to the clipboard.
+   */
+  backupridgeAdmin.Logs.handleCopySupportBundle = function(copyBtn) {
+    if (typeof window.backupridgeAdmin === 'undefined' || !window.backupridgeAdmin.Core || typeof window.backupridgeAdmin.Core.ajax !== 'function') {
+      return;
+    }
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      return;
+    }
+    window.backupridgeAdmin.Core.ajax('backupridge_get_support_bundle', {}, function(res) {
+      if (res.success && res.data && typeof res.data.bundle === 'string') {
+        navigator.clipboard.writeText(res.data.bundle).then(function() {
+          if (window.backupridgeAdmin.Toast && typeof window.backupridgeAdmin.Toast.show === 'function') {
+            window.backupridgeAdmin.Toast.show('success', backupridgeAdmin.Logs.i18n('bundleCopied', 'Support bundle copied to clipboard.'));
+          }
+        });
+        return;
+      }
+      var err = res.data && res.data.message ? res.data.message : backupridgeAdmin.Logs.i18n('error', 'An error occurred.');
+      if (window.backupridgeAdmin.Toast && typeof window.backupridgeAdmin.Toast.show === 'function') {
+        window.backupridgeAdmin.Toast.show('error', err);
+      }
+    });
+  };
+
+  /**
+   * Download the Support Bundle (diagnostics report) as a .txt file.
+   */
+  backupridgeAdmin.Logs.handleDownloadSupportBundle = function() {
+    const url = backupridgeAdmin.ajaxUrl + '?action=backupridge_get_support_bundle&download=1&security=' + encodeURIComponent(backupridgeAdmin.nonce);
+    window.location.href = url;
   };
 
   /**

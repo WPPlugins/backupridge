@@ -29,6 +29,22 @@ defined( 'ABSPATH' ) || exit;
 		<div class="backupridge-logs-layout">
 			<!-- Left Column: Log File List -->
 			<div class="backupridge-logs-sidebar">
+				<div class="backupridge-card">
+					<h2 class="backupridge-card__title"><?php esc_html_e( 'Support Bundle', 'backupridge' ); ?></h2>
+					<p class="backupridge-card__description">
+						<?php esc_html_e( 'Copy or download a diagnostics report (environment, host capabilities, cron status, redacted settings) to attach to a support ticket.', 'backupridge' ); ?>
+					</p>
+					<div class="backupridge-support-bundle-actions">
+						<button type="button" id="backupridge-support-bundle-copy-btn" class="backupridge-btn backupridge-btn--sm">
+							<span class="dashicons dashicons-clipboard" aria-hidden="true"></span>
+							<?php esc_html_e( 'Copy', 'backupridge' ); ?>
+						</button>
+						<button type="button" id="backupridge-support-bundle-download-btn" class="backupridge-btn backupridge-btn--sm">
+							<span class="dashicons dashicons-download" aria-hidden="true"></span>
+							<?php esc_html_e( 'Download', 'backupridge' ); ?>
+						</button>
+					</div>
+				</div>
 				<div class="backupridge-card backupridge-card--scrollable">
 					<h2 class="backupridge-card__title"><?php esc_html_e( 'Log Files', 'backupridge' ); ?></h2>
 

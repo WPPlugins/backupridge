@@ -697,6 +697,17 @@ class Scheduler {
 				continue;
 			}
 
+			// A worker mid- add_file()/close() on a large archive part has no heartbeat call
+			// (#403 sub-problem 2: ZipArchiveHandler never calls record_activity()), so the
+			// lock/job-updated_at heartbeat can look stale for minutes while it is genuinely
+			// alive. Treat recent writes anywhere in the job's own temp dir (archive parts,
+			// .building files, DB dump) as an external activity signal — zero cost in the
+			// worker's hot path since it only reads filesystem timestamps the worker already
+			// touches by writing.
+			if ( $this->archive_temp_dir_recently_written( (string) ( $job['temp_dir'] ?? '' ), $watchdog_window ) ) {
+				continue;
+			}
+
 			$time_since_update = \time() - (int) ( $job['updated_at'] ?? 0 );
 			if ( $time_since_update < $min_idle_sec ) {
 				continue;
@@ -709,81 +720,97 @@ class Scheduler {
 				continue;
 			}
 
-			$retry_key          = 'backupridge_watchdog_retry_' . $job_id;
-			$first_retry_key    = 'backupridge_watchdog_first_retry_' . $job_id;
-			$first_retry_fp_key = 'backupridge_watchdog_first_retry_fingerprint_' . $job_id;
-			$retry_count        = (int) \get_transient( $retry_key );
-
-			if ( $retry_count >= self::WATCHDOG_MAX_RETRIES ) {
-				$first_retry_at       = \get_transient( $first_retry_key );
-				$first_retry_fp       = \get_transient( $first_retry_fp_key );
-				$job_updated          = (int) ( $job['updated_at'] ?? 0 );
-				$updated_advanced     = ( '' !== $first_retry_at && \is_numeric( $first_retry_at ) && $job_updated > (int) $first_retry_at );
-				$current_fp           = ProgressFingerprint::get( $job_id );
-				$fingerprint_advanced = ( \is_string( $first_retry_fp ) && $current_fp !== $first_retry_fp );
-				$progress_made        = $updated_advanced || $fingerprint_advanced;
-				if ( $progress_made ) {
-					\delete_transient( $retry_key );
-					\delete_transient( $first_retry_key );
-					\delete_transient( $first_retry_fp_key );
-					\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
-					\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $rc ] );
-					if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
-						\spawn_cron();
-					}
-					$log_manager->log(
-						$job_id,
-						'info',
-						\__( 'Watchdog: progress detected; retry count reset.', 'backupridge' )
-					);
-					continue;
-				}
-				$message = \__( 'Process terminated or timed out (watchdog).', 'backupridge' );
-				$this->task_manager->transition_status( $job_id, 'failed', $message );
-				$lock_manager->clear_abort_flag( $job_id );
-				$lock_manager->release( $job_id );
-				// Job is now `failed`; agree with the failure-summary line below
-				// (and with `transition_status('failed', ...)`) at ERROR level.
-				$log_manager->log( $job_id, LogManager::LEVEL_ERROR, $message );
-				$snapshot = \get_option( 'backupridge_status_' . $job_id, [] );
-				StatusManager::log_failure_summary_from_snapshot( $log_manager, $job_id, $message, \is_array( $snapshot ) ? $snapshot : [] );
-				\delete_transient( $retry_key );
-				\delete_transient( $first_retry_key );
-				\delete_transient( $first_retry_fp_key );
+			// Serialize the retry-decision + dispatch below across concurrent run_watchdog()
+			// invocations for this job (e.g. a WP-Cron tick overlapping an AJAX status-poll
+			// trigger, both calling run_watchdog() around the same time). Without this, both
+			// invocations can read the same "no pending event" state before either dispatches,
+			// and both then dispatch — a retry storm (#403 sub-problem 1: 4-5 dispatches
+			// observed within 5-90s in production logs). A miss here just means this job is
+			// picked up on the very next watchdog tick, not skipped.
+			$watchdog_dispatch_key = $job_id . '-watchdog-dispatch';
+			if ( ! $lock_manager->acquire( $watchdog_dispatch_key, $watchdog_window ) ) {
 				continue;
 			}
 
-			if ( 0 === $retry_count ) {
-				\set_transient( $first_retry_key, (string) ( $job['updated_at'] ?? \time() ), 600 );
-				\set_transient( $first_retry_fp_key, ProgressFingerprint::get( $job_id ), 600 );
-			}
-			\set_transient( $retry_key, (string) ( $retry_count + 1 ), 600 );
-			\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
-			if ( \function_exists( 'backupridge_debug_log' ) ) {
-				$after_clear = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
-				\backupridge_debug_log(
+			try {
+				$retry_key          = 'backupridge_watchdog_retry_' . $job_id;
+				$first_retry_key    = 'backupridge_watchdog_first_retry_' . $job_id;
+				$first_retry_fp_key = 'backupridge_watchdog_first_retry_fingerprint_' . $job_id;
+				$retry_count        = (int) \get_transient( $retry_key );
+
+				if ( $retry_count >= self::WATCHDOG_MAX_RETRIES ) {
+					$first_retry_at       = \get_transient( $first_retry_key );
+					$first_retry_fp       = \get_transient( $first_retry_fp_key );
+					$job_updated          = (int) ( $job['updated_at'] ?? 0 );
+					$updated_advanced     = ( '' !== $first_retry_at && \is_numeric( $first_retry_at ) && $job_updated > (int) $first_retry_at );
+					$current_fp           = ProgressFingerprint::get( $job_id );
+					$fingerprint_advanced = ( \is_string( $first_retry_fp ) && $current_fp !== $first_retry_fp );
+					$progress_made        = $updated_advanced || $fingerprint_advanced;
+					if ( $progress_made ) {
+						\delete_transient( $retry_key );
+						\delete_transient( $first_retry_key );
+						\delete_transient( $first_retry_fp_key );
+						\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
+						\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $rc ] );
+						if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+							\spawn_cron();
+						}
+						$log_manager->log(
+							$job_id,
+							'info',
+							\__( 'Watchdog: progress detected; retry count reset.', 'backupridge' )
+						);
+						continue;
+					}
+					$message = \__( 'Process terminated or timed out (watchdog).', 'backupridge' );
+					$this->task_manager->transition_status( $job_id, 'failed', $message );
+					$lock_manager->clear_abort_flag( $job_id );
+					$lock_manager->release( $job_id );
+					// Job is now `failed`; agree with the failure-summary line below
+					// (and with `transition_status('failed', ...)`) at ERROR level.
+					$log_manager->log( $job_id, LogManager::LEVEL_ERROR, $message );
+					$snapshot = \get_option( 'backupridge_status_' . $job_id, [] );
+					StatusManager::log_failure_summary_from_snapshot( $log_manager, $job_id, $message, \is_array( $snapshot ) ? $snapshot : [] );
+					\delete_transient( $retry_key );
+					\delete_transient( $first_retry_key );
+					\delete_transient( $first_retry_fp_key );
+					continue;
+				}
+
+				if ( 0 === $retry_count ) {
+					\set_transient( $first_retry_key, (string) ( $job['updated_at'] ?? \time() ), 600 );
+					\set_transient( $first_retry_fp_key, ProgressFingerprint::get( $job_id ), 600 );
+				}
+				\set_transient( $retry_key, (string) ( $retry_count + 1 ), 600 );
+				\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					$after_clear = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
+					\backupridge_debug_log(
+						\sprintf(
+							'Scheduler run_watchdog after clear job=%s rc=%d next_scheduled=%s (expect false if clear worked)',
+							$job_id,
+							$rc,
+							$after_clear ? \gmdate( 'Y-m-d H:i:s', $after_clear ) . ' UTC' : 'false'
+						)
+					);
+				}
+				\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $rc ] );
+				if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+					\spawn_cron();
+				}
+				$log_manager->log(
+					$job_id,
+					'info',
 					\sprintf(
-						'Scheduler run_watchdog after clear job=%s rc=%d next_scheduled=%s (expect false if clear worked)',
-						$job_id,
-						$rc,
-						$after_clear ? \gmdate( 'Y-m-d H:i:s', $after_clear ) . ' UTC' : 'false'
+						/* translators: 1: retry number, 2: max retries */
+						\__( 'Watchdog: rescheduling resumption (attempt %1$d of %2$d; self-call or cron may have failed).', 'backupridge' ),
+						$retry_count + 1,
+						self::WATCHDOG_MAX_RETRIES
 					)
 				);
+			} finally {
+				$lock_manager->release( $watchdog_dispatch_key );
 			}
-			\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $rc ] );
-			if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
-				\spawn_cron();
-			}
-			$log_manager->log(
-				$job_id,
-				'info',
-				\sprintf(
-					/* translators: 1: retry number, 2: max retries */
-					\__( 'Watchdog: rescheduling resumption (attempt %1$d of %2$d; self-call or cron may have failed).', 'backupridge' ),
-					$retry_count + 1,
-					self::WATCHDOG_MAX_RETRIES
-				)
-			);
 		}
 
 		$jqm = \BackupRidge\Core\Plugin::get_job_queue_manager();
@@ -821,6 +848,48 @@ class Scheduler {
 		$grace = (int) \apply_filters( 'backupridge_watchdog_finalize_grace', $grace, $job_id );
 
 		return \max( 0, $grace );
+	}
+
+	/**
+	 * Whether any file in the job's own temp directory was written within the window.
+	 *
+	 * Substitutes for a heartbeat during long, blocking archive operations
+	 * (ZipArchive::add_file()/close() on a large part has no progress callback and can run
+	 * for minutes on a slow host with no other activity signal). The temp directory is
+	 * unique per job (suffixed with part of the job ID), so any recent mtime there — an
+	 * archive part, a `.building` file, the DB dump — proves a worker is actively writing,
+	 * without adding any cost to the worker's hot path (#403).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $temp_dir Job's temp directory (job['temp_dir']; may be empty pre-init).
+	 * @param int    $window   Seconds within which a file mtime counts as recent activity.
+	 * @return bool True if a file in $temp_dir was modified within the window.
+	 */
+	private function archive_temp_dir_recently_written( string $temp_dir, int $window ): bool {
+		if ( '' === $temp_dir || ! \is_dir( $temp_dir ) ) {
+			return false;
+		}
+
+		$entries = @\scandir( $temp_dir );
+		if ( false === $entries ) {
+			return false;
+		}
+
+		$now = \time();
+		foreach ( $entries as $entry ) {
+			if ( '.' === $entry || '..' === $entry ) {
+				continue;
+			}
+			$path = $temp_dir . '/' . $entry;
+			\clearstatcache( true, $path );
+			$mtime = @\filemtime( $path );
+			if ( false !== $mtime && ( $now - $mtime ) < $window ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -986,6 +1055,11 @@ class Scheduler {
 	 *
 	 * Applies global retention_count only to jobs without a schedule_id.
 	 *
+	 * `type => 'import'` jobs (adopted via "scan for unregistered backups" or the restore
+	 * upload UI, #429) are excluded from the pool entirely: adopting a pre-existing archive
+	 * is presented to the user as a purely additive, read-only operation, so it must never
+	 * itself trigger deletion of the site's real backups by pushing them past retention_count.
+	 *
 	 *
 	 * @return void
 	 */
@@ -999,6 +1073,10 @@ class Scheduler {
 			function ( $j ) {
 				$s = $j['status'] ?? '';
 				if ( 'complete' !== $s && 'complete_with_warnings' !== $s ) {
+					return false;
+				}
+				// Adopted/imported backups never count toward or against retention_count (#429).
+				if ( 'import' === ( $j['type'] ?? '' ) ) {
 					return false;
 				}
 				$sid = $j['schedule_id'] ?? null;
@@ -1015,6 +1093,20 @@ class Scheduler {
 		// Baseline jobs a surviving incremental still depends on must never be pruned here,
 		// even when they're among the oldest — pruning them makes the dependent unrestorable (#328).
 		$protected_stems = array_fill_keys( $this->task_manager->get_protected_baseline_stems(), true );
+
+		// Nor may the newest backup that actually has files in it — a db-only schedule must
+		// never evict the only full-site backup able to restore the site (#419).
+		$newest_full_stem = TaskManager::find_newest_full_backup_stem( $completed );
+		if ( null !== $newest_full_stem ) {
+			$protected_stems[ $newest_full_stem ] = true;
+		}
+
+		// Nor may a backup the user has explicitly pinned as "keep forever" (#421). Same
+		// semantics as the baseline/full-backup protections above: pinned stems may cause the
+		// policy to retain more than retention_count, never less.
+		foreach ( PinManager::get_pinned_stems() as $pinned_stem ) {
+			$protected_stems[ $pinned_stem ] = true;
+		}
 
 		$completed_count = \count( $completed );
 		$to_delete       = \max( 0, $completed_count - $retention_count );
@@ -1074,8 +1166,19 @@ class Scheduler {
 			fn( $a, $b ) => ( $a['created_at'] ?? 0 ) <=> ( $b['created_at'] ?? 0 )
 		);
 
-		// See cleanup_old_backups() — never prune a baseline a surviving incremental needs (#328).
+		// See cleanup_old_backups() — never prune a baseline a surviving incremental needs (#328),
+		// nor the newest full-site backup in this schedule's own pool (#419), nor a backup the
+		// user has explicitly pinned as "keep forever" (#421).
 		$protected_stems = array_fill_keys( $this->task_manager->get_protected_baseline_stems(), true );
+
+		$newest_full_stem = TaskManager::find_newest_full_backup_stem( $completed );
+		if ( null !== $newest_full_stem ) {
+			$protected_stems[ $newest_full_stem ] = true;
+		}
+
+		foreach ( PinManager::get_pinned_stems() as $pinned_stem ) {
+			$protected_stems[ $pinned_stem ] = true;
+		}
 
 		$to_delete = \max( 0, \count( $completed ) - $retention_count );
 		for ( $i = 0; $i < $to_delete; $i++ ) {
@@ -1788,6 +1891,15 @@ class Scheduler {
 	 *
 	 * Removes the job record so the backup history table no longer shows this entry.
 	 *
+	 * Remote archive copies are deleted BEFORE the job record (#409 item 4): once the job
+	 * record is gone, its stem disappears from
+	 * {@see \BackupRidge\Storage\StorageManager::get_complete_job_run_map()} forever, and any
+	 * surviving remote archive for that stem becomes an unprunable orphan —
+	 * {@see \BackupRidge\Storage\StorageManager::enforce_retention()} would skip it (never
+	 * counted, never deleted) on every future retention pass. Deleting remote first means the
+	 * stem never has to outlive its last local trace. This ordering applies equally to
+	 * {@see purge_old_failed_jobs()}, which also calls this method.
+	 *
 	 * @param array<string, mixed> $job Job array.
 	 * @return void
 	 */
@@ -1796,6 +1908,8 @@ class Scheduler {
 		if ( empty( $job_id ) ) {
 			return;
 		}
+
+		$this->delete_remote_archives_before_job_record_removed( $job );
 
 		// Remove the job record first. If the database layer fails, do not delete archive files
 		// (avoids orphaned UI entries or missing files when delete_option silently fails).
@@ -1833,6 +1947,45 @@ class Scheduler {
 		$this->delete_job_log( $job );
 
 		$this->delete_job_temp_dir( $job );
+	}
+
+	/**
+	 * Delete a job's remote archive copies before its local job record is removed (#409 item 4).
+	 *
+	 * Best-effort and non-fatal: a failure here (unreachable provider, StorageManager
+	 * unavailable) must never block deletion of the local job record, log, or temp dir — it is
+	 * only logged for diagnostics.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array<string, mixed> $job Job array (uses 'backup_name_stem'/'backup_name' and 'remote_destinations').
+	 * @return void
+	 */
+	private function delete_remote_archives_before_job_record_removed( array $job ): void {
+		$stem = (string) ( $job['backup_name_stem'] ?? $job['backup_name'] ?? '' );
+		if ( '' === $stem ) {
+			return;
+		}
+		$destinations = $job['remote_destinations'] ?? [];
+		if ( ! is_array( $destinations ) || empty( $destinations ) ) {
+			return;
+		}
+
+		try {
+			$storage_manager = $this->engine->get_storage_manager();
+			$storage_manager->delete_remote_archives_for_stem( $stem, $destinations );
+		} catch ( \Throwable $e ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log(
+					\sprintf(
+						'Retention cleanup: remote archive deletion failed for job %s (stem %s): %s',
+						(string) ( $job['id'] ?? '' ),
+						$stem,
+						$e->getMessage()
+					)
+				);
+			}
+		}
 	}
 
 	/**

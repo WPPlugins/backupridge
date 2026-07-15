@@ -186,6 +186,21 @@ class BackupEngine {
 	}
 
 	/**
+	 * Get the storage manager instance.
+	 *
+	 * Used by {@see \BackupRidge\Core\Scheduler::delete_job_with_files()} (#409 item 4) so
+	 * remote archives can be deleted before the local job record naming them is removed,
+	 * without Scheduler needing its own separately-wired StorageManager instance.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return StorageManager Storage manager instance.
+	 */
+	public function get_storage_manager(): StorageManager {
+		return $this->storage_manager;
+	}
+
+	/**
 	 * Get backup directory path
 	 *
 	 * @since 1.0.0
@@ -799,6 +814,23 @@ class BackupEngine {
 					'archive_total_bytes'   => (int) ( $job['archive_total_bytes'] ?? 0 ),
 				]
 			);
+
+			// Enforce retention now that the job has reached its terminal status. Moved here
+			// from StorageManager::upload_all()'s per-provider loop (#409 items 2/3): running
+			// mid-upload skipped any provider that finished in an earlier resumption segment
+			// (early-exit before housekeeping), and running before the job's final status was
+			// persisted meant cleanup_old_backups() didn't yet count the job that just
+			// finished. Isolated in its own try/catch — a retention failure must never turn a
+			// successfully completed backup into a failed one.
+			try {
+				$this->storage_manager->enforce_retention_for_job( $job );
+				$post_completion_scheduler = \BackupRidge\Core\Plugin::get_scheduler();
+				if ( null !== $post_completion_scheduler ) {
+					$post_completion_scheduler->cleanup_old_backups();
+				}
+			} catch ( \Throwable $e ) {
+				\do_action( 'backupridge_retention_error', $e->getMessage() );
+			}
 
 			// Clear resumption checkpoints so a stale re-execution cannot
 			// skip DB tables or resume an archive that no longer exists.

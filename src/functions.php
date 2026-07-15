@@ -951,18 +951,43 @@ function backupridge_get_storage_host_requirements_docs_url(): string {
 }
 
 /**
+ *
+ * Can be overridden via constant BACKUPRIDGE_SUPPORT_FORUM_URL or filter
+ * backupridge_support_forum_url.
+ *
+ * @since 1.30.0
+ *
+ * @return string WP.org support forum URL.
+ */
+function backupridge_get_support_forum_url(): string {
+	$default = defined( 'BACKUPRIDGE_SUPPORT_FORUM_URL' ) && is_string( constant( 'BACKUPRIDGE_SUPPORT_FORUM_URL' ) )
+		? trim( constant( 'BACKUPRIDGE_SUPPORT_FORUM_URL' ) )
+		: 'https://wordpress.org/support/plugin/backupridge/';
+	return (string) apply_filters( 'backupridge_support_forum_url', $default );
+}
+
+/**
  * Get the support URL (help, contact, or community).
  *
- * Can be overridden via constant BACKUPRIDGE_SUPPORT_URL or filter backupridge_support_url.
+ * forum; licensed installs are routed to the contact form with the license
+ * key + plan deep-linked so tickets can be prioritised at intake (see
+ * backupridge/backupridge-website#94). The license key is only ever appended
+ *
+ * Can be overridden via constant BACKUPRIDGE_SUPPORT_URL or filter
+ * backupridge_support_url, which take precedence over tier routing.
  *
  * @since 1.23.0
  *
  * @return string Support URL.
  */
 function backupridge_get_support_url(): string {
-	$default = defined( 'BACKUPRIDGE_SUPPORT_URL' ) && is_string( constant( 'BACKUPRIDGE_SUPPORT_URL' ) )
-		? trim( constant( 'BACKUPRIDGE_SUPPORT_URL' ) )
-		: 'https://backupridge.com/contact';
+	if ( defined( 'BACKUPRIDGE_SUPPORT_URL' ) && is_string( constant( 'BACKUPRIDGE_SUPPORT_URL' ) ) ) {
+		return (string) apply_filters( 'backupridge_support_url', trim( constant( 'BACKUPRIDGE_SUPPORT_URL' ) ) );
+	}
+
+	$default = backupridge_get_support_forum_url();
+
+
 	return (string) apply_filters( 'backupridge_support_url', $default );
 }
 

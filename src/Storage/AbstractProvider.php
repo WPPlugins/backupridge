@@ -90,10 +90,19 @@ abstract class AbstractProvider {
 	/**
 	 * List files at a remote path.
 	 *
+	 * page-count ceiling) and must throw rather than return an empty array when the request
+	 * itself fails (auth failure, non-2xx response, etc.) — an empty array must mean "the path
+	 * is genuinely empty", never "the request errored". Callers that want a soft failure
+	 * (e.g. connection tests) should catch the exception explicitly; {@see \BackupRidge\Storage\StorageManager::enforce_retention()}
+	 * already does this so a listing failure surfaces via `backupridge_retention_error` instead
+	 * of silently no-op'ing retention (#427).
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $path Remote path to list (empty string for root).
 	 * @return array<int, array<string, mixed>> Array of file info arrays.
+	 *
+	 * @throws \RuntimeException If the listing request fails.
 	 */
 	abstract public function list_files( string $path = '' ): array;
 

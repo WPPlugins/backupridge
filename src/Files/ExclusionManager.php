@@ -30,6 +30,17 @@ class ExclusionManager {
 	private array $patterns = [];
 
 	/**
+	 * Subset of $patterns that are built-in (not user-supplied custom patterns), after the
+	 * backupridge_exclusion_patterns filter runs — so it stays consistent with whatever a
+	 * filter actually left enforced. Used to attribute excluded-file counts specifically to
+	 * plugin-shipped defaults (#404), since those are the ones a user did not choose and can
+	 * otherwise look like unexplained data loss.
+	 *
+	 * @var string[]
+	 */
+	private array $builtin_patterns = [];
+
+	/**
 	 * Maximum file size in bytes for exclusion (0 = disabled)
 	 *
 	 * @var int
@@ -54,13 +65,18 @@ class ExclusionManager {
 		$settings               = ! empty( $override_settings ) ? $override_settings : $settings_manager->get_all();
 
 		$this->load_builtin_patterns();
-		$custom_patterns = $settings['custom_exclusion_patterns'] ?? [];
+		$builtin_patterns = $this->patterns;
+		$custom_patterns  = $settings['custom_exclusion_patterns'] ?? [];
 		// Ensure custom_patterns is an array (default may be empty string).
 		if ( ! is_array( $custom_patterns ) ) {
 			$custom_patterns = [];
 		}
 		$this->load_custom_patterns( $custom_patterns );
 		$this->patterns = apply_filters( 'backupridge_exclusion_patterns', $this->patterns );
+		// Re-derive from the filtered list so a filter that removes/replaces a built-in
+		// pattern is reflected here too (never claims a pattern is "built-in" if a filter
+		// took it out of actual enforcement).
+		$this->builtin_patterns = array_values( array_intersect( $builtin_patterns, $this->patterns ) );
 
 		$max_mb                    = (int) ( $settings['exclude_files_larger_than_mb'] ?? 0 );
 		$this->max_file_size_bytes = $max_mb > 0 ? $max_mb * 1024 * 1024 : 0;
@@ -103,6 +119,32 @@ class ExclusionManager {
 
 		if ( $this->max_file_size_bytes > 0 && $size > $this->max_file_size_bytes ) {
 			return true;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Check whether a path is excluded specifically by a built-in (plugin-shipped) pattern,
+	 * as opposed to a user's custom exclusion pattern or the size limit.
+	 *
+	 * Used to attribute excluded-file counts in the backup log to defaults the user did not
+	 * choose (#404) — e.g. a plugin version adding a new built-in exclusion should not look
+	 * like unexplained data loss the way it did for the uploads-webpc exclusion in 1.28.7.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $path Absolute file path.
+	 * @return bool True if a built-in pattern matches this path.
+	 */
+	public function is_excluded_by_builtin( string $path ): bool {
+		$path = wp_normalize_path( $path );
+
+		foreach ( $this->builtin_patterns as $pattern ) {
+			$result = preg_match( $pattern, $path );
+			if ( 1 === $result ) {
+				return true;
+			}
 		}
 
 		return false;

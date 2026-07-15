@@ -104,4 +104,16 @@ interface ArchiveHandlerInterface {
 	 * @return void
 	 */
 	public function reopen_for_resumption( string $base_path, int $part_number ): void;
+
+	/**
+	 * Count entries in a finished archive part, read-only.
+	 *
+	 * Used to verify a finalized archive actually contains what was tracked as added,
+	 * so a concurrent-write or transfer bug produces a loud failure instead of a
+	 * false "completed successfully" over a silently truncated archive.
+	 *
+	 * @param string $part_path Path to a finished (closed) archive part.
+	 * @return int Entry count, or -1 if it could not be determined on this host.
+	 */
+	public function count_entries( string $part_path ): int;
 }

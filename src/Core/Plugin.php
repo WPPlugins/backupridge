@@ -251,6 +251,20 @@ class Plugin {
 			\wp_schedule_event( \time(), 'daily', 'backupridge_cleanup_upload_parts' );
 		}
 
+		// Abort any live multipart upload before a job's upload_state option is deleted (#428).
+		\add_action( 'backupridge_job_upload_state_deleting', [ $this, 'run_abort_job_upload_state' ] );
+
+		// Reap upload_state options left behind by abandoned/orphaned jobs (backupridge_cleanup
+		// already fires daily via Scheduler::health_check()) (#428).
+		\add_action( 'backupridge_cleanup', [ $this, 'run_reap_abandoned_uploads' ] );
+
+		// Cron fallback for remote retention enforcement (#409 item 2). The primary trigger is
+		// BackupEngine::execute() calling StorageManager::enforce_retention_for_job() once a job
+		// completes; this daily catch-all covers a run that never reached that point cleanly
+		// (crashed, killed mid-job, etc.) so a configured destination is never left unpruned
+		// indefinitely.
+		\add_action( 'backupridge_cleanup', [ $this, 'run_enforce_remote_retention' ] );
+
 		if ( wp_doing_ajax() ) {
 			// Initialize global dependencies for AjaxHandler.
 			$task_manager     = new \BackupRidge\Core\TaskManager();
@@ -316,6 +330,14 @@ class Plugin {
 			) )->register_hooks();
 
 			( new \BackupRidge\Admin\CronAjaxHandler(
+				$task_manager,
+				$log_manager,
+				$lock_manager,
+				$settings_manager,
+				self::get_job_queue_manager()
+			) )->register_hooks();
+
+			( new \BackupRidge\Admin\SupportAjaxHandler(
 				$task_manager,
 				$log_manager,
 				$lock_manager,
@@ -778,6 +800,57 @@ class Plugin {
 		}
 		$handler = new ChunkedUploadHandler( $backupridge_dir );
 		$handler->cleanup_orphaned_part_files( 24 * 3600 );
+	}
+
+	/**
+	 * Abort any live multipart upload recorded in a job's upload_state before TaskManager
+	 * deletes the option (callback for backupridge_job_upload_state_deleting).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $job_id Job ID whose upload_state is about to be deleted.
+	 * @return void
+	 */
+	public function run_abort_job_upload_state( string $job_id ): void {
+		$manager = $this->create_storage_manager_for_check();
+		if ( $manager ) {
+			$manager->abort_job_upload_state( $job_id );
+		}
+	}
+
+	/**
+	 * Reap upload_state options left behind by jobs with no surviving job record (callback
+	 * for backupridge_cleanup, which already runs daily via Scheduler::health_check()).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function run_reap_abandoned_uploads(): void {
+		$manager = $this->create_storage_manager_for_check();
+		if ( $manager ) {
+			$manager->reap_abandoned_uploads();
+		}
+	}
+
+	/**
+	 * Cron fallback: enforce remote retention across every currently configured storage
+	 * provider (callback for `backupridge_cleanup`, #409 item 2).
+	 *
+	 * The primary enforcement path is BackupEngine::execute() calling
+	 * StorageManager::enforce_retention_for_job() once a job completes. This runs daily as a
+	 * safety net for any run that never reached that point (crash, kill, etc.), so a
+	 * configured destination is never left unpruned indefinitely.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function run_enforce_remote_retention(): void {
+		$manager = $this->create_storage_manager_for_check();
+		if ( $manager ) {
+			$manager->enforce_retention_for_configured_providers();
+		}
 	}
 
 	/**

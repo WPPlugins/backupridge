@@ -291,10 +291,26 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		// Abort any live multipart uploads this provider holds across every job's
+		// upload_state, and strip its keys from each job's state, WHILE credentials are still
+		// available. Capture the config before it is removed below — once gone, an in-flight
+		// upload_id under this provider becomes permanently unabortable (#428). The previous
+		// `delete_option( 'backupridge_upload_state_' . $provider_id )` here was dead code:
+		// upload_state is keyed by job_id, not provider_id, so it never matched anything.
+		$provider_config = $settings['storage_providers'][ $provider_id ];
+		$security        = new Security();
+		$upload_dir      = \wp_upload_dir()['basedir'];
+		$clock           = new \BackupRidge\Utils\SystemClock();
+		$timeout         = new \BackupRidge\Utils\TimeoutManager( $clock );
+		$lock            = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
+		$resumption      = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
+		$status_manager  = new \BackupRidge\Progress\StatusManager( $this->log_manager );
+		$uploader        = new ChunkedUploader( $resumption, $status_manager );
+		$storage_manager = new StorageManager( $uploader, $security );
+		$storage_manager->abort_and_strip_provider_from_all_jobs( $provider_id, $provider_config );
+
 		unset( $settings['storage_providers'][ $provider_id ] );
 		$settings_manager->save( $settings );
-
-		\delete_option( 'backupridge_upload_state_' . $provider_id );
 
 		$this->send_success( [ 'message' => \__( 'Storage provider deleted', 'backupridge' ) ] );
 	}

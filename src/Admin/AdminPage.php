@@ -1050,6 +1050,7 @@ class AdminPage {
 			/* translators: Confirmation before deleting a backup log file from disk. */
 			'logDeleteConfirm' => \__( 'Delete this log file from the server? This cannot be undone.', 'backupridge' ),
 			'logDeleted'       => \__( 'Log file deleted.', 'backupridge' ),
+			'bundleCopied'     => \__( 'Support bundle copied to clipboard.', 'backupridge' ),
 			'backupLogEmpty'   => \__( 'No log lines found for this backup.', 'backupridge' ),
 			'logLoadReloadHint' => \__( 'Reload this page and try again if you were logged out during restore.', 'backupridge' ),
 			'ajaxNotAvailable' => \__( 'AJAX functionality not available.', 'backupridge' ),
@@ -1080,6 +1081,11 @@ class AdminPage {
 			// Common action labels (used in aria-label, titles, and buttons).
 			'edit'             => \__( 'Edit', 'backupridge' ),
 			'delete'           => \__( 'Delete', 'backupridge' ),
+			'pin'              => \__( 'Pin (keep forever)', 'backupridge' ),
+			'unpin'            => \__( 'Unpin', 'backupridge' ),
+			'pinned_badge'     => \__( 'Pinned', 'backupridge' ),
+			'pin_failed_toast' => \__( 'Could not update pin state.', 'backupridge' ),
+			'delete_pinned_confirm' => \__( 'This backup is pinned (kept forever). Delete it anyway?', 'backupridge' ),
 			'download'         => \__( 'Download', 'backupridge' ),
 			'restore'          => \__( 'Restore', 'backupridge' ),
 			'stop'             => \__( 'Stop', 'backupridge' ),

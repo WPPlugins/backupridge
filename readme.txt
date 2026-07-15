@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.29.0
+Stable tag: 1.29.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -110,6 +110,17 @@ Yes. BackupRidge creates an `.htaccess` file and an `index.php` file in the back
 
 Deleting BackupRidge from Plugins → Installed Plugins removes its settings, scheduled cron events, and its backup storage directory (`wp-content/uploads/backupridge`), including any backup archives stored there. If you want to keep your backups, move or download them to another location, or switch to a remote storage destination, before deleting the plugin. Simply deactivating the plugin (without deleting it) leaves all settings and stored backups untouched.
 
+== Support ==
+
+**Standard users:** please use the [WordPress support forum](https://WordPress/support/plugin/backupridge/) for questions, bug reports, and feature requests.
+
+**Advanced users** get a priority support channel: use the **Support** link in the plugin footer (Dashboard, Settings, Log Viewer, etc.) or go directly to [backupridge.com/contact](https://backupridge.com/contact). When your license is active, the in-plugin link automatically carries your license key and plan so your ticket is prioritised at intake.
+
+Whichever channel you use, attaching diagnostics up front avoids back-and-forth over "what PHP version / what host / is cron working?":
+
+* **Log Viewer** (BackupRidge → Logs) — copy or download the log for a specific backup job as plain text.
+* **Support Bundle** (also in the Log Viewer) — a one-click report combining your host environment, host capabilities, WP-Cron status, and a redacted summary of your settings. Copy it to your clipboard or download it as a `.txt` file and attach it to your ticket.
+
 == Screenshots ==
 
 1. Dashboard — backup status, history, and quick actions.
@@ -197,6 +208,23 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.29.1 =
+**Reliability update: safer backup completion checks, retention fixes, and a new pin-to-keep option.**
+
+* New: Pin a backup to exclude it from automatic retention cleanup, so it stays in place even as older backups are cleaned up.
+* New: One-click Support Bundle — export a diagnostics bundle (settings, logs, environment info) to share when contacting support.
+* New: Support links now route Standard users to the wordpress support forum and licensed users to direct support, based on your plan.
+* Fix: Backups now verify the completed archive's file count before marking the job successful, so an incomplete archive is caught immediately.
+* Fix: Hardened the backup watchdog against starting a duplicate continuation of a job that was still running, on hosts with slow or irregular cron timing.
+* Fix: Backup lock handling now checks whether the process holding the lock is still alive, rather than elapsed time alone, on hosts under heavy load.
+* Fix: Retention cleanup no longer removes the newest full-site backup when the most recent run was a database-only backup.
+* Fix: Retention cleanup now correctly removes old backups from remote storage destinations in configurations where it previously left extra backups — and extra storage usage — behind.
+* Fix: Local and remote copies of the same backup are now retained consistently.
+* Fix: Backups added via import or re-attach are now retained in the correct order.
+* Fix: Cloud storage file listings are now paginated and correctly distinguish an empty folder from a listing error.
+* Fix: Interrupted multipart cloud uploads are now cleaned up automatically instead of leaving incomplete fragments in remote storage.
+* Change: The backup log now records built-in exclusion counts and plugin/WordPress/PHP versions, to make diagnosing issues easier.
 
 = 1.29.0 =
 **Major update: redesigned incremental backups, Advanced push migration & staging, safer restores, and license/security hardening.**

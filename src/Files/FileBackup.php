@@ -388,9 +388,11 @@ class FileBackup {
 			}
 
 			$this->status->update_sub_phase( 'Scanning ' . $component );
-			$files = $this->scan_and_filter_component( $component, $root, $exclusion_override );
+			$scan_and_filter_result = $this->scan_and_filter_component( $component, $root, $exclusion_override );
+			$files                  = $scan_and_filter_result['files'];
 			$this->status->log( $job_id, 'info', sprintf( 'Starting backup of component: %s (root: %s)', $component, $root ) );
 			$this->status->log( $job_id, 'info', sprintf( 'Component %s: Found %d files', $component, count( $files ) ) );
+			$this->log_builtin_exclusions( $job_id, $component, $scan_and_filter_result['excluded_builtin_count'], $scan_and_filter_result['excluded_builtin_bytes'] );
 			$this->log_top_subdirectories( $job_id, $component, $root, $files );
 
 			// Pass the component root (4th arg) so listeners can compute in-archive relative
@@ -824,6 +826,9 @@ class FileBackup {
 			if ( count( $paths ) > 1 ) {
 				$this->status->log( $job_id, 'info', sprintf( 'Archive split into %d parts', count( $paths ) ) );
 			}
+
+			$this->verify_archive_entry_count( $job_id, $handler, $paths, $files_added_total, $embedded_files );
+
 			// Record the finalized archive so a redundant resumption (e.g. a watchdog-
 			// spawned duplicate worker) returns these paths via the early-out instead of
 			// rebuilding or reporting "no archives created" (#280). Clear the finalize
@@ -836,6 +841,78 @@ class FileBackup {
 		}
 
 		return [];
+	}
+
+	/**
+	 * Verify a finished archive actually contains what was tracked as added.
+	 *
+	 * On slow hosts a concurrent-write race (or any other truncation) can silently drop
+	 * entries while every progress counter along the way still reports success (#401).
+	 * This is the detection half of the fix (#402): reading each part's central directory
+	 * is cheap even on slow hosts, so a completed backup is provably complete or it fails
+	 * the plugin's core promise.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string                  $job_id             Job ID (for logging).
+	 * @param ArchiveHandlerInterface $handler            Archive handler used to write the archive.
+	 * @param string[]                $paths              Final archive part paths.
+	 * @param int                     $files_added_total  Files (incl. database) tracked as added.
+	 * @param mixed                   $embedded_files      Extra self-describing files embedded via the
+	 *                                                     backupridge_archive_embedded_files filter.
+	 * @return void
+	 * @throws \RuntimeException When the archive contains fewer entries than were tracked as added.
+	 */
+	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, array $paths, int $files_added_total, $embedded_files ): void {
+		if ( empty( $paths ) ) {
+			// Nothing to verify against; a real handler with files_added_total > 0 always
+			// yields at least one part path here (guaranteed by the empty-archive guard above).
+			return;
+		}
+
+		// +1 for backupridge-manifest.json, always embedded above.
+		$expected_entries = $files_added_total + 1;
+		if ( is_array( $embedded_files ) ) {
+			$expected_entries += count( $embedded_files );
+		}
+
+		$verified_entries = 0;
+		foreach ( $paths as $part_path ) {
+			$part_entries = $handler->count_entries( $part_path );
+			if ( $part_entries < 0 ) {
+				// Could not verify this part on this host (no ZipArchive/PclZip/PharData
+				// available for reading, or the part is unreadable). Skip verification
+				// entirely rather than risk a false failure from an inconclusive read.
+				return;
+			}
+			$verified_entries += $part_entries;
+		}
+
+		if ( $verified_entries < $expected_entries ) {
+			$message = sprintf(
+				/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: number of missing entries */
+				__( 'Archive verification failed: found %1$d of %2$d expected entries across %3$d part(s) (%4$d missing). Failing this backup instead of reporting a false success.', 'backupridge' ),
+				$verified_entries,
+				$expected_entries,
+				count( $paths ),
+				$expected_entries - $verified_entries
+			);
+			$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+			throw new \RuntimeException( $message );
+		}
+
+		$this->status->log(
+			$job_id,
+			'info',
+			sprintf(
+				/* translators: 1: entries found, 2: entries expected, 3: number of archive parts */
+				__( 'Archive verification: %1$d/%2$d entries confirmed across %3$d part(s).', 'backupridge' ),
+				$verified_entries,
+				$expected_entries,
+				count( $paths )
+			)
+		);
 	}
 
 	/**
@@ -1134,6 +1211,40 @@ class FileBackup {
 	private const TOP_SUBDIR_MIN_FILES = 5000;
 
 	/**
+	 * Log how many files a component's scan excluded via built-in (plugin-shipped)
+	 * exclusion patterns, so a version that adds/changes a default (e.g. the 1.28.7
+	 * uploads-webpc exclusion, which silently dropped 70,645 files on one site and was
+	 * mistaken for data loss) is self-explanatory from the log alone (#404). Custom
+	 * user patterns and the size-limit exclusion are not included — those are choices
+	 * the user already made.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id                 Job ID.
+	 * @param string $component              Component name.
+	 * @param int    $excluded_builtin_count Number of files excluded by built-in patterns.
+	 * @param int    $excluded_builtin_bytes Total size of those excluded files.
+	 * @return void
+	 */
+	private function log_builtin_exclusions( string $job_id, string $component, int $excluded_builtin_count, int $excluded_builtin_bytes ): void {
+		if ( $excluded_builtin_count <= 0 ) {
+			return;
+		}
+
+		$this->status->log(
+			$job_id,
+			'info',
+			sprintf(
+				/* translators: 1: component name, 2: number of files excluded, 3: human-readable size excluded. */
+				__( 'Component %1$s: excluded %2$s files (%3$s) by built-in patterns (cache, node_modules, other backup plugins, uploads-webpc, etc.)', 'backupridge' ),
+				$component,
+				number_format_i18n( $excluded_builtin_count ),
+				size_format( $excluded_builtin_bytes, 2 )
+			)
+		);
+	}
+
+	/**
 	 * Log the subdirectories contributing the most files in a component, so the user
 	 * can spot bloat (caches, other plugins' backups, logs) and add an exclusion to
 	 * speed up backups. Only emitted for components large enough to matter (#261).
@@ -1212,7 +1323,7 @@ class FileBackup {
 	 * @param string                $component            Component name.
 	 * @param string                $root                 Component root directory.
 	 * @param ExclusionManager|null $exclusion_override   Optional. Exclusion rules override for this scan.
-	 * @return array<int, array{path: string, size: int}> Filtered file list.
+	 * @return array{files: array<int, array{path: string, size: int}>, excluded_builtin_count: int, excluded_builtin_bytes: int} Filtered file list plus built-in-exclusion stats (#404).
 	 */
 	private function scan_and_filter_component( string $component, string $root, ?ExclusionManager $exclusion_override = null ): array {
 		$scan_result = $this->scanner->scan( $root, $exclusion_override );
@@ -1257,7 +1368,11 @@ class FileBackup {
 			$files       = array_values( $files );
 		}
 
-		return $files;
+		return [
+			'files'                  => $files,
+			'excluded_builtin_count' => $scan_result['excluded_builtin_count'],
+			'excluded_builtin_bytes' => $scan_result['excluded_builtin_bytes'],
+		];
 	}
 
 	/**

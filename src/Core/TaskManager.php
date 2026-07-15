@@ -112,6 +112,12 @@ class TaskManager {
 		if ( array_key_exists( 'source_fingerprint', $data ) ) {
 			$job['source_fingerprint'] = $data['source_fingerprint'];
 		}
+		// Callers importing/adopting a pre-existing archive (#429) know its true archive
+		// time (e.g. filemtime()) and must be able to override the default "now", since
+		// retention sorts on created_at and a stale value would misorder the backup.
+		if ( array_key_exists( 'created_at', $data ) ) {
+			$job['created_at'] = $data['created_at'];
+		}
 
 		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
 		\do_action( 'backupridge_backup_started', $job_id, $job );
@@ -157,6 +163,69 @@ class TaskManager {
 		$job['updated_at'] = \time();
 
 		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
+	}
+
+	/**
+	 * Pin a job's backup so it is excluded from every automatic retention path (#421).
+	 *
+	 * Delegates the authoritative state to {@see PinManager} (keyed by archive stem, not job
+	 * ID) and mirrors it onto the job record's `pinned` flag for UI display only.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return array<string, mixed>|null Updated job array, or null if the job or its stem could not be resolved.
+	 */
+	public function pin_job( string $job_id ): ?array {
+		return $this->set_job_pinned( $job_id, true );
+	}
+
+	/**
+	 * Unpin a job's backup so it is again eligible for normal automatic retention (#421).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return array<string, mixed>|null Updated job array, or null if the job or its stem could not be resolved.
+	 */
+	public function unpin_job( string $job_id ): ?array {
+		return $this->set_job_pinned( $job_id, false );
+	}
+
+	/**
+	 * Set the pinned state for a job: updates the authoritative {@see PinManager} stem registry
+	 * and mirrors the flag onto the job record.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @param bool   $pinned True to pin, false to unpin.
+	 * @return array<string, mixed>|null Updated job array, or null if the job or its stem could not be resolved.
+	 */
+	private function set_job_pinned( string $job_id, bool $pinned ): ?array {
+		$job = $this->get_job( $job_id );
+		if ( null === $job ) {
+			return null;
+		}
+
+		$stem = '';
+		if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+			$stem = $job['backup_name_stem'];
+		} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+			$stem = $job['backup_name'];
+		}
+		if ( '' === $stem ) {
+			return null;
+		}
+
+		if ( $pinned ) {
+			PinManager::pin_stem( $stem );
+		} else {
+			PinManager::unpin_stem( $stem );
+		}
+
+		$this->update_job( $job_id, [ 'pinned' => $pinned ] );
+		return $this->get_job( $job_id );
 	}
 
 	/**
@@ -381,6 +450,71 @@ class TaskManager {
 	}
 
 	/**
+	 * Whether a set of backup_components includes at least one file component, as opposed
+	 * to database-only. Mirrors {@see \BackupRidge\Core\BackupEngine::has_file_components()}.
+	 *
+	 * @since 1.29.1
+	 *
+	 * @param array<string, mixed> $components Backup components.
+	 * @return bool
+	 */
+	public static function has_file_components( array $components ): bool {
+		return ! empty( $components['themes'] )
+			|| ! empty( $components['plugins'] )
+			|| ! empty( $components['mu_plugins'] )
+			|| ! empty( $components['uploads'] )
+			|| ! empty( $components['wp_content_other'] )
+			|| ! empty( $components['other'] )
+			|| ! empty( $components['wp_core'] )
+			|| ! empty( $components['core'] );
+	}
+
+	/**
+	 * Stem of the newest job in the given pool whose backup_components include at least one
+	 * file component, or null if the pool has none.
+	 *
+	 * Retention treats every completed backup as interchangeable and evicts purely by age,
+	 * with no notion of what a backup contains (#419): a frequent database-only schedule can
+	 * therefore evict the infrequent full-site backups that are the only thing able to restore
+	 * the site. Callers must exclude this stem from pruning the same way they already exclude
+	 * {@see get_protected_baseline_stems()} — this is a minimum safety net, not full class-aware
+	 * retention (which needs a partitioned pool and per-class counts; see #419 stage 2).
+	 *
+	 * @since 1.29.1
+	 *
+	 * @param array<int, array<string, mixed>> $jobs Completed jobs in the retention pool being pruned.
+	 * @return string|null
+	 */
+	public static function find_newest_full_backup_stem( array $jobs ): ?string {
+		$newest_stem = null;
+		$newest_time = -1;
+		foreach ( $jobs as $job ) {
+			if ( ! is_array( $job ) ) {
+				continue;
+			}
+			$components = is_array( $job['backup_components'] ?? null ) ? $job['backup_components'] : [];
+			if ( ! self::has_file_components( $components ) ) {
+				continue;
+			}
+			$stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$stem = $job['backup_name'];
+			}
+			if ( '' === $stem ) {
+				continue;
+			}
+			$time = (int) ( $job['backup_start_time'] ?? $job['created_at'] ?? 0 );
+			if ( $time > $newest_time ) {
+				$newest_time = $time;
+				$newest_stem = $stem;
+			}
+		}
+		return $newest_stem;
+	}
+
+	/**
 	 * Count surviving (complete) differentials that depend on a baseline job (#343).
 	 *
 	 * Under the differential model a differential's only chain dependency is the baseline it
@@ -510,9 +644,39 @@ class TaskManager {
 	 */
 	public function delete_job( string $job_id ): void {
 		$job = $this->get_job( $job_id );
+
+		/**
+		 * Fires before a job's upload_state option is deleted, so any multipart upload_id it
+		 * still references can be aborted while it is reachable. Once the option below is
+		 * gone, the upload_id can never be recovered and the multipart upload dangles
+		 * (billed, invisible to list_files()) forever (#428).
+		 *
+		 * @since 1.30.0
+		 *
+		 * @param string $job_id Job ID about to be deleted.
+		 */
+		\do_action( 'backupridge_job_upload_state_deleting', $job_id );
+
 		\delete_option( 'backupridge_job_' . $job_id );
 		\delete_option( 'backupridge_checkpoints_' . $job_id );
 		\delete_option( 'backupridge_status_' . $job_id );
+		\delete_option( 'backupridge_upload_state_' . $job_id );
+
+		// Remove from the pinned-backups registry (#421) so a permanently deleted job's stem
+		// does not linger forever in the option. Safe even if remote copies of this stem still
+		// exist: once no job record references the stem, enforce_retention() already treats it
+		// as an untrusted orphan and never touches it regardless of pin state.
+		if ( is_array( $job ) ) {
+			$stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$stem = $job['backup_name'];
+			}
+			if ( '' !== $stem ) {
+				PinManager::unpin_stem( $stem );
+			}
+		}
 
 		// Clear the pending resumption event. Args must match exactly: [ job_id, count ].
 		$rc = is_array( $job ) ? (int) ( $job['resumption_count'] ?? 0 ) : 0;

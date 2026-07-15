@@ -94,6 +94,32 @@ class StatusManager {
 	}
 
 	/**
+	 * Build a plugin/host fingerprint string for the backup log: plugin version, tier
+	 *
+	 * Support/incident investigations otherwise have to infer the version a run executed
+	 * under from side effects (e.g. #401's investigation had to infer ≤1.28.6 vs ≥1.28.7 —
+	 * which decides whether uploads-webpc is excluded and whether the #278-#280 fixes were
+	 * active — purely from scan-count changes). Logged next to the existing Environment
+	 * line so every emailed/support-bundle log is self-describing (#405).
+	 *
+	 * @since 1.0.0
+	 *
+	 */
+	public static function get_plugin_fingerprint_for_log(): string {
+		$version = \defined( 'BACKUPRIDGE_VERSION' ) ? BACKUPRIDGE_VERSION : 'unknown';
+		$tier = 'Free';
+		$wp = \function_exists( 'get_bloginfo' ) ? \get_bloginfo( 'version' ) : 'unknown';
+
+		return \sprintf(
+			'BackupRidge %s (%s), WordPress %s, PHP %s',
+			$version,
+			$tier,
+			$wp,
+			PHP_VERSION
+		);
+	}
+
+	/**
 	 * Initialize for a Job execution
 	 *
 	 * @param array<string, mixed> $job Job array.
@@ -144,6 +170,7 @@ class StatusManager {
 		}
 		$this->persist( true );
 		$this->log_manager->log( $this->job_id, 'info', 'Status tracking initialized.' );
+		$this->log_manager->log( $this->job_id, 'info', self::get_plugin_fingerprint_for_log() );
 		$this->log_manager->log(
 			$this->job_id,
 			'info',

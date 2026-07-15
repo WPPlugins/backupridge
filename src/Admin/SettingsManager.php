@@ -127,6 +127,14 @@ class SettingsManager {
 
 			// Retention settings.
 			'retention_count'         => 3,
+			'retention_mode'          => 'count',
+			'retention_gfs'           => [
+				'last'    => 1,
+				'daily'   => 7,
+				'weekly'  => 4,
+				'monthly' => 6,
+				'yearly'  => 0,
+			],
 			'log_retention_days'      => 30,
 
 			// Notification settings.
@@ -1232,6 +1240,19 @@ class SettingsManager {
 			}
 		}
 
+		// Validate retention_mode: whitelist 'count' | 'gfs'; anything else falls back to 'count'.
+		if ( isset( $input['retention_mode'] ) ) {
+			$mode                        = \sanitize_key( (string) $input['retention_mode'] );
+			$validated['retention_mode'] = \in_array( $mode, [ 'count', 'gfs' ], true ) ? $mode : $defaults['retention_mode'];
+		}
+
+		// Validate retention_gfs: cast each key to int, clamp to bounds, strip unknown keys,
+		// and fill any missing key from defaults (never let a partial/tampered payload
+		// through with unbounded or absent values).
+		if ( isset( $input['retention_gfs'] ) ) {
+			$validated['retention_gfs'] = self::sanitize_retention_gfs( $input['retention_gfs'] );
+		}
+
 		// Cap import upload chunk size by PHP upload_max_filesize / post_max_size (chunked AJAX uploads).
 		if ( isset( $validated['upload_chunk_size_mb'] ) ) {
 			$php_chunk_cap = (int) ( \BackupRidge\Utils\PhpUploadLimits::get_import_chunk_limits()['effective_max_chunk_mb'] ?? 100 );
@@ -1486,5 +1507,64 @@ class SettingsManager {
 		}
 
 		return $clean;
+	}
+
+	/**
+	 * Sanitize the retention_gfs nested array: cast to int, clamp to bounds, strip
+	 * unknown keys, and fill any missing key from defaults.
+	 *
+	 * @param mixed $raw Raw retention_gfs value from input (expected array<string,mixed>).
+	 * @return array<string,int> Sanitized retention_gfs map (last/daily/weekly/monthly/yearly).
+	 */
+	private static function sanitize_retention_gfs( $raw ): array {
+		$defaults_gfs = self::get_defaults()['retention_gfs'];
+
+		if ( ! \is_array( $raw ) ) {
+			return $defaults_gfs;
+		}
+
+		// Key => [ min, max ]. Keys not listed here are stripped from the sanitized output.
+		$bounds = [
+			'last'    => [ 0, 100 ],
+			'daily'   => [ 0, 365 ],
+			'weekly'  => [ 0, 520 ],
+			'monthly' => [ 0, 120 ],
+			'yearly'  => [ 0, 20 ],
+		];
+
+		$clean = [];
+		foreach ( $bounds as $key => $range ) {
+			[ $min, $max ] = $range;
+			$value         = \array_key_exists( $key, $raw ) ? (int) $raw[ $key ] : (int) $defaults_gfs[ $key ];
+			$clean[ $key ] = \max( $min, \min( $max, $value ) );
+		}
+
+		return $clean;
+	}
+
+	/**
+	 *
+	 * is ignored, not an error. Pro build with advanced_retention disabled (e.g. a lapsed
+	 * license): falls back to count mode using the stored retention_count so a policy the
+	 * user can no longer see or edit is never enforced. Pro build with the gate enabled and
+	 * retention_mode = 'gfs': returns the stored GFS spec.
+	 *
+	 * through to the count-mode return below, matching "retention_mode is ignored, not
+	 *
+	 * @return array{mode: string, retention_count?: int, retention_gfs?: array<string,int>} Effective retention policy.
+	 */
+	public static function get_effective_retention_policy(): array {
+		$settings = ( new self() )->get_all();
+		$defaults = self::get_defaults();
+
+		$mode  = isset( $settings['retention_mode'] ) ? (string) $settings['retention_mode'] : $defaults['retention_mode'];
+		$count = isset( $settings['retention_count'] ) ? (int) $settings['retention_count'] : (int) $defaults['retention_count'];
+
+
+
+		return [
+			'mode'            => 'count',
+			'retention_count' => $count,
+		];
 	}
 }

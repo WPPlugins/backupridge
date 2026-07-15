@@ -147,8 +147,15 @@ class ChunkedUploader {
 		if ( $provider instanceof MultipartUploadInterface ) {
 			$upload_id = $upload_state[ $cp_key ]['upload_id'] ?? null;
 			if ( ! $upload_id ) {
-				$upload_id                            = $provider->initiate_multipart_upload( $remote_path );
-				$upload_state[ $cp_key ]['upload_id'] = $upload_id;
+				$upload_id                              = $provider->initiate_multipart_upload( $remote_path );
+				$upload_state[ $cp_key ]['upload_id']   = $upload_id;
+				// Remember which destination and remote path this upload_id belongs to. The cp_key
+				// is a one-way hash of provider_key + remote_path, so anything that later needs to
+				// abort this upload_id from outside this call (TaskManager::delete_job(), the
+				// abandoned-upload reaper, provider-deletion cleanup) cannot recover either value
+				// from the key alone (#428).
+				$upload_state[ $cp_key ]['remote_path']  = $remote_path;
+				$upload_state[ $cp_key ]['provider_key'] = $provider_key;
 				OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $upload_state, false );
 			}
 		}
@@ -223,6 +230,15 @@ class ChunkedUploader {
 				throw new \RuntimeException( "Multipart upload produced zero parts for: {$local_file}" );
 			}
 			if ( ! $provider->complete_multipart_upload( $remote_path, $upload_id, $parts ) ) {
+				// Completion failed after all parts were uploaded; nothing else ever aborts this
+				// upload_id (the caller sees a thrown exception, not a "retry" it can hook into
+				// here), so it would otherwise dangle as a billed, invisible multipart upload (#428).
+				try {
+					$provider->abort_multipart_upload( $remote_path, $upload_id );
+				} catch ( \Throwable $abort_ex ) {
+					// Best-effort: the completion failure below is the primary error to surface.
+					unset( $abort_ex );
+				}
 				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
 				throw new \RuntimeException( "Failed to complete multipart upload for: {$remote_path}" );
 			}

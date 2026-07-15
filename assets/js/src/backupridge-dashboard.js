@@ -1965,6 +1965,11 @@
         actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-stop" data-action="stop" aria-label="' + t('cancel', 'Cancel') + '" title="' + t('cancel', 'Cancel') + '"><span class="dashicons dashicons-no"></span></button>';
       }
       
+      // Pin/unpin toggle (#421) - always available.
+      var pinAction = job.pinned ? 'unpin' : 'pin';
+      var pinLabel = job.pinned ? t('unpin', 'Unpin') : t('pin', 'Pin (keep forever)');
+      actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-pin' + (job.pinned ? ' is-pinned' : '') + '" data-action="' + pinAction + '" aria-label="' + pinLabel + '" aria-pressed="' + (job.pinned ? 'true' : 'false') + '" title="' + pinLabel + '"><span class="dashicons dashicons-sticky"></span></button>';
+
       // Delete button
       actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-delete" data-action="delete" aria-label="' + t('delete', 'Delete') + '" title="' + t('delete', 'Delete') + '"><span class="dashicons dashicons-trash"></span></button>';
       actionsHtml += '</div>';
@@ -1983,10 +1988,15 @@
         }
         rolePill = '<span class="backupridge-badge backupridge-badge--role backupridge-badge--role-' + (isDiff ? 'differential' : 'full') + '"' + roleTitle + '>' + domEscapeHtml(roleLabel) + '</span>';
       }
+      // Pinned badge (#421): visual indicator that this backup is excluded from all
+      // automatic retention/pruning paths.
+      var pinnedBadge = job.pinned
+        ? '<span class="backupridge-badge backupridge-badge--pinned" title="' + domEscapeAttr(t('pin', 'Pin (keep forever)')) + '"><span class="dashicons dashicons-sticky"></span> ' + domEscapeHtml(t('pinned_badge', 'Pinned')) + '</span>'
+        : '';
       var sizeTitleAttr = ptsTitle ? ' title="' + domEscapeAttr(ptsTitle) + '"' : '';
       row.innerHTML =
         '<td><input type="checkbox" class="backupridge-history-row-select" data-job-id="' + job.id + '" aria-label="' + t('select_backup_row', 'Select') + '"></td>' +
-        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + '</div></td>' +
+        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + (pinnedBadge ? ' ' + pinnedBadge : '') + '</div></td>' +
         '<td>' + componentsStr + '</td>' +
         '<td class="backupridge-cell-duration">' + durationStr + '</td>' +
         '<td class="backupridge-cell-size"' + sizeTitleAttr + '>' + sizeStr + '</td>' +
@@ -2053,9 +2063,13 @@
     }
 
     html += '<div class="backupridge-dropdown__separator"></div>';
+    // Pin/unpin (#421, always available).
+    var pinActionMobile = job.pinned ? 'unpin' : 'pin';
+    var pinLabelMobile = job.pinned ? t('unpin', 'Unpin') : t('pin', 'Pin (keep forever)');
+    html += '<button type="button" class="backupridge-dropdown__item backupridge-action-pin' + (job.pinned ? ' is-pinned' : '') + '" data-action="' + pinActionMobile + '" aria-label="' + pinLabelMobile + '" aria-pressed="' + (job.pinned ? 'true' : 'false') + '"><span class="dashicons dashicons-sticky"></span> ' + pinLabelMobile + '</button>';
     // Delete (always available)
     html += '<button type="button" class="backupridge-dropdown__item backupridge-action-delete" data-action="delete" aria-label="' + t('delete', 'Delete') + '"><span class="dashicons dashicons-trash"></span> ' + t('delete', 'Delete') + '</button>';
-    
+
     html += '</div></div>';
     return html;
   };
@@ -2215,6 +2229,8 @@
 
     if (action === 'delete') {
       backupridgeAdmin.Dashboard.showDeleteModal(jobId, row);
+    } else if (action === 'pin' || action === 'unpin') {
+      backupridgeAdmin.Dashboard.handleTogglePin(jobId, action === 'pin', btn);
     } else if (action === 'restore') {
       backupridgeAdmin.Dashboard.showRestoreModal(jobId, row);
     } else if (action === 'view-log') {
@@ -2273,6 +2289,28 @@
     } else if (action === 'download') {
       backupridgeAdmin.Dashboard.downloadBackupPart(jobId, 0);
     }
+  };
+
+  /**
+   * Pin or unpin a backup so it is excluded from every automatic retention/pruning path (#421).
+   *
+   * @param {string} jobId Job ID.
+   * @param {boolean} pin True to pin, false to unpin.
+   * @param {Element} [btn] Triggering button (disabled while the request is in flight).
+   */
+  backupridgeAdmin.Dashboard.handleTogglePin = function(jobId, pin, btn) {
+    if (btn) { btn.disabled = true; }
+    backupridgeAdmin.Core.ajax('backupridge_pin_backup', { job_id: jobId, pinned: pin ? '1' : '0' }, function(res) {
+      if (btn) { btn.disabled = false; }
+      if (res.success) {
+        var successMsg = (res.data && res.data.message) || (pin ? t('pin', 'Pin (keep forever)') : t('unpin', 'Unpin'));
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('success', successMsg);
+        backupridgeAdmin.Dashboard.loadBackupList(backupridgeAdmin.Dashboard.pagination.page);
+      } else {
+        var errorMsg = (res.data && res.data.message) || t('pin_failed_toast', 'Could not update pin state.');
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', errorMsg);
+      }
+    });
   };
 
   /**
@@ -4756,11 +4794,12 @@
       backupridgeAdmin.Modal.close('backupridge-delete-modal');
     }
 
-    // Perform delete. On a baseline-dependency block (#343) re-prompt and retry with
-    // explicit confirmation.
-    var doDelete = function(confirmBaseline) {
+    // Perform delete. On a baseline-dependency block (#343) or a pin block (#421) re-prompt
+    // and retry with explicit confirmation.
+    var doDelete = function(confirmBaseline, confirmPinned) {
       var payload = { job_id: jobId, delete_local: deleteLocal, delete_remote: deleteRemote };
       if (confirmBaseline) { payload.confirm_delete_baseline = '1'; }
+      if (confirmPinned) { payload.confirm_delete_pinned = '1'; }
       backupridgeAdmin.Core.ajax('backupridge_delete_backup', payload, function(res) {
         if (res.success) {
           if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('success', res.data && res.data.message || t('backup_deleted_toast', 'Backup deleted.'));
@@ -4773,13 +4812,18 @@
         if (errs.error_code === 'baseline_has_dependents' && !confirmBaseline) {
           var msg = (data.message || t('delete_baseline_dependents', 'This full backup is a baseline for other differential backups.')) +
             '\n\n' + t('delete_baseline_confirm', 'Delete it anyway? Those differential backups will no longer be restorable.');
-          if (window.confirm(msg)) { doDelete(true); }
+          if (window.confirm(msg)) { doDelete(true, confirmPinned); }
+          return;
+        }
+        if (errs.error_code === 'backup_pinned' && !confirmPinned) {
+          var pinnedMsg = data.message || t('delete_pinned_confirm', 'This backup is pinned (kept forever). Delete it anyway?');
+          if (window.confirm(pinnedMsg)) { doDelete(confirmBaseline, true); }
           return;
         }
         if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', data.message || t('delete_failed_toast', 'Delete failed.'));
       });
     };
-    doDelete(false);
+    doDelete(false, false);
   };
 
   /**

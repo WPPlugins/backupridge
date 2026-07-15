@@ -127,6 +127,17 @@
   color: var(--backupridge-error);
 }
 
+.backupridge-card__description {
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  margin: 0 0 var(--backupridge-space-sm) 0;
+}
+
+.backupridge-support-bundle-actions {
+  display: flex;
+  gap: var(--backupridge-space-sm);
+}
+
 /* ── Form Overlay (shown when backup is running) ── */
 .backupridge-card--backup-now {
   position: relative;
@@ -370,6 +381,31 @@ a.backupridge-btn--secondary:focus-visible {
 .backupridge-badge--role-differential {
   background: var(--backupridge-info-light, var(--backupridge-primary-light));
   color: var(--backupridge-info, var(--backupridge-primary));
+}
+
+/* ── Pinned badge in backup history (#421) ── */
+.backupridge-badge--pinned {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  padding: 1px var(--backupridge-space-sm);
+  vertical-align: baseline;
+  background: var(--backupridge-warning-light);
+  color: var(--backupridge-warning);
+}
+
+.backupridge-badge--pinned .dashicons {
+  font-size: 14px;
+  width: 14px;
+  height: 14px;
+}
+
+.backupridge-action-pin.is-pinned {
+  color: var(--backupridge-warning);
 }
 
 /* ── Tier pill (inline label on feature-offer cards) ── */

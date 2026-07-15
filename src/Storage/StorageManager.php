@@ -276,33 +276,11 @@ class StorageManager {
 						}
 						// Reset upload state for this provider on retry. Also abort any in-flight
 						// multipart upload from the previous attempt to avoid orphaned parts on S3/R2.
-						$retry_state = \get_option( 'backupridge_upload_state_' . $job['id'], [] );
-						if ( $last_provider instanceof \BackupRidge\Contracts\MultipartUploadInterface ) {
-							foreach ( (array) ( $job['archives'] ?? [] ) as $arch_path ) {
-								$remote_key = $last_provider->get_remote_path( \basename( (string) $arch_path ) );
-								// Must match ChunkedUploader's destination-scoped checkpoint key.
-								$cp_key = 'upload_' . \md5( $provider_id . '|' . $remote_key );
-								if ( isset( $retry_state[ $cp_key ] ) ) {
-									$entry = $retry_state[ $cp_key ];
-									if ( \is_array( $entry ) && isset( $entry['upload_id'] ) && \is_string( $entry['upload_id'] ) ) {
-										try {
-											$last_provider->abort_multipart_upload( $remote_key, $entry['upload_id'] );
-										} catch ( \Throwable $abort_ex ) {
-											if ( \function_exists( 'backupridge_debug_log' ) ) {
-												\backupridge_debug_log(
-													\sprintf(
-														'StorageManager upload_all: provider %s abort multipart failed: %s',
-														$provider_id,
-														$abort_ex->getMessage()
-													)
-												);
-											}
-										}
-									}
-									unset( $retry_state[ $cp_key ] );
-								}
-							}
+						if ( null !== $last_provider ) {
+							$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job );
 						}
+
+						$retry_state = \get_option( 'backupridge_upload_state_' . $job['id'], [] );
 						unset( $retry_state[ $completed_key ] );
 						if ( empty( $retry_state ) ) {
 							\delete_option( 'backupridge_upload_state_' . $job['id'] );
@@ -403,6 +381,15 @@ class StorageManager {
 				}
 
 				if ( ! $succeeded ) {
+					// The final attempt's multipart upload (if any) is never aborted anywhere else:
+					// only the top of a *future* retry cleans up the *previous* attempt, and there is
+					// no future retry once the provider is marked terminally failed below. Without
+					// this, the last attempt's upload_id dangles as a billed, invisible multipart
+					// upload on the provider (#428).
+					if ( null !== $last_provider ) {
+						$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job );
+					}
+
 					$failure_message         = $last_exception ? $last_exception->getMessage() : \__( 'Unknown error.', 'backupridge' );
 					$results[ $provider_id ] = [
 						'success'      => false,
@@ -433,28 +420,16 @@ class StorageManager {
 
 				$this->mark_provider_status( $provider_id, 'available' );
 
-				// Post-upload housekeeping: retention enforcement and job-history cleanup.
-				// Isolated in its own try/catch so a slow or failed list_files() API call
-				// (e.g. a hung OAuth provider) or a DB write failure cannot propagate into
-				// the upload loop and block remaining destinations (fixes #232, #230).
-				try {
-					$settings        = \get_option( 'backupridge_settings', [] );
-					$retention_count = (int) ( $settings['retention_count'] ?? 3 );
-					$trusted_stems   = $this->get_complete_job_stems();
-					$protected_stems = $this->get_protected_baseline_stems();
-					if ( null !== $last_provider ) {
-						$this->enforce_retention( $last_provider, $retention_count, $trusted_stems, $protected_stems );
-					}
-					\do_action( 'backupridge_retention_enforced' );
-
-					$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
-					if ( null !== $scheduler ) {
-						$scheduler->cleanup_old_backups();
-					}
-				} catch ( \Throwable $e ) {
-					// Housekeeping failure is non-fatal. Log via action so admin notices can surface it.
-					\do_action( 'backupridge_retention_error', $e->getMessage() );
-				}
+				// Retention enforcement and job-history cleanup used to run here, per-provider,
+				// mid-loop. That had two bugs (#409 item 2): a provider whose archives all
+				// finished uploading in an earlier resumption segment hit the "already done"
+				// early-exit above and never reached this point at all, and running before the
+				// job's final status was set meant the just-finished job wasn't counted by
+				// cleanup_old_backups() yet (item 3), leaving retention_count + 1 rows until the
+				// next daily cron. Retention is now enforced once, after the whole job reaches
+				// its terminal 'complete'/'complete_with_warnings' status — see
+				// BackupEngine::execute() (calls enforce_retention_for_job()) and the
+				// `backupridge_cleanup` cron fallback (enforce_retention_for_configured_providers()).
 			}
 			$loop_completed_cleanly = true;
 		} finally {
@@ -680,6 +655,16 @@ class StorageManager {
 	 * than $retention_count groups retained — correct, since pruning the baseline would make
 	 * every dependent incremental unrestorable (#328).
 	 *
+	 * The keep/delete decision is ordered by canonical run timestamp, not by the provider's
+	 * reported `modified` (mtime). The job record is the single source of truth for when a run
+	 * happened — the provider's clock can be minutes off, or a resumed upload can rewrite an
+	 * object's mtime — so two independently-derived orderings (local job history vs. remote
+	 * listing) must never disagree about which run is oldest (#411). $run_map supplies that
+	 * canonical timestamp per stem (see {@see get_complete_job_run_map()}); provider mtime is
+	 * used only as a fallback for a trusted stem the map doesn't cover, which in practice never
+	 * happens for a deletion decision since orphans (stems absent from the map) are already
+	 * skipped above rather than deleted.
+	 *
 	 *
 	 * @since 1.0.0
 	 *
@@ -689,8 +674,14 @@ class StorageManager {
 	 *                                                 to completed backup jobs. When provided, only
 	 *                                                 matching groups participate in retention.
 	 * @param array<int, string>|null $protected_stems Optional. Baseline stems to never delete.
+	 * @param array<string, int>|null $run_map         Optional. Stem => canonical run timestamp (job
+	 *                                                 `backup_start_time` or `created_at`), from
+	 *                                                 {@see get_complete_job_run_map()}. When provided,
+	 *                                                 this is the sole input for keep/delete ordering;
+	 *                                                 provider `modified` is used only when a group's
+	 *                                                 stem is absent from the map.
 	 */
-	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null ): void {
+	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null ): void {
 		if ( $retention_count <= 0 ) {
 			return;
 		}
@@ -740,17 +731,26 @@ class StorageManager {
 				return;
 			}
 
-			// Sort by modified time (oldest first).
+			// Sort by canonical run timestamp (oldest first) — the job record's map, not the
+			// provider's mtime (#411). See enforce_retention() docblock.
 			usort(
 				$trusted_groups,
-				static function ( array $a, array $b ): int {
-					return ( $a['modified'] ) <=> ( $b['modified'] );
+				static function ( array $a, array $b ) use ( $run_map ): int {
+					return self::resolve_group_decision_ts( $a, $run_map ) <=> self::resolve_group_decision_ts( $b, $run_map );
 				}
 			);
 
 			$protected_lookup = null !== $protected_stems
 				? array_fill_keys( array_map( 'strval', $protected_stems ), true )
 				: [];
+
+			// A user-pinned "keep forever" backup (#421) is protected here directly from the
+			// PinManager option, not only via caller-supplied $protected_stems, so remote
+			// retention still honors the pin even when the local job record backing
+			// $trusted_stems/$protected_stems is already gone.
+			foreach ( \BackupRidge\Core\PinManager::get_pinned_stems() as $pinned_stem ) {
+				$protected_lookup[ $pinned_stem ] = true;
+			}
 
 			$to_delete = count( $trusted_groups ) - $retention_count;
 			for ( $i = 0; $i < $to_delete; ++$i ) {
@@ -770,6 +770,263 @@ class StorageManager {
 			// Retention failure is non-fatal; log but continue.
 			\do_action( 'backupridge_retention_error', $e->getMessage() );
 		}
+	}
+
+	/**
+	 * Compute the shared retention decision inputs used by every {@see enforce_retention()}
+	 * caller: the global retention_count, the trusted stems and canonical run-timestamp map
+	 * from complete jobs, and the protected baseline/full-backup stems.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>}
+	 */
+	private function get_retention_context(): array {
+		$settings        = \get_option( 'backupridge_settings', [] );
+		$retention_count = (int) ( $settings['retention_count'] ?? 3 );
+		$run_map         = $this->get_complete_job_run_map();
+		$trusted_stems   = array_keys( $run_map );
+		$protected_stems = $this->get_protected_baseline_stems();
+		$full_stem       = $this->get_protected_full_backup_stem();
+		if ( null !== $full_stem ) {
+			$protected_stems[] = $full_stem;
+		}
+
+		return [
+			'retention_count' => $retention_count,
+			'trusted_stems'   => $trusted_stems,
+			'protected_stems' => $protected_stems,
+			'run_map'         => $run_map,
+		];
+	}
+
+	/**
+	 * Enforce remote retention for every destination a job actually uploaded to.
+	 *
+	 * Intended to run exactly once, after the job has reached its terminal
+	 * 'complete'/'complete_with_warnings' status (see {@see \BackupRidge\Core\BackupEngine::execute()}),
+	 * rather than from inside {@see upload_all()}'s per-provider loop (#409 items 2 and 3):
+	 * - Item 2: a provider whose archives all finished uploading in an earlier resumption
+	 *   segment hit the "already done" early-exit in upload_all() and never reached the old
+	 *   housekeeping call at all. Iterating `$job['remote_destinations']` directly here (not
+	 *   upload_state) means every configured destination is enforced regardless of which
+	 *   resumption segment finished it.
+	 * - Item 3: running before the job's final status was persisted meant
+	 *   {@see \BackupRidge\Core\Scheduler::cleanup_old_backups()} didn't count the job that
+	 *   had just finished, leaving retention_count + 1 rows in the Backup History table until
+	 *   the next daily cron. Calling this only after the terminal status is set resolves that
+	 *   naturally.
+	 *
+	 * Non-fatal: a provider that can't be instantiated is skipped so the remaining
+	 * destinations still get enforced; any other failure is reported via
+	 * `backupridge_retention_error` instead of propagating into the caller.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array<string, mixed> $job Completed job data (uses 'remote_destinations').
+	 * @return void
+	 */
+	public function enforce_retention_for_job( array $job ): void {
+		$destinations = $job['remote_destinations'] ?? [];
+		if ( ! is_array( $destinations ) || empty( $destinations ) ) {
+			return;
+		}
+
+		try {
+			$context   = $this->get_retention_context();
+			$providers = $this->get_configured_providers();
+
+			foreach ( $destinations as $provider_id ) {
+				if ( ! is_string( $provider_id ) ) {
+					continue;
+				}
+
+				$config = $providers[ $provider_id ] ?? null;
+
+				// Built-in "local" destination: synthesize config when not in storage_providers,
+				// matching upload_all()'s handling of the Dashboard "Local Storage" checkbox.
+				if ( null === $config && 'local' === $provider_id ) {
+					$config = [
+						'type'        => 'local',
+						'enabled'     => true,
+						'config'      => [ 'backup_dir' => \backupridge_get_default_local_backup_path() ],
+						'remote_path' => '/backups',
+					];
+				}
+
+				if ( null === $config || ! ( $config['enabled'] ?? true ) ) {
+					continue;
+				}
+
+				try {
+					$provider = $this->instantiate_provider( $config );
+				} catch ( \Throwable $e ) {
+					continue; // Provider unavailable; best-effort, try the next destination.
+				}
+
+				$this->enforce_retention(
+					$provider,
+					$context['retention_count'],
+					$context['trusted_stems'],
+					$context['protected_stems'],
+					$context['run_map']
+				);
+			}
+
+			\do_action( 'backupridge_retention_enforced' );
+		} catch ( \Throwable $e ) {
+			\do_action( 'backupridge_retention_error', $e->getMessage() );
+		}
+	}
+
+	/**
+	 * Enforce remote retention across every currently configured storage provider, independent
+	 * of any single job.
+	 *
+	 * Fallback safety net for the `backupridge_cleanup` daily cron (#409 item 2: "there is also
+	 * no cron fallback — nothing ever calls enforce_retention() outside the upload loop"). Covers
+	 * the case where {@see enforce_retention_for_job()} never ran for a given run (the job
+	 * crashed before finalize, PHP was killed, etc.).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function enforce_retention_for_configured_providers(): void {
+		try {
+			$context = $this->get_retention_context();
+
+			foreach ( $this->get_configured_providers() as $config ) {
+				if ( ! is_array( $config ) || ! ( $config['enabled'] ?? true ) ) {
+					continue;
+				}
+				try {
+					$provider = $this->instantiate_provider( $config );
+				} catch ( \Throwable $e ) {
+					continue;
+				}
+				$this->enforce_retention(
+					$provider,
+					$context['retention_count'],
+					$context['trusted_stems'],
+					$context['protected_stems'],
+					$context['run_map']
+				);
+			}
+
+			\do_action( 'backupridge_retention_enforced' );
+		} catch ( \Throwable $e ) {
+			\do_action( 'backupridge_retention_error', $e->getMessage() );
+		}
+	}
+
+	/**
+	 * Delete every remote copy of a backup run (all archive parts) across the providers a job
+	 * actually uploaded to, before the caller removes the local job record naming that run.
+	 *
+	 * Ordering matters (#409 item 4): once a job record is gone, its stem disappears from
+	 * {@see get_complete_job_run_map()} forever, and {@see enforce_retention()} treats any
+	 * surviving remote archive for that stem as an unprunable orphan — never counted, never
+	 * deleted, only ever surfaced via the `backupridge_retention_orphan_files` action. Deleting
+	 * the remote copies first (called from
+	 * {@see \BackupRidge\Core\Scheduler::delete_job_with_files()} before it deletes the job
+	 * record) means the stem never has to outlive its last local trace.
+	 *
+	 * Honors a user-pinned "keep forever" stem (#421) directly via
+	 * {@see \BackupRidge\Core\PinManager}, the same source of truth {@see enforce_retention()}
+	 * already consults — a pinned stem's remote copies are never touched here.
+	 *
+	 * Best-effort throughout: a specific provider being unreachable (revoked credentials,
+	 * network error, #427 list_files() now throwing instead of returning []) does not stop the
+	 * caller from deleting the local job record; failures are logged, never fatal.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string             $stem         Archive stem (backup_name_stem, without part suffix or extension).
+	 * @param array<int, string> $destinations Provider IDs the job uploaded to (job['remote_destinations']).
+	 * @return void
+	 */
+	public function delete_remote_archives_for_stem( string $stem, array $destinations ): void {
+		if ( '' === $stem || empty( $destinations ) ) {
+			return;
+		}
+		if ( \BackupRidge\Core\PinManager::is_stem_pinned( $stem ) ) {
+			return;
+		}
+
+		$providers = $this->get_configured_providers();
+
+		foreach ( $destinations as $provider_id ) {
+			if ( ! is_string( $provider_id ) || 'local' === $provider_id ) {
+				continue; // Local archive files are deleted directly by the caller.
+			}
+			$config = $providers[ $provider_id ] ?? null;
+			if ( null === $config || ! ( $config['enabled'] ?? true ) ) {
+				continue;
+			}
+
+			try {
+				$provider = $this->instantiate_provider( $config );
+				$files    = $provider->list_files();
+			} catch ( \Throwable $e ) {
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf(
+							'StorageManager delete_remote_archives_for_stem: provider %s unreachable for stem %s: %s',
+							$provider_id,
+							$stem,
+							$e->getMessage()
+						)
+					);
+				}
+				continue;
+			}
+
+			foreach ( $files as $file ) {
+				if ( ! is_array( $file ) ) {
+					continue;
+				}
+				$id = $this->get_provider_file_identifier( $file );
+				if ( '' === $id || self::derive_retention_run_key( $id ) !== $stem ) {
+					continue;
+				}
+				try {
+					$provider->delete_file( $id );
+				} catch ( \Throwable $e ) {
+					if ( \function_exists( 'backupridge_debug_log' ) ) {
+						\backupridge_debug_log(
+							\sprintf(
+								'StorageManager delete_remote_archives_for_stem: provider %s failed to delete %s: %s',
+								$provider_id,
+								$id,
+								$e->getMessage()
+							)
+						);
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * Resolve the canonical decision timestamp for a retention group.
+	 *
+	 * The job record (via $run_map) is the single source of truth for when a run happened.
+	 * Provider `modified` is only consulted when the group's stem is absent from the map —
+	 * a case that never arises for a trusted, non-orphan group in practice (#411).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array{key: string, modified: int, ids: array<int, string>} $group   Retention group.
+	 * @param array<string, int>|null                                    $run_map Stem => canonical timestamp map, or null.
+	 * @return int Unix timestamp to sort/decide on.
+	 */
+	private static function resolve_group_decision_ts( array $group, ?array $run_map ): int {
+		$key = (string) $group['key'];
+		if ( null !== $run_map && isset( $run_map[ $key ] ) ) {
+			return (int) $run_map[ $key ];
+		}
+		return (int) $group['modified'];
 	}
 
 	/**
@@ -797,16 +1054,61 @@ class StorageManager {
 	}
 
 	/**
-	 * Collect backup_name_stem values for every complete job currently tracked.
+	 * Stem of the newest complete job with at least one file component, across every schedule
+	 * and manual run. Remote objects carry no component metadata of their own (#419), so unlike
+	 * the local per-pool protection in {@see \BackupRidge\Core\Scheduler::cleanup_old_backups()}
+	 * this is computed globally, matching the flat unscoped pool {@see enforce_retention()}
+	 * already prunes over.
 	 *
-	 * Used by retention enforcement to distinguish trusted archives (belong to a complete
-	 * job) from orphans (failed/aborted leftovers, manual imports, etc.).
+	 * @since 1.29.1
 	 *
-	 * @since 1.24.0
-	 *
-	 * @return array<int, string> Stems for jobs whose status is 'complete'. Empty when TaskManager is unavailable.
+	 * @return string|null Protected stem, or null when TaskManager is unavailable or no job qualifies.
 	 */
-	private function get_complete_job_stems(): array {
+	private function get_protected_full_backup_stem(): ?string {
+		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return null;
+		}
+
+		try {
+			$task_manager = new \BackupRidge\Core\TaskManager();
+			$result       = $task_manager->list_jobs( 1, 1000 );
+		} catch ( \Throwable $e ) {
+			return null;
+		}
+
+		$jobs      = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+		$completed = array_filter(
+			$jobs,
+			static function ( $j ) {
+				$status = is_array( $j ) ? ( $j['status'] ?? '' ) : '';
+				return 'complete' === $status || 'complete_with_warnings' === $status;
+			}
+		);
+
+		return \BackupRidge\Core\TaskManager::find_newest_full_backup_stem( $completed );
+	}
+
+	/**
+	 * Map backup_name_stem => canonical run timestamp for every complete job currently tracked.
+	 *
+	 * Used by retention enforcement both to distinguish trusted archives (belong to a complete
+	 * job, i.e. present as a key in this map) from orphans (failed/aborted leftovers, manual
+	 * imports, etc.) and, critically, to supply the *decision* timestamp for keep/delete
+	 * ordering — the provider's `modified` mtime is a remote clock's report of when an upload
+	 * finished, which can disagree with when the run actually happened (clock skew, a
+	 * resumption re-upload rewriting mtime, or a run straddling a day boundary). The canonical
+	 * timestamp for a run is `backup_start_time` (when the backup began), falling back to
+	 * `created_at` for older job records that predate that field. This mirrors the source
+	 * {@see \BackupRidge\Core\Scheduler::cleanup_old_backups()} already sorts by, so the local
+	 * and remote retention paths bucket runs identically (#411).
+	 *
+	 * @since 1.24.0 As get_complete_job_stems() (list of stems only).
+	 * @since 1.30.0 Widened to a stem => canonical timestamp map (#411).
+	 *
+	 * @return array<string, int> Canonical run timestamp keyed by stem, for jobs whose status is
+	 *                            'complete' or 'complete_with_warnings'. Empty when TaskManager is unavailable.
+	 */
+	private function get_complete_job_run_map(): array {
 		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
 			return [];
 		}
@@ -818,8 +1120,8 @@ class StorageManager {
 			return [];
 		}
 
-		$jobs  = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
-		$stems = [];
+		$jobs = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+		$map  = [];
 		foreach ( $jobs as $job ) {
 			if ( ! is_array( $job ) ) {
 				continue;
@@ -834,12 +1136,13 @@ class StorageManager {
 			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
 				$stem = $job['backup_name'];
 			}
-			if ( '' !== $stem ) {
-				$stems[] = $stem;
+			if ( '' === $stem ) {
+				continue;
 			}
+			$map[ $stem ] = (int) ( $job['backup_start_time'] ?? $job['created_at'] ?? 0 );
 		}
 
-		return array_values( array_unique( $stems ) );
+		return $map;
 	}
 
 	/**
@@ -933,8 +1236,9 @@ class StorageManager {
 	/**
 	 * Determine the retention "run key" from a provider identifier.
 	 *
-	 * Strips the part suffix (`_001.zip`, `_002.tar.gz`, etc.) so that all parts
-	 * of the same backup are grouped together.
+	 * Thin wrapper around {@see derive_retention_run_key()} — kept as a private, non-static
+	 * public static helper so other stem-deriving code (e.g. the #429 import/re-attach path)
+	 * can reuse the identical logic instead of re-implementing it.
 	 *
 	 * @since 1.0.0
 	 *
@@ -942,6 +1246,32 @@ class StorageManager {
 	 * @return string Run key for grouping.
 	 */
 	private function get_retention_run_key_from_identifier( string $identifier ): string {
+		return self::derive_retention_run_key( $identifier );
+	}
+
+	/**
+	 * Derive the retention "run key" (bare stem) from a provider file identifier or filename.
+	 *
+	 * Strips the part suffix (`_001.zip`, `_002.tar.gz`, etc.) so all parts of a split backup
+	 * are grouped together. For an UNSPLIT, single-file backup — the common case — also strips
+	 * a trailing `.zip`/`.tar.gz` extension so it groups on the same bare stem a split backup's
+	 * parts would use.
+	 *
+	 * That second step is the fix for #409 item 1: {@see FilenameTemplate::format_sequence_suffix()}
+	 * returns an empty string when `part_count <= 1`, so the remote filename for an unsplit
+	 * backup is `{stem}.zip` with no `_001` suffix — it never matches the part-suffix regex
+	 * below. Without stripping the extension here, the run key stayed `{stem}.zip`, which never
+	 * appears in {@see get_complete_job_run_map()} (keyed on the bare `backup_name_stem`), so
+	 * every unsplit backup was permanently classified as an orphan: never counted toward
+	 * retention_count, never eligible for deletion. Since most installs never split their
+	 * archives, this made remote pruning appear to never happen at all.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $identifier Provider identifier or filename (may include a path).
+	 * @return string Bare run key/stem for grouping.
+	 */
+	public static function derive_retention_run_key( string $identifier ): string {
 		$filename = basename( $identifier );
 
 		// Match part suffix format produced by FilenameTemplate: `${stem}_${NNN}.${ext}`.
@@ -950,8 +1280,10 @@ class StorageManager {
 			return (string) $m['stem'];
 		}
 
-		// Fallback: one-file backup run; key is the filename without directory.
-		return $filename;
+		// Unsplit, single-file backup: strip the archive extension so it groups on the same
+		// bare stem a split backup's parts would use, instead of keying on `{stem}.zip`.
+		$stripped = preg_replace( '/\.(?:zip|tar\.gz)$/i', '', $filename );
+		return null !== $stripped ? $stripped : $filename;
 	}
 
 	/**
@@ -1000,6 +1332,367 @@ class StorageManager {
 		$upload_state[ $key ] = \time();
 		OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $upload_state, false );
 		return false;
+	}
+
+	/**
+	 * Abort any live multipart uploads a provider holds for a job, then clear those
+	 * checkpoint entries from upload_state.
+	 *
+	 * Shared by two callers: the top of a provider retry (aborting the *previous* attempt's
+	 * partial upload before starting a new one) and terminal retry exhaustion (aborting the
+	 * *final* attempt's partial upload, since no future retry will ever reach the top-of-retry
+	 * cleanup once the provider is marked failed). Without both call sites, one of the two
+	 * multipart uploads for a failing provider always dangles (#428).
+	 *
+	 * Each abort is isolated in its own try/catch so one provider failure (revoked
+	 * credentials, network error) cannot block cleanup of the remaining archives or bubble up
+	 * into the caller.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string               $job_id      Job ID.
+	 * @param string               $provider_id Provider ID (destination key); must match the
+	 *                                           provider_key ChunkedUploader was given so the
+	 *                                           checkpoint key hash matches.
+	 * @param AbstractProvider     $provider    Provider instance to abort against.
+	 * @param array<string, mixed> $job         Job data (used for its 'archives' list).
+	 * @return void
+	 */
+	private function abort_provider_upload_checkpoints( string $job_id, string $provider_id, AbstractProvider $provider, array $job ): void {
+		if ( ! ( $provider instanceof \BackupRidge\Contracts\MultipartUploadInterface ) ) {
+			return;
+		}
+
+		$state = \get_option( 'backupridge_upload_state_' . $job_id, [] );
+		if ( ! is_array( $state ) || empty( $state ) ) {
+			return;
+		}
+
+		$changed = false;
+		foreach ( (array) ( $job['archives'] ?? [] ) as $arch_path ) {
+			$remote_key = $provider->get_remote_path( \basename( (string) $arch_path ) );
+			// Must match ChunkedUploader's destination-scoped checkpoint key.
+			$cp_key = 'upload_' . \md5( $provider_id . '|' . $remote_key );
+			if ( ! isset( $state[ $cp_key ] ) || ! is_array( $state[ $cp_key ] ) ) {
+				continue;
+			}
+			$entry = $state[ $cp_key ];
+			if ( isset( $entry['upload_id'] ) && \is_string( $entry['upload_id'] ) && '' !== $entry['upload_id'] ) {
+				try {
+					$provider->abort_multipart_upload( $remote_key, $entry['upload_id'] );
+				} catch ( \Throwable $abort_ex ) {
+					if ( \function_exists( 'backupridge_debug_log' ) ) {
+						\backupridge_debug_log(
+							\sprintf(
+								'StorageManager abort_provider_upload_checkpoints: provider %s abort multipart failed: %s',
+								$provider_id,
+								$abort_ex->getMessage()
+							)
+						);
+					}
+				}
+			}
+			unset( $state[ $cp_key ] );
+			$changed = true;
+		}
+
+		if ( ! $changed ) {
+			return;
+		}
+
+		if ( empty( $state ) ) {
+			\delete_option( 'backupridge_upload_state_' . $job_id );
+		} else {
+			OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $state, false );
+		}
+	}
+
+	/**
+	 * Enumerate all `backupridge_upload_state_*` option names.
+	 *
+	 * Uses a direct `wp_options` prefix scan (no WP API equivalent exists for this) when a
+	 * real $wpdb is available, falling back to {@see \OptionsStore::get_keys_with_prefix()}
+	 * in the unit-test environment where no database is present — mirrors
+	 * {@see \BackupRidge\Core\TaskManager::get_active_jobs_updated_within()}.
+	 *
+	 * Returns null when neither is available, so callers can fail closed rather than assume
+	 * there is nothing to do.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return array<int, string>|null Option names, or null if they could not be safely enumerated.
+	 */
+	private function list_upload_state_option_names(): ?array {
+		global $wpdb;
+
+		if ( isset( $wpdb ) && $wpdb && \method_exists( $wpdb, 'get_results' ) ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prefix scan on wp_options has no WP API equivalent.
+			$results = $wpdb->get_results(
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE 'backupridge_upload_state_%'",
+				ARRAY_A
+			);
+			if ( ! is_array( $results ) ) {
+				return null; // Fail closed: the query errored, don't guess.
+			}
+			$names = [];
+			foreach ( $results as $row ) {
+				if ( is_array( $row ) && isset( $row['option_name'] ) ) {
+					$names[] = (string) $row['option_name'];
+				}
+			}
+			return $names;
+		}
+
+		if ( class_exists( 'OptionsStore' ) && method_exists( 'OptionsStore', 'get_keys_with_prefix' ) ) {
+			return \OptionsStore::get_keys_with_prefix( 'backupridge_upload_state_' );
+		}
+
+		return null; // Fail closed: no safe way to enumerate.
+	}
+
+	/**
+	 * Abort every live multipart upload_id recorded in a job's upload_state, resolving each
+	 * entry's provider from its stored `provider_key` against the currently configured
+	 * providers. Does not modify or delete the option — callers own that.
+	 *
+	 * Used both by {@see abort_job_upload_state()} (called before TaskManager deletes the
+	 * option outright) and {@see abort_and_delete_orphaned_upload_state()} (reaper, which
+	 * deletes the option itself afterward).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string               $job_id       Job ID (for logging only).
+	 * @param array<string, mixed> $upload_state Upload state as loaded from the option.
+	 * @return void
+	 */
+	private function abort_all_upload_ids_in_state( string $job_id, array $upload_state ): void {
+		$providers = $this->get_configured_providers();
+
+		foreach ( $upload_state as $cp_key => $entry ) {
+			if ( ! is_string( $cp_key ) || 0 !== strpos( $cp_key, 'upload_' ) || ! is_array( $entry ) ) {
+				continue;
+			}
+			$upload_id    = $entry['upload_id'] ?? null;
+			$remote_path  = $entry['remote_path'] ?? null;
+			$provider_key = is_string( $entry['provider_key'] ?? null ) ? $entry['provider_key'] : '';
+			if ( ! is_string( $upload_id ) || '' === $upload_id || ! is_string( $remote_path ) || '' === $remote_path ) {
+				continue;
+			}
+
+			$config = $providers[ $provider_key ] ?? null;
+			if ( null === $config ) {
+				// Provider no longer configured; credentials unavailable, cannot abort.
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf(
+							'StorageManager: job %s provider %s no longer configured; cannot abort upload_id %s.',
+							$job_id,
+							$provider_key,
+							$upload_id
+						)
+					);
+				}
+				continue;
+			}
+
+			try {
+				$provider = $this->instantiate_provider( $config );
+				if ( $provider instanceof \BackupRidge\Contracts\MultipartUploadInterface ) {
+					$provider->abort_multipart_upload( $remote_path, $upload_id );
+				}
+			} catch ( \Throwable $e ) {
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf(
+							'StorageManager: job %s provider %s abort failed: %s',
+							$job_id,
+							$provider_key,
+							$e->getMessage()
+						)
+					);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Abort any live multipart uploads recorded in a job's upload_state before the option is
+	 * deleted. Intended as the callback for `backupridge_job_upload_state_deleting`, fired by
+	 * {@see \BackupRidge\Core\TaskManager::delete_job()} immediately before it removes the
+	 * option — once gone, any upload_id it held becomes permanently unabortable (#428).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $job_id Job ID whose upload_state is about to be deleted.
+	 * @return void
+	 */
+	public function abort_job_upload_state( string $job_id ): void {
+		$upload_state = \get_option( 'backupridge_upload_state_' . $job_id, [] );
+		if ( ! is_array( $upload_state ) || empty( $upload_state ) ) {
+			return;
+		}
+
+		$this->abort_all_upload_ids_in_state( $job_id, $upload_state );
+	}
+
+	/**
+	 * Abort any live multipart uploads recorded in an abandoned job's upload_state (the job
+	 * record is already gone), then delete the option.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $job_id      Job ID (already confirmed to have no surviving job record).
+	 * @param string $option_name Full option name (`backupridge_upload_state_{job_id}`).
+	 * @return void
+	 */
+	private function abort_and_delete_orphaned_upload_state( string $job_id, string $option_name ): void {
+		$upload_state = \get_option( $option_name, [] );
+		if ( ! is_array( $upload_state ) ) {
+			\delete_option( $option_name );
+			return;
+		}
+
+		$this->abort_all_upload_ids_in_state( $job_id, $upload_state );
+
+		\delete_option( $option_name );
+	}
+
+	/**
+	 * Reap abandoned upload_state options: options whose job no longer has a surviving job
+	 * record (deleted directly, purged before this cleanup existed, etc.) but still hold a
+	 * live multipart upload_id. Aborts each upload against its still-configured provider, then
+	 * deletes the option.
+	 *
+	 * Fails closed: if the set of upload_state options or the job list cannot be resolved, no
+	 * option is touched at all — this never guesses which options are safe to delete (#428).
+	 * Intended to run periodically from `backupridge_cleanup`.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function reap_abandoned_uploads(): void {
+		$names = $this->list_upload_state_option_names();
+		if ( null === $names || empty( $names ) ) {
+			return;
+		}
+
+		if ( ! class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return;
+		}
+
+		$task_manager = new \BackupRidge\Core\TaskManager();
+		try {
+			$result = $task_manager->list_jobs( 1, 1000 );
+		} catch ( \Throwable $e ) {
+			return; // Fail closed: cannot confirm which jobs still exist.
+		}
+
+		$jobs             = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+		$existing_job_ids = [];
+		foreach ( $jobs as $job ) {
+			if ( is_array( $job ) && isset( $job['id'] ) ) {
+				$existing_job_ids[ (string) $job['id'] ] = true;
+			}
+		}
+
+		$prefix = 'backupridge_upload_state_';
+		foreach ( $names as $option_name ) {
+			if ( ! is_string( $option_name ) || 0 !== strpos( $option_name, $prefix ) ) {
+				continue;
+			}
+			$job_id = substr( $option_name, strlen( $prefix ) );
+			if ( '' === $job_id || isset( $existing_job_ids[ $job_id ] ) ) {
+				continue; // Job still exists; not abandoned.
+			}
+
+			$this->abort_and_delete_orphaned_upload_state( $job_id, $option_name );
+		}
+	}
+
+	/**
+	 * Abort any live multipart uploads a specific provider holds across every job's
+	 * upload_state, then strip that provider's keys (`upload_*`, `completed_*`, `failed_*`,
+	 * `started_*`) from each job.
+	 *
+	 * Called when a storage provider is deleted, with $provider_config captured *before* the
+	 * provider is removed from settings — once it is gone, any live upload_id it holds
+	 * becomes permanently unabortable (no credentials left to call the API with) (#428).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string               $provider_id     Provider ID being removed.
+	 * @param array<string, mixed> $provider_config  Provider configuration, captured before deletion.
+	 * @return void
+	 */
+	public function abort_and_strip_provider_from_all_jobs( string $provider_id, array $provider_config ): void {
+		$names = $this->list_upload_state_option_names();
+		if ( null === $names || empty( $names ) ) {
+			return;
+		}
+
+		$provider = null;
+		try {
+			$provider = $this->instantiate_provider( $provider_config );
+		} catch ( \Throwable $e ) {
+			$provider = null; // Keys are still stripped below even when we can't abort.
+		}
+
+		foreach ( $names as $option_name ) {
+			if ( ! is_string( $option_name ) ) {
+				continue;
+			}
+			$upload_state = \get_option( $option_name, [] );
+			if ( ! is_array( $upload_state ) || empty( $upload_state ) ) {
+				continue;
+			}
+
+			$changed        = false;
+			$provider_marks = [ 'completed_' . $provider_id, 'failed_' . $provider_id, 'started_' . $provider_id ];
+			foreach ( $upload_state as $key => $entry ) {
+				if ( ! is_string( $key ) ) {
+					continue;
+				}
+				if ( in_array( $key, $provider_marks, true ) ) {
+					unset( $upload_state[ $key ] );
+					$changed = true;
+					continue;
+				}
+				if ( 0 !== strpos( $key, 'upload_' ) || ! is_array( $entry ) ) {
+					continue;
+				}
+				if ( ( $entry['provider_key'] ?? '' ) !== $provider_id ) {
+					continue;
+				}
+
+				$upload_id   = $entry['upload_id'] ?? null;
+				$remote_path = $entry['remote_path'] ?? null;
+				if ( null !== $provider && $provider instanceof \BackupRidge\Contracts\MultipartUploadInterface
+					&& is_string( $upload_id ) && '' !== $upload_id
+					&& is_string( $remote_path ) && '' !== $remote_path
+				) {
+					try {
+						$provider->abort_multipart_upload( $remote_path, $upload_id );
+					} catch ( \Throwable $e ) {
+						// Best-effort; the entry is still stripped below so it doesn't linger
+						// pointing at a now-unreachable upload_id.
+						unset( $e );
+					}
+				}
+				unset( $upload_state[ $key ] );
+				$changed = true;
+			}
+
+			if ( ! $changed ) {
+				continue;
+			}
+
+			if ( empty( $upload_state ) ) {
+				\delete_option( $option_name );
+			} else {
+				OptionPersistence::persist_with_retry( $option_name, $upload_state, false );
+			}
+		}
 	}
 
 	/**

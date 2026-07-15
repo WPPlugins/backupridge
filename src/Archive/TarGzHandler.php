@@ -409,4 +409,25 @@ class TarGzHandler implements ArchiveHandlerInterface {
 		$this->reopen_gz_path = $this->get_part_path_for_size_check( $this->part_number );
 		$this->reopen_current_part_for_append();
 	}
+
+	/**
+	 * Count entries in a finished archive part, read-only.
+	 *
+	 * Uses PharData's Countable implementation, which (verified) counts only leaf file
+	 * entries — matching add_file()/add_string() call counts — not the intermediate
+	 * directory records TAR stores for nested paths.
+	 *
+	 * @param string $part_path Path to a finished (closed) archive part.
+	 * @return int Entry count, or -1 if it could not be determined.
+	 */
+	public function count_entries( string $part_path ): int {
+		if ( ! file_exists( $part_path ) ) {
+			return -1;
+		}
+		try {
+			return count( new \PharData( $part_path ) );
+		} catch ( \Exception $e ) {
+			return -1;
+		}
+	}
 }

@@ -55,6 +55,19 @@ class S3Provider extends AbstractProvider implements MultipartUploadInterface {
 	private const PREFIX_MARKER_NAME = '.backupridge-prefix';
 
 	/**
+	 * Hard ceiling on the number of ListObjectsV2 pages list_files() will follow.
+	 *
+	 * Guards against a pathological bucket (or a continuation-token loop) hanging a request
+	 * forever. At 1000 keys/page this covers 500,000 objects, far beyond any real backup
+	 * folder; a bucket exceeding this returns a truncated (not empty) result rather than
+	 * looping indefinitely.
+	 *
+	 * @since 1.29.1
+	 * @var int
+	 */
+	private const MAX_LIST_PAGES = 500;
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.0.0
@@ -202,24 +215,46 @@ class S3Provider extends AbstractProvider implements MultipartUploadInterface {
 	/**
 	 * List objects in S3 bucket.
 	 *
+	 * Paginates via ListObjectsV2's `IsTruncated`/`NextContinuationToken`, looping until the
+	 * bucket is exhausted or {@see MAX_LIST_PAGES} is reached. A non-200 response throws rather
+	 * than returning an empty array, so callers (notably retention) can tell "nothing here" apart
+	 * from "the request failed" (#427).
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $path Prefix to list (empty for configured remote_path).
 	 * @return array<int, array{name: string, size: int, modified: string, key?: string}> File info array.
+	 *
+	 * @throws \RuntimeException If a page request fails (non-200 response).
 	 */
 	public function list_files( string $path = '' ): array {
 		$prefix = '' !== $path ? $this->build_object_key( $path ) : $this->get_s3_prefix();
 
-		$query    = [ 'list-type' => '2', 'prefix' => $prefix ];
-		$response = $this->make_request( 'GET', '/', $query );
-		$code     = \wp_remote_retrieve_response_code( $response );
+		$files              = [];
+		$continuation_token = null;
+		$page_count         = 0;
 
-		if ( 200 !== (int) $code ) {
-			return [];
-		}
+		do {
+			$query = [ 'list-type' => '2', 'prefix' => $prefix ];
+			if ( null !== $continuation_token ) {
+				$query['continuation-token'] = $continuation_token;
+			}
+			$response = $this->make_request( 'GET', '/', $query );
+			$code     = \wp_remote_retrieve_response_code( $response );
 
-		$body = \wp_remote_retrieve_body( $response );
-		return $this->parse_list_response( $body );
+			if ( 200 !== (int) $code ) {
+				$snippet = substr( (string) \wp_remote_retrieve_body( $response ), 0, 300 );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
+				throw new \RuntimeException( sprintf( 'S3Provider list_files HTTP %d: %s', $code, $snippet ) );
+			}
+
+			$body               = \wp_remote_retrieve_body( $response );
+			$files              = array_merge( $files, $this->parse_list_response( $body ) );
+			$continuation_token = $this->extract_next_continuation_token( $body );
+			++$page_count;
+		} while ( null !== $continuation_token && $page_count < self::MAX_LIST_PAGES );
+
+		return $files;
 	}
 
 	/**
@@ -766,6 +801,24 @@ class S3Provider extends AbstractProvider implements MultipartUploadInterface {
 		);
 		$code     = \wp_remote_retrieve_response_code( $response );
 		return 200 === (int) $code;
+	}
+
+	/**
+	 * Extract the ListObjectsV2 continuation token, if the response was truncated.
+	 *
+	 * @since 1.29.1
+	 *
+	 * @param string $xml XML response body.
+	 * @return string|null Next continuation token, or null when the listing is complete.
+	 */
+	private function extract_next_continuation_token( string $xml ): ?string {
+		if ( ! preg_match( '/<IsTruncated>true<\/IsTruncated>/i', $xml ) ) {
+			return null;
+		}
+		if ( preg_match( '/<NextContinuationToken>(.+?)<\/NextContinuationToken>/', $xml, $m ) ) {
+			return trim( $m[1] );
+		}
+		return null;
 	}
 
 	/**

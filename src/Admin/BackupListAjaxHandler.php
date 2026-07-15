@@ -36,6 +36,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 */
 	public function register_hooks(): void {
 		\add_action( 'wp_ajax_backupridge_get_backup_list', [ $this, 'handle_get_backup_list' ] );
+		\add_action( 'wp_ajax_backupridge_pin_backup', [ $this, 'handle_pin_backup' ] );
 		\add_action( 'wp_ajax_backupridge_delete_backup', [ $this, 'handle_delete_backup' ] );
 		\add_action( 'wp_ajax_backupridge_download_backup', [ $this, 'handle_download_backup' ] );
 		\add_action( 'wp_ajax_backupridge_prepare_direct_downloads', [ $this, 'handle_prepare_direct_downloads' ] );
@@ -87,6 +88,54 @@ class BackupListAjaxHandler extends AjaxHandler {
 		];
 
 		$this->send_success( $result );
+	}
+
+	/**
+	 * Handle pin_backup AJAX request: pin or unpin a backup so it is excluded from every
+	 * automatic retention path — {@see \BackupRidge\Core\Scheduler::cleanup_old_backups()},
+	 * {@see \BackupRidge\Core\Scheduler::cleanup_schedule_retention()}, and
+	 * {@see \BackupRidge\Storage\StorageManager::enforce_retention()} (#421).
+	 *
+	 * POST: `job_id` (required), `pinned` (default true; pass '0'/'false' to unpin).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function handle_pin_backup(): void {
+		\backupridge_verify_ajax_request();
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified in verify_request().
+		$job_id = \sanitize_text_field( \wp_unslash( $_POST['job_id'] ?? '' ) );
+		if ( empty( $job_id ) ) {
+			$this->send_error( \__( 'Missing job_id parameter.', 'backupridge' ), 400 );
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified in verify_request().
+		$pinned_raw = isset( $_POST['pinned'] ) ? \sanitize_text_field( \wp_unslash( $_POST['pinned'] ) ) : '1';
+		$pinned     = filter_var( $pinned_raw, FILTER_VALIDATE_BOOLEAN );
+
+		$job = $this->task_manager->get_job( $job_id );
+		if ( ! $job ) {
+			$this->send_error( \__( 'Job not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$updated = $pinned ? $this->task_manager->pin_job( $job_id ) : $this->task_manager->unpin_job( $job_id );
+		if ( null === $updated ) {
+			$this->send_error( \__( 'This backup has no identifiable archive name and cannot be pinned.', 'backupridge' ), 500 );
+			return;
+		}
+
+		$this->send_success(
+			[
+				'pinned'  => $pinned,
+				'message' => $pinned
+					? \__( 'Backup pinned. It will be kept forever and excluded from automatic cleanup.', 'backupridge' )
+					: \__( 'Backup unpinned. It is now subject to normal retention.', 'backupridge' ),
+			]
+		);
 	}
 
 	/**
@@ -386,6 +435,17 @@ class BackupListAjaxHandler extends AjaxHandler {
 			}
 		}
 
+		// Pinned state (#421): resolve from the authoritative PinManager registry by stem
+		// rather than only the job record's mirrored `pinned` flag, so the list always reflects
+		// the current pin state even if the mirror is stale.
+		$pin_stem = '';
+		if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+			$pin_stem = $job['backup_name_stem'];
+		} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+			$pin_stem = $job['backup_name'];
+		}
+		$job['pinned'] = '' !== $pin_stem && \BackupRidge\Core\PinManager::is_stem_pinned( $pin_stem );
+
 		return $job;
 	}
 
@@ -471,6 +531,31 @@ class BackupListAjaxHandler extends AjaxHandler {
 						'error_code'      => 'baseline_has_dependents',
 						'dependent_count' => $count,
 					]
+				);
+				return;
+			}
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified in verify_request().
+		$confirm_pinned_raw = isset( $_POST['confirm_delete_pinned'] ) ? \sanitize_text_field( \wp_unslash( $_POST['confirm_delete_pinned'] ) ) : '';
+		$confirm_pinned     = filter_var( $confirm_pinned_raw, FILTER_VALIDATE_BOOLEAN );
+
+		// Pin guard (#421): a pinned backup exists specifically to be protected from deletion,
+		// so manual deletion of one requires an explicit confirm, same pattern as the
+		// baseline-dependents guard above. Resolved via PinManager (authoritative), not only the
+		// job record's mirrored `pinned` flag.
+		if ( ! $confirm_pinned ) {
+			$pin_stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$pin_stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$pin_stem = $job['backup_name'];
+			}
+			if ( '' !== $pin_stem && \BackupRidge\Core\PinManager::is_stem_pinned( $pin_stem ) ) {
+				$this->send_error(
+					\__( 'This backup is pinned (kept forever). Delete it anyway?', 'backupridge' ),
+					409,
+					[ 'error_code' => 'backup_pinned' ]
 				);
 				return;
 			}
@@ -1187,9 +1272,8 @@ class BackupListAjaxHandler extends AjaxHandler {
 
 			$backup_components = $this->detect_backup_components_for_dataset( $archive_paths, $backups_dir );
 
-			$display = basename( (string) $group[0] );
-			$display = preg_replace( '/\.(zip|tar|gz)$/i', '', $display );
-			$display = is_string( $display ) && '' !== $display ? $display : __( 'Imported backup', 'backupridge' );
+			$stem    = $this->derive_import_backup_stem( $archive_paths );
+			$display = '' !== $stem ? $stem : __( 'Imported backup', 'backupridge' );
 
 			$job = $this->task_manager->create_job(
 				[
@@ -1197,6 +1281,8 @@ class BackupListAjaxHandler extends AjaxHandler {
 					'status'            => 'complete',
 					'backup_components' => $backup_components,
 					'remote_destinations' => [ 'local' ],
+					// See register_dataset_as_import_job() for why this uses archive mtime (#429).
+					'created_at'        => $this->derive_import_created_at( $archive_paths ),
 					'note'              => sprintf(
 						/* translators: %s: imported backup name */
 						__( 'Imported: %s', 'backupridge' ),
@@ -1213,7 +1299,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 						'archives'      => $archive_paths,
 						'storage'       => [ 'local' ],
 						'backup_name'   => $display,
-						'backup_name_stem' => $display,
+						'backup_name_stem' => $stem,
 					]
 				);
 				$created[] = $job_id;
@@ -1483,12 +1569,18 @@ class BackupListAjaxHandler extends AjaxHandler {
 			];
 		}
 
+		$stem = $this->derive_import_backup_stem( $archives );
+
 		$job = $this->task_manager->create_job(
 			[
 				'type'                => 'import',
 				'status'              => 'complete',
 				'backup_components'   => $components,
 				'remote_destinations' => [ 'local' ],
+				// The archive's own mtime, not import time — retention sorts oldest-first on
+				// created_at, so a stale value here would let a years-old adopted archive
+				// outrank genuinely newer backups (#429).
+				'created_at'          => $this->derive_import_created_at( $archives ),
 				'note'                => sprintf(
 					/* translators: %s: imported backup name */
 					__( 'Imported: %s', 'backupridge' ),
@@ -1508,7 +1600,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 				'archives'          => $archives,
 				'storage'           => [ 'local' ],
 				'backup_name'       => $display,
-				'backup_name_stem'  => $display,
+				'backup_name_stem'  => $stem,
 				'backup_components' => $components,
 			]
 		);
@@ -1731,5 +1823,61 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$name  = basename( $first );
 		$stem  = $this->guess_dataset_stem_from_filename( $name );
 		return '' !== $stem ? $stem : __( 'Imported backup', 'backupridge' );
+	}
+
+	/**
+	 * Derive the canonical `backup_name_stem` for an adopted/imported dataset.
+	 *
+	 * Routes through {@see StorageManager::derive_retention_run_key()} — the same helper
+	 * {@see StorageManager::get_retention_run_key_from_identifier()} uses to group remote
+	 * files into backup runs — so an adopted archive's stem always matches the run key
+	 * retention computes for it. Before this fix the two adopters each computed the stem a
+	 * different, incompatible way (#429 item 3), so a backup adopted via the upload path was
+	 * classified as an orphan against its own archives on every retention pass.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array<int, string> $archive_paths Dataset archive paths (parts share one stem).
+	 * @return string Canonical stem, or empty string if no usable path is present.
+	 */
+	private function derive_import_backup_stem( array $archive_paths ): string {
+		$first = $archive_paths[0] ?? '';
+		if ( ! is_string( $first ) || '' === $first ) {
+			return '';
+		}
+		return StorageManager::derive_retention_run_key( basename( $first ) );
+	}
+
+	/**
+	 * Derive the `created_at` timestamp for an adopted/imported job from its archive files'
+	 * actual mtimes, rather than the moment it was adopted (#429 item 2).
+	 *
+	 * Retention sorts oldest-first on `created_at`, so stamping "now" makes a years-old
+	 * adopted archive sort as the site's newest backup — it is pruned last while genuinely
+	 * newer backups are deleted ahead of it, and local retention's ordering then disagrees
+	 * with remote retention (which sorts on the provider's real `modified` time for the same
+	 * archive). Uses the oldest part's mtime so a multi-part archive's timestamp reflects when
+	 * the run started, not when its last part happened to be written.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array<int, string> $archive_paths Dataset archive paths.
+	 * @return int Unix timestamp; falls back to the current time if no mtime is readable.
+	 */
+	private function derive_import_created_at( array $archive_paths ): int {
+		$oldest = null;
+		foreach ( $archive_paths as $path ) {
+			if ( ! is_string( $path ) || '' === $path ) {
+				continue;
+			}
+			$mtime = @filemtime( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort; missing/unreadable files fall back below.
+			if ( false === $mtime ) {
+				continue;
+			}
+			if ( null === $oldest || $mtime < $oldest ) {
+				$oldest = $mtime;
+			}
+		}
+		return null !== $oldest ? $oldest : \time();
 	}
 }

@@ -43,6 +43,12 @@ class LockManager {
 	 *
 	 * Uses flock(LOCK_EX|LOCK_NB) for atomic acquisition. Returns false if another
 	 * process holds an active lock. Stale locks (mtime older than overlap_window) are
+	 * reclaimed, but only once the recorded owner PID is confirmed dead — a live worker
+	 * blocked inside a long operation (e.g. ZipArchive::close() on a large part) will not
+	 * refresh the lock's mtime, so mtime alone is not proof of abandonment. Reclaiming from
+	 * a still-live owner would delete-and-recreate the lock file, which silently breaks
+	 * mutual exclusion (flock is per-inode: the live owner keeps its lock on the old inode
+	 * while the new owner locks the new one), letting two workers write the same archive
 	 *
 	 * @param string $job_id         Job ID.
 	 * @param int    $overlap_window Overlap window in seconds (default 30).
@@ -64,11 +70,17 @@ class LockManager {
 			return true;
 		}
 
-		// Could not get lock. Check if lock file is stale (no active owner).
+		// Could not get lock. Check if lock file looks stale (no recent heartbeat).
 		clearstatcache( true, $path );
-		$age = file_exists( $path ) ? time() - (int) filemtime( $path ) : $overlap_window;
+		$age          = file_exists( $path ) ? time() - (int) filemtime( $path ) : $overlap_window;
+		$lock_content = file_exists( $path ) ? (string) file_get_contents( $path ) : '';
 		fclose( $handle );
 		if ( $age < $overlap_window ) {
+			return false;
+		}
+		if ( $this->is_pid_alive( $lock_content ) ) {
+			// Owner is verifiably still running; a stale mtime just means it is blocked in
+			// a long operation without a heartbeat, not that the lock was abandoned.
 			return false;
 		}
 		@unlink( $path );
@@ -86,6 +98,43 @@ class LockManager {
 		$this->write_pid_and_touch( $handle, $path );
 		$this->handles[ $job_id ] = $handle;
 		return true;
+	}
+
+	/**
+	 * Best-effort check for whether a recorded lock-owner PID is still running.
+	 *
+	 * Used only to decide whether a stale-looking lock is safe to reclaim. When liveness
+	 * cannot be determined (no PID recorded, or no liveness check available on this host),
+	 * this returns false so the existing mtime-based staleness check governs reclaim,
+	 * matching prior behavior on platforms without posix/procfs.
+	 *
+	 * @param string $lock_content Raw contents of the lock file (expected to be a PID).
+	 * @return bool True if the PID is confirmed to still be running.
+	 */
+	private function is_pid_alive( string $lock_content ): bool {
+		$pid_str = trim( $lock_content );
+		if ( '' === $pid_str || ! ctype_digit( $pid_str ) ) {
+			return false;
+		}
+		$pid = (int) $pid_str;
+		if ( $pid <= 0 ) {
+			return false;
+		}
+
+		if ( \function_exists( 'posix_kill' ) && \function_exists( 'posix_get_last_error' ) ) {
+			// Signal 0 sends nothing; it only checks whether the PID exists and is reachable.
+			// EPERM (process exists, owned by someone else) still counts as "alive".
+			if ( @posix_kill( $pid, 0 ) ) {
+				return true;
+			}
+			return \defined( 'POSIX_EPERM' ) ? POSIX_EPERM === posix_get_last_error() : 1 === posix_get_last_error();
+		}
+
+		if ( @is_dir( '/proc' ) ) {
+			return @is_dir( '/proc/' . $pid );
+		}
+
+		return false;
 	}
 
 	/**
