@@ -102,10 +102,10 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	 * @param string $source_path  Path to the source file.
 	 * @param string $archive_path Path within the archive.
 	 * @param bool   $compress     Whether to compress the file (ignored for TAR.GZ, always compressed).
-	 * @return void
+	 * @return bool True if written, false if skipped (source no longer exists).
 	 * @throws \RuntimeException If archive is not open or file cannot be added.
 	 */
-	public function add_file( string $source_path, string $archive_path, bool $compress = true ): void {
+	public function add_file( string $source_path, string $archive_path, bool $compress = true ): bool {
 		if ( null === $this->phar ) {
 			throw new \RuntimeException( \__( 'Archive is not open', 'backupridge' ) );
 		}
@@ -114,7 +114,7 @@ class TarGzHandler implements ArchiveHandlerInterface {
 			if ( \function_exists( 'backupridge_debug_log' ) ) {
 				\backupridge_debug_log( 'BackupRidge: Skipping missing file: ' . $source_path );
 			}
-			return;
+			return false;
 		}
 
 		try {
@@ -128,6 +128,8 @@ class TarGzHandler implements ArchiveHandlerInterface {
 				)
 			);
 		}
+
+		return true;
 	}
 
 	/**

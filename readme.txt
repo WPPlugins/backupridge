@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.29.1
+Stable tag: 1.29.2
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -208,6 +208,18 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.29.2 =
+**Reliability update: fixes for slow/tightly-limited hosts, backup verification, and remote storage retention.**
+
+* Fix: On hosts that hard-kill the backup process mid-run, file entries added just before the kill could be silently dropped from the archive while the backup still reported 100% complete. The checkpoint is now only advanced after the archive part has actually been closed, so a kill during close is retried instead of silently skipped.
+* Fix: On hosts whose real process-kill limit is shorter than what PHP reports, the backup now detects a stall and shrinks its own timing budget accordingly, instead of repeatedly losing the same slice to the same kill window.
+* Fix: Closing a large archive part or embedding a large database export could still be killed mid-operation on a tightly time-limited host; the plugin now learns this host's speed and defers these operations to the next resumption when there isn't enough time left to finish them safely.
+* Fix: Files that vanished or became unreadable between the file scan and the archive step were counted as successfully backed up, which could make the archive-completeness check introduced in 1.29.1 fail a backup that was actually complete. These files are now tracked and logged separately instead.
+* Fix: A backup that failed for a genuine reason could be automatically resumed and re-run, producing a second, unrelated error and abandoning the archive parts the failed run had already built. A hard failure now cancels any pending continuation and can no longer be resurrected.
+* Fix: The backup log's per-component built-in exclusion counts could report far more excluded data than a component actually contained, when multiple components shared the same scan area.
+* Fix: Testing an SFTP connection failed for a brand-new destination folder that didn't exist yet, even with fully correct credentials. It now succeeds as long as any parent directory exists, matching how the actual upload creates the folder.
+* Fix: If deleting one part of a multi-part backup from remote storage failed, retention cleanup silently left the rest of that backup's parts in place with no indication anything went wrong. A failed deletion now stops only that backup's cleanup and reports the error, without blocking cleanup of other backups.
 
 = 1.29.1 =
 **Reliability update: safer backup completion checks, retention fixes, and a new pin-to-keep option.**

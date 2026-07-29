@@ -882,6 +882,15 @@ class BackupEngine {
 			$message          = $this->format_failure_message( $e, $phase_at_failure );
 			$this->status->log_failure_summary( $message );
 			$this->task_manager->transition_status( $job_id, 'failed', $message );
+			// Mark this as a deliberate hard failure so Scheduler::resume_backup()'s
+			// stale-job recovery branch does not mistake it for a job the reconciler
+			// failed while it was legitimately waiting on a resumption, and resurrect
+			// it into a second, misleading run (#472).
+			\set_transient( 'backupridge_hard_failed_' . $job_id, '1', \DAY_IN_SECONDS );
+			// A terminal state must cancel pending work, exactly as the success path
+			// does, so a resumption already in the cron queue cannot fire against a
+			// job that just failed (#472).
+			\BackupRidge\Core\Scheduler::clear_all_resume_events( $job_id );
 			$job_after = $this->task_manager->get_job( $job_id );
 			if ( is_array( $job_after ) && ! empty( $job_after ) ) {
 				$this->send_failure_notification( $job_after );

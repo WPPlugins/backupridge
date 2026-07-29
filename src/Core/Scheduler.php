@@ -12,10 +12,12 @@
 namespace BackupRidge\Core;
 
 use Cron\CronExpression;
+use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Core\BackupEngine;
 use BackupRidge\Core\TaskManager;
 use BackupRidge\Progress\LogManager;
 use BackupRidge\Progress\StatusManager;
+use BackupRidge\Retention\RetentionPolicy;
 use BackupRidge\Utils\LockManager;
 use BackupRidge\Utils\ProgressFingerprint;
 use BackupRidge\Utils\ResumptionManager;
@@ -116,6 +118,17 @@ class Scheduler {
 
 	/** Maximum watchdog reschedule retries before marking a running job as failed. */
 	private const WATCHDOG_MAX_RETRIES = 15;
+
+	/**
+	 * Factor applied to resume_interval the first time the watchdog observes a slice
+	 * that ended without a voluntary hand-off (#473). ResumptionManager::adjust_interval()
+	 * only ever grows the interval, and only from a clean stop that reaches
+	 * schedule_resumption() -- a slice the host kills mid-run never reaches that code, so
+	 * on a host whose real limit is below what ini_get('max_execution_time') reports the
+	 * interval would otherwise never come back down and keeps re-losing slices to the
+	 * same kill window.
+	 */
+	private const KILL_INTERVAL_SHRINK_FACTOR = 0.6;
 
 	/**
 	 * Minimum grace period (seconds) granted to a job in the archive-finalize step.
@@ -414,15 +427,20 @@ class Scheduler {
 			}
 		} else {
 			if ( 'running' !== $status ) {
+				// A job BackupEngine deliberately hard-failed (#472) carries this marker and
+				// must never be resurrected, even if its resumption_count matches -- that
+				// failure is final, unlike the reconciler case below.
+				$hard_failed = false !== \get_transient( 'backupridge_hard_failed_' . $job_id );
 				// Job was likely marked failed by the stale-job reconciler while waiting
 				// for resumption. Attempt recovery: re-transition to running.
-				if ( 'failed' === $status && ( $job['resumption_count'] ?? 0 ) === $resumption_number ) {
+				if ( 'failed' === $status && ! $hard_failed && ( $job['resumption_count'] ?? 0 ) === $resumption_number ) {
 					$this->log_resumption_rejected( $job_id, $resumption_number, $status, 'recovering stale-failed job' );
 					$this->task_manager->transition_status( $job_id, 'running' );
 					// Extended idle window (10 min) so status poll does not re-fail immediately on flaky hosts.
 					\set_transient( 'backupridge_recovered_at_' . $job_id, (string) \time(), 600 );
 				} else {
-					$this->log_resumption_rejected( $job_id, $resumption_number, $status, 'must be running for resumption' );
+					$reason = ( 'failed' === $status && $hard_failed ) ? 'hard-failed job, resumption not resurrected' : 'must be running for resumption';
+					$this->log_resumption_rejected( $job_id, $resumption_number, $status, $reason );
 					return;
 				}
 			}
@@ -780,6 +798,7 @@ class Scheduler {
 				if ( 0 === $retry_count ) {
 					\set_transient( $first_retry_key, (string) ( $job['updated_at'] ?? \time() ), 600 );
 					\set_transient( $first_retry_fp_key, ProgressFingerprint::get( $job_id ), 600 );
+					$this->shrink_resume_interval_after_kill( $job_id, $job, $log_manager );
 				}
 				\set_transient( $retry_key, (string) ( $retry_count + 1 ), 600 );
 				\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
@@ -817,6 +836,54 @@ class Scheduler {
 		if ( null !== $jqm ) {
 			$jqm->drain_queue();
 		}
+	}
+
+	/**
+	 * Shrink a job's resume_interval the first time the watchdog observes it ended
+	 * without a voluntary hand-off (#473).
+	 *
+	 * A clean slice reaches ResumptionManager::schedule_resumption(), which calls
+	 * adjust_interval() and persists the result; that path only ever grows the interval.
+	 * Reaching this method means the previous slice never got there -- the host almost
+	 * certainly killed the PHP process mid-run -- so nothing has ever fed that
+	 * observation back into the budget. Left alone, a host whose real kill window is
+	 * shorter than resume_interval keeps re-losing the same slice indefinitely. No-op
+	 * once the interval is already at (or below) resume_interval_min; there is nothing
+	 * left to learn once pinned to the admin's configured floor.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string               $job_id      Job ID.
+	 * @param array<string, mixed> $job         Job array (pre-update).
+	 * @param LogManager           $log_manager Log manager for the job's backup log.
+	 * @return void
+	 */
+	private function shrink_resume_interval_after_kill( string $job_id, array $job, LogManager $log_manager ): void {
+		$settings     = \get_option( 'backupridge_settings', [] );
+		$min_interval = (int) ( $settings['resume_interval_min'] ?? 60 );
+		$current      = (int) ( $job['resume_interval'] ?? $min_interval );
+
+		if ( $current <= $min_interval ) {
+			return;
+		}
+
+		$shrunk = max( $min_interval, (int) floor( $current * self::KILL_INTERVAL_SHRINK_FACTOR ) );
+		if ( $shrunk >= $current ) {
+			return;
+		}
+
+		$this->task_manager->update_job( $job_id, [ 'resume_interval' => $shrunk ] );
+
+		$log_manager->log(
+			$job_id,
+			'warning',
+			\sprintf(
+				/* translators: 1: previous budget in seconds, 2: new budget in seconds. */
+				\__( 'Watchdog: previous slice ended without a hand-off (likely killed by the host before it could hand off); shrinking resumption budget from %1$ds to %2$ds.', 'backupridge' ),
+				$current,
+				$shrunk
+			)
+		);
 	}
 
 	/**
@@ -1053,20 +1120,21 @@ class Scheduler {
 	/**
 	 * Enforce retention policy (backupridge_cleanup fires).
 	 *
-	 * Applies global retention_count only to jobs without a schedule_id.
+	 * {@see SettingsManager::get_effective_retention_spec()}) only to jobs without a
+	 * (cleanup_schedule_retention).
 	 *
 	 * `type => 'import'` jobs (adopted via "scan for unregistered backups" or the restore
 	 * upload UI, #429) are excluded from the pool entirely: adopting a pre-existing archive
 	 * is presented to the user as a purely additive, read-only operation, so it must never
-	 * itself trigger deletion of the site's real backups by pushing them past retention_count.
+	 * itself trigger deletion of the site's real backups by pushing them past retention.
 	 *
+	 *
+	 * @since 1.30.0 Routed through {@see RetentionPolicy} so GFS and count mode share one
+	 *               keep/delete code path (#413).
 	 *
 	 * @return void
 	 */
 	public function cleanup_old_backups(): void {
-		$settings        = \get_option( 'backupridge_settings', [] );
-		$retention_count = (int) ( $settings['retention_count'] ?? 3 );
-
 		$result    = $this->task_manager->list_jobs( 1, 1000 );
 		$completed = \array_filter(
 			$result['jobs'],
@@ -1075,19 +1143,13 @@ class Scheduler {
 				if ( 'complete' !== $s && 'complete_with_warnings' !== $s ) {
 					return false;
 				}
-				// Adopted/imported backups never count toward or against retention_count (#429).
+				// Adopted/imported backups never count toward or against retention (#429).
 				if ( 'import' === ( $j['type'] ?? '' ) ) {
 					return false;
 				}
 				$sid = $j['schedule_id'] ?? null;
 				return null === $sid || '' === $sid;
 			}
-		);
-
-		// Sort oldest first.
-		\usort(
-			$completed,
-			fn( $a, $b ) => ( $a['created_at'] ?? 0 ) <=> ( $b['created_at'] ?? 0 )
 		);
 
 		// Baseline jobs a surviving incremental still depends on must never be pruned here,
@@ -1103,38 +1165,97 @@ class Scheduler {
 
 		// Nor may a backup the user has explicitly pinned as "keep forever" (#421). Same
 		// semantics as the baseline/full-backup protections above: pinned stems may cause the
-		// policy to retain more than retention_count, never less.
+		// policy to retain more than the configured policy would otherwise, never less.
 		foreach ( PinManager::get_pinned_stems() as $pinned_stem ) {
 			$protected_stems[ $pinned_stem ] = true;
 		}
 
-		$completed_count = \count( $completed );
-		$to_delete       = \max( 0, $completed_count - $retention_count );
-		if ( $to_delete > 0 && \function_exists( 'backupridge_debug_log' ) ) {
-			\backupridge_debug_log(
-				\sprintf(
-					'Retention cleanup: %d complete jobs, retention_count=%d, deleting %d oldest',
-					$completed_count,
-					$retention_count,
-					$to_delete
-				)
-			);
+		// Build the run set for this partition, keyed by job id (unique and always present,
+		// unlike backup_name_stem) so the evaluator's delete list maps back to job rows even
+		// when a stem is missing. Canonical timestamp mirrors get_complete_job_run_map() (#411).
+		$runs       = [];
+		$jobs_by_id = [];
+		foreach ( $completed as $job_row ) {
+			$job_id = (string) ( $job_row['id'] ?? '' );
+			if ( '' === $job_id ) {
+				continue;
+			}
+			$jobs_by_id[ $job_id ] = $job_row;
+			$runs[]                = [
+				'key' => $job_id,
+				'ts'  => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+			];
 		}
-		for ( $i = 0; $i < $to_delete; $i++ ) {
-			$job_row = $completed[ $i ];
-			$stem    = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
+
+		$spec      = SettingsManager::get_effective_retention_spec();
+		$policy    = new RetentionPolicy( $spec, \wp_timezone() );
+		$evaluated = $policy->evaluate( $runs );
+
+		// Subtract protected baselines from the evaluator's delete list; never add to it.
+		$candidate_delete = [];
+		foreach ( $evaluated['delete'] as $job_id ) {
+			$job_row = $jobs_by_id[ $job_id ] ?? null;
+			if ( null === $job_row ) {
+				continue;
+			}
+			$stem = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
 			if ( '' !== $stem && isset( $protected_stems[ $stem ] ) ) {
 				continue;
 			}
-			if ( \function_exists( 'backupridge_debug_log' ) ) {
-				\backupridge_debug_log(
+			$candidate_delete[] = $job_id;
+		}
+
+		// Delete oldest-first, matching the pre-GFS behavior (the evaluator's own delete
+		// list is newest-first among non-kept runs).
+		\usort(
+			$candidate_delete,
+			static function ( string $a, string $b ) use ( $jobs_by_id ): int {
+				$ts_a = (int) ( $jobs_by_id[ $a ]['backup_start_time'] ?? $jobs_by_id[ $a ]['created_at'] ?? 0 );
+				$ts_b = (int) ( $jobs_by_id[ $b ]['backup_start_time'] ?? $jobs_by_id[ $b ]['created_at'] ?? 0 );
+				return $ts_a <=> $ts_b;
+			}
+		);
+
+		// Deletion cap: a misconfigured policy must degrade to "deleted less than intended",
+		// never to a surprise bulk purge.
+		$partition_size = \count( $runs );
+		if ( $partition_size > 0 && \count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
+			$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
+			if ( ! $allow_bulk ) {
+				\do_action(
+					'backupridge_retention_error',
 					\sprintf(
-						'Retention cleanup: deleting job %s',
-						(string) ( $job_row['id'] ?? '' )
+						'Retention cleanup: deletion cap tripped (%d of %d runs), skipping pass',
+						\count( $candidate_delete ),
+						$partition_size
 					)
 				);
+				return;
 			}
-			$this->delete_job_with_files( $job_row );
+		}
+
+		$dry_run       = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
+		$delete_lookup = array_fill_keys( $candidate_delete, true );
+
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			foreach ( $runs as $run ) {
+				$key = $run['key'];
+				if ( isset( $evaluated['keep'][ $key ] ) ) {
+					\backupridge_debug_log( \sprintf( 'retention: keep %s (%s)', $key, $evaluated['keep'][ $key ] ) );
+				} elseif ( isset( $delete_lookup[ $key ] ) ) {
+					\backupridge_debug_log( \sprintf( 'retention: %sdelete %s', $dry_run ? 'dry-run ' : '', $key ) );
+				} else {
+					\backupridge_debug_log( \sprintf( 'retention: keep %s (protected)', $key ) );
+				}
+			}
+		}
+
+		if ( $dry_run ) {
+			return;
+		}
+
+		foreach ( $candidate_delete as $job_id ) {
+			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
 		}
 	}
 

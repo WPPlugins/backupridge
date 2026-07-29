@@ -50,6 +50,11 @@ class SftpProvider extends AbstractProvider {
 	/**
 	 * Test the SFTP connection.
 	 *
+	 * Checks the configured remote path or its nearest existing ancestor, rather
+	 * than requiring the exact configured path to already exist: upload_file()
+	 * creates missing directories on demand, so a not-yet-created subdirectory
+	 * shouldn't fail the connection test.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @return bool True if connection and authentication succeed.
@@ -57,9 +62,18 @@ class SftpProvider extends AbstractProvider {
 	public function test_connection(): bool {
 		try {
 			$sftp = $this->connect();
-			// Verify remote path is accessible.
-			$stat = $this->sftp_fn->stat( $sftp, $this->get_sftp_remote_path() );
-			return false !== $stat;
+			$path = $this->get_sftp_remote_path();
+			$path = '' !== $path ? $path : '/';
+
+			while ( true ) {
+				if ( false !== $this->sftp_fn->stat( $sftp, $path ) ) {
+					return true;
+				}
+				if ( '/' === $path ) {
+					return false;
+				}
+				$path = dirname( $path );
+			}
 		} catch ( \RuntimeException $e ) {
 			return false;
 		}

@@ -11,6 +11,8 @@
 
 namespace BackupRidge\Storage;
 
+use BackupRidge\Admin\SettingsManager;
+use BackupRidge\Retention\RetentionPolicy;
 use BackupRidge\Utils\BackupAbortedException;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionRequiredException;
@@ -668,23 +670,36 @@ class StorageManager {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param AbstractProvider        $provider        Storage provider.
-	 * @param int                     $retention_count Number of backups to retain.
-	 * @param array<int, string>|null $trusted_stems   Optional. Stems (without part suffix) that belong
-	 *                                                 to completed backup jobs. When provided, only
-	 *                                                 matching groups participate in retention.
-	 * @param array<int, string>|null $protected_stems Optional. Baseline stems to never delete.
-	 * @param array<string, int>|null $run_map         Optional. Stem => canonical run timestamp (job
-	 *                                                 `backup_start_time` or `created_at`), from
-	 *                                                 {@see get_complete_job_run_map()}. When provided,
-	 *                                                 this is the sole input for keep/delete ordering;
-	 *                                                 provider `modified` is used only when a group's
-	 *                                                 stem is absent from the map.
+	 * @param AbstractProvider                                                 $provider        Storage provider.
+	 * @param int                                                              $retention_count Number of backups to retain. Ignored when $spec
+	 *                                                                                          is given; otherwise folded into the GFS spec shape
+	 *                                                                                          as `{last: $retention_count}` (#413).
+	 * @param array<int, string>|null                                          $trusted_stems   Optional. Stems (without part suffix) that belong
+	 *                                                                                          to completed backup jobs. When provided, only
+	 *                                                                                          matching groups participate in retention.
+	 * @param array<int, string>|null                                          $protected_stems Optional. Baseline stems to never delete.
+	 * @param array<string, int>|null                                          $run_map         Optional. Stem => canonical run timestamp (job
+	 *                                                                                          `backup_start_time` or `created_at`), from
+	 *                                                                                          {@see get_complete_job_run_map()}. When provided,
+	 *                                                                                          this is the sole input for keep/delete ordering;
+	 *                                                                                          provider `modified` is used only when a group's
+	 *                                                                                          stem is absent from the map.
+	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int}|null $spec Optional. GFS
+	 *                                                 spec from {@see SettingsManager::get_effective_retention_spec()}.
+	 *                                                 When null, $retention_count drives count mode.
 	 */
-	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null ): void {
-		if ( $retention_count <= 0 ) {
+	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null, ?array $spec = null ): void {
+		if ( null === $spec && $retention_count <= 0 ) {
 			return;
 		}
+
+		$effective_spec = $spec ?? [
+			'last'    => $retention_count,
+			'daily'   => 0,
+			'weekly'  => 0,
+			'monthly' => 0,
+			'yearly'  => 0,
+		];
 
 		try {
 			$files = $provider->list_files();
@@ -727,18 +742,28 @@ class StorageManager {
 				}
 			}
 
-			if ( count( $trusted_groups ) <= $retention_count ) {
+			// Build the run set for this partition — key is the group's stem (already unique),
+			// ts is the canonical run timestamp (job record, not provider mtime, #411).
+			$groups_by_key = [];
+			$runs          = [];
+			foreach ( $trusted_groups as $group ) {
+				$key = (string) $group['key'];
+				if ( '' === $key ) {
+					continue;
+				}
+				$groups_by_key[ $key ] = $group;
+				$runs[]                = [
+					'key' => $key,
+					'ts'  => self::resolve_group_decision_ts( $group, $run_map ),
+				];
+			}
+
+			if ( [] === $runs ) {
 				return;
 			}
 
-			// Sort by canonical run timestamp (oldest first) — the job record's map, not the
-			// provider's mtime (#411). See enforce_retention() docblock.
-			usort(
-				$trusted_groups,
-				static function ( array $a, array $b ) use ( $run_map ): int {
-					return self::resolve_group_decision_ts( $a, $run_map ) <=> self::resolve_group_decision_ts( $b, $run_map );
-				}
-			);
+			$policy    = new RetentionPolicy( $effective_spec, \wp_timezone() );
+			$evaluated = $policy->evaluate( $runs );
 
 			$protected_lookup = null !== $protected_stems
 				? array_fill_keys( array_map( 'strval', $protected_stems ), true )
@@ -752,18 +777,89 @@ class StorageManager {
 				$protected_lookup[ $pinned_stem ] = true;
 			}
 
-			$to_delete = count( $trusted_groups ) - $retention_count;
-			for ( $i = 0; $i < $to_delete; ++$i ) {
-				$group = $trusted_groups[ $i ];
-				if ( isset( $protected_lookup[ (string) $group['key'] ] ) ) {
-					\do_action( 'backupridge_retention_baseline_protected', $group, $provider );
+			// Subtract protected baselines from the evaluator's delete list; never add to it.
+			$candidate_delete = [];
+			foreach ( $evaluated['delete'] as $key ) {
+				if ( isset( $protected_lookup[ $key ] ) ) {
+					\do_action( 'backupridge_retention_baseline_protected', $groups_by_key[ $key ], $provider );
 					continue;
 				}
-				$ids = $group['ids'];
-				foreach ( $ids as $id ) {
-					if ( is_string( $id ) && '' !== $id ) {
-						$provider->delete_file( $id );
+				$candidate_delete[] = $key;
+			}
+
+			// Delete oldest-first, matching the pre-GFS behavior.
+			$ts_by_key = array_column( $runs, 'ts', 'key' );
+			\usort(
+				$candidate_delete,
+				static fn( string $a, string $b ): int => ( $ts_by_key[ $a ] ?? 0 ) <=> ( $ts_by_key[ $b ] ?? 0 )
+			);
+
+			// Deletion cap: a misconfigured policy must degrade to "deleted less than intended",
+			// never to a surprise bulk purge.
+			// $runs is never empty here (checked above), so $partition_size is always > 0.
+			$partition_size = count( $runs );
+			if ( count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
+				$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
+				if ( ! $allow_bulk ) {
+					\do_action(
+						'backupridge_retention_error',
+						\sprintf(
+							'Retention: deletion cap tripped (%d of %d runs), skipping pass',
+							count( $candidate_delete ),
+							$partition_size
+						)
+					);
+					return;
+				}
+			}
+
+			$dry_run       = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
+			$delete_lookup = array_fill_keys( $candidate_delete, true );
+
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				foreach ( $runs as $run ) {
+					$key = $run['key'];
+					if ( isset( $evaluated['keep'][ $key ] ) ) {
+						\backupridge_debug_log( \sprintf( 'retention: keep %s (%s)', $key, $evaluated['keep'][ $key ] ) );
+					} elseif ( isset( $delete_lookup[ $key ] ) ) {
+						\backupridge_debug_log( \sprintf( 'retention: %sdelete %s', $dry_run ? 'dry-run ' : '', $key ) );
+					} else {
+						\backupridge_debug_log( \sprintf( 'retention: keep %s (protected)', $key ) );
 					}
+				}
+			}
+
+			if ( $dry_run ) {
+				return;
+			}
+
+			// A group is a split backup's parts sharing one stem. delete_file() can fail
+			// per-part (expired token, non-2xx response, missing object); if it does,
+			// remaining parts of that same group are left in place rather than attempted
+			// blind, since a caller could otherwise end up with an unrestorable partial
+			// group and no record that anything went wrong (#430).
+			foreach ( $candidate_delete as $key ) {
+				foreach ( $groups_by_key[ $key ]['ids'] as $id ) {
+					if ( ! is_string( $id ) || '' === $id ) {
+						continue;
+					}
+					if ( $provider->delete_file( $id ) ) {
+						continue;
+					}
+					if ( \function_exists( 'backupridge_debug_log' ) ) {
+						\backupridge_debug_log(
+							\sprintf( 'retention: delete_file failed for %s (group %s), aborting group', $id, $key )
+						);
+					}
+					\do_action(
+						'backupridge_retention_error',
+						\sprintf(
+							'Retention: failed to delete %s (group %s); remaining parts of this group left in place',
+							$id,
+							$key
+						)
+					);
+					continue 2;
 				}
 			}
 		} catch ( \Throwable $e ) {
@@ -774,12 +870,13 @@ class StorageManager {
 
 	/**
 	 * Compute the shared retention decision inputs used by every {@see enforce_retention()}
-	 * caller: the global retention_count, the trusted stems and canonical run-timestamp map
-	 * from complete jobs, and the protected baseline/full-backup stems.
+	 * caller: the global retention_count, the effective GFS spec, the trusted stems and
+	 * canonical run-timestamp map from complete jobs, and the protected baseline/full-backup
+	 * stems.
 	 *
 	 * @since 1.30.0
 	 *
-	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>}
+	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}}
 	 */
 	private function get_retention_context(): array {
 		$settings        = \get_option( 'backupridge_settings', [] );
@@ -797,6 +894,7 @@ class StorageManager {
 			'trusted_stems'   => $trusted_stems,
 			'protected_stems' => $protected_stems,
 			'run_map'         => $run_map,
+			'spec'            => SettingsManager::get_effective_retention_spec(),
 		];
 	}
 
@@ -869,7 +967,8 @@ class StorageManager {
 					$context['retention_count'],
 					$context['trusted_stems'],
 					$context['protected_stems'],
-					$context['run_map']
+					$context['run_map'],
+					$context['spec']
 				);
 			}
 
@@ -910,7 +1009,8 @@ class StorageManager {
 					$context['retention_count'],
 					$context['trusted_stems'],
 					$context['protected_stems'],
-					$context['run_map']
+					$context['run_map'],
+					$context['spec']
 				);
 			}
 

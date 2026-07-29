@@ -17,6 +17,7 @@ defined( 'ABSPATH' ) || exit;
 use BackupRidge\Archive\ArchiveManager;
 use BackupRidge\Contracts\ArchiveHandlerInterface;
 use BackupRidge\Files\ExclusionManager;
+use BackupRidge\Utils\ArchiveOperationEstimator;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Utils\MemoryManager;
@@ -202,6 +203,10 @@ class FileBackup {
 		// in checkpoints. Used so the empty-archive guard stays correct even when the
 		// finalize step runs on a segment that itself added no new files (#280).
 		$files_added_total = (int) ( $checkpoints['files_added_total'] ?? 0 );
+		// Files that vanished or became unreadable between scan and add — tracked
+		// separately so they never inflate files_added_total (and thus the entry-count
+		// verification's expected_entries), while still being visible in logs (#471).
+		$files_skipped_total = (int) ( $checkpoints['files_skipped_total'] ?? 0 );
 		foreach ( $components as $component => $enabled ) {
 			if ( ! $enabled || 'database' === $component ) {
 				continue;
@@ -496,9 +501,13 @@ class FileBackup {
 
 		$max_size_bytes = (int) ( $settings['archive_max_size_mb'] ?? 100 ) * 1024 * 1024;
 		$stall_fp_arg   = ( '' !== $stall_request_fingerprint ) ? $stall_request_fingerprint : null;
+		// Learned close throughput (seconds/MB), fetched once per call rather than per file
+		// so the budget checks below stay cheap arithmetic (#478).
+		$close_seconds_per_mb = ArchiveOperationEstimator::get_close_seconds_per_mb();
 
 		foreach ( $component_index as $component => $comp_summary ) {
 			$this->status->set_current_component( $component );
+			$component_skipped = 0;
 			// Lazy-load file list: from fresh scan memory, or from per-component manifest file.
 			if ( isset( $fresh_scan_data[ $component ] ) ) {
 				$root  = $fresh_scan_data[ $component ]['root'];
@@ -584,7 +593,7 @@ class FileBackup {
 					return []; // Resuming: next segment runs in a new process with fresh memory.
 				}
 
-				list( $processed, $stopped_early, $batch_unflushed, $aborted ) = $this->process_batch(
+				list( $processed, $stopped_early, $batch_unflushed, $aborted, $written, $skipped ) = $this->process_batch(
 					$batches[ $i ],
 					$start_offset,
 					$root,
@@ -595,12 +604,16 @@ class FileBackup {
 					$base_processed + $cumulative_processed,
 					$total_file_count,
 					$abort_check,
-					$persist_mid_batch
+					$persist_mid_batch,
+					$close_seconds_per_mb
 				);
-				$files_added_total               += $processed;
-				$checkpoints['files_added_total'] = $files_added_total;
-				$cumulative_processed            += $processed;
-				$made_progress                    = true;
+				$files_added_total                 += $written;
+				$checkpoints['files_added_total']   = $files_added_total;
+				$files_skipped_total               += $skipped;
+				$checkpoints['files_skipped_total'] = $files_skipped_total;
+				$component_skipped                 += $skipped;
+				$cumulative_processed              += $processed;
+				$made_progress                      = true;
 
 				if ( ! empty( $aborted ) ) {
 					$total_unflushed_bytes                            = 0;
@@ -641,28 +654,43 @@ class FileBackup {
 				unset( $checkpoints[ $offset_cp_key ] );
 
 				// Flush and persist: tie checkpoint persistence to archive flushes for
-				// data consistency. Triggers: (1) size threshold, (2) 20 s safety net.
-				$now                = \microtime( true );
-				$time_since_persist = $now - $last_checkpoint_time;
-				$should_persist     = ( $total_unflushed_bytes >= $flush_threshold )
-					|| ( $total_unflushed_bytes > 0 && $time_since_persist >= 20.0 );
+				// data consistency. Triggers: (1) size threshold, (2) 20 s safety net,
+				// (3) the buffered bytes' estimated close time would exceed the remaining
+				// budget — flushing now, while still small, bounds how long a single
+				// end_batch() can run instead of letting it grow until deadline (#478).
+				$now                 = \microtime( true );
+				$time_since_persist  = $now - $last_checkpoint_time;
+				$budget_forces_flush = $total_unflushed_bytes > 0
+					&& $this->resumption->exceeds_budget_for( ArchiveOperationEstimator::estimate_seconds( $total_unflushed_bytes, $close_seconds_per_mb ) );
+				$should_persist      = ( $total_unflushed_bytes >= $flush_threshold )
+					|| ( $total_unflushed_bytes > 0 && $time_since_persist >= 20.0 )
+					|| $budget_forces_flush;
 
 				if ( $should_persist ) {
-					// Persist checkpoint before expensive archive close so a host kill during
-					// ZipArchive::close() does not lose the file position.
-					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
-					$last_checkpoint_time = $now;
-
-					$handler->end_batch();
+					// Close (commit to the ZIP central directory) before persisting the
+					// checkpoint. A host kill during ZipArchive::close() leaves the previous
+					// part contents intact but discards whatever was buffered since the last
+					// successful close; persisting the checkpoint first would advance it past
+					// entries that were never durably written, and the resumption would skip
+					// them forever. Closing first means a kill here only costs a redo of this
+					// batch (add_file() overwrite semantics make that idempotent) instead of
+					// silent data loss (#470).
+					$this->end_batch_and_record( $handler, $total_unflushed_bytes );
 					$total_unflushed_bytes = 0;
 					$flush_threshold       = $this->calculate_flush_threshold( $handler, $max_size_bytes );
+
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$last_checkpoint_time = $now;
 				}
 			}
 
 			if ( $total_unflushed_bytes > 0 ) {
+				// Same ordering as above: commit before persisting (#470).
+				$this->end_batch_and_record( $handler, $total_unflushed_bytes );
+				$total_unflushed_bytes                            = 0;
+				$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
 				$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
-				$handler->end_batch();
-				$total_unflushed_bytes = 0;
 			}
 
 			$cp_key                 = 'files_' . $component . '_complete';
@@ -680,6 +708,18 @@ class FileBackup {
 					size_format( $component_bytes, 2 )
 				)
 			);
+			if ( $component_skipped > 0 ) {
+				$this->status->log(
+					$job_id,
+					'warning',
+					sprintf(
+						/* translators: 1: component name, 2: number of skipped files */
+						__( 'Component %1$s: %2$d files disappeared or became unreadable between scan and archive (skipped).', 'backupridge' ),
+						$component,
+						$component_skipped
+					)
+				);
+			}
 		}
 
 		// Entering the archive-finalize step (embed DB + close). Mark it so the
@@ -699,16 +739,52 @@ class FileBackup {
 			$db_file   = $temp_dir . '/' . $base_name . '_database.sql';
 			if ( \file_exists( $db_file ) && \is_readable( $db_file ) ) {
 				$db_size = (int) \filesize( $db_file );
+
+				// add_file() on a large .sql immediately followed by end_batch() has no
+				// checkpoint in between, so it is uninterruptible: unlike the file-batch
+				// loop, there is nothing buffered yet to lose by deferring. Estimate the
+				// cost from observed throughput and hand off to a fresh slice with enough
+				// budget rather than starting it and risking a host kill mid-embed (#478).
+				$embed_seconds_per_mb = ArchiveOperationEstimator::get_embed_seconds_per_mb();
+				$estimated_seconds    = ArchiveOperationEstimator::estimate_seconds( $db_size, $embed_seconds_per_mb );
+				if ( $this->resumption->exceeds_budget_for( $estimated_seconds ) ) {
+					$this->status->log(
+						$job_id,
+						'info',
+						sprintf(
+							/* translators: 1: estimated seconds needed, 2: database file size */
+							__( 'Deferring database embed (estimated %1$ds for %2$s, an uninterruptible operation) to a fresh slice with more budget.', 'backupridge' ),
+							(int) \ceil( $estimated_seconds ),
+							size_format( $db_size, 2 )
+						)
+					);
+					$this->persist_checkpoints( $job_id, $checkpoints, true );
+					$this->resumption->schedule_resumption( $job_id, $this->resumption->interval_needed_for( $estimated_seconds ) );
+					return []; // Unreachable: schedule_resumption() throws.
+				}
+
 				$this->status->log( $job_id, 'info', sprintf( 'Adding database file to archive: %s (%s)', basename( $db_file ), size_format( $db_size, 2 ) ) );
 				// Add database file to archive with path: database/{job_id}_database.sql.
-				$handler->add_file( $db_file, 'database/' . \basename( $db_file ), true );
-				$this->status->add_bytes_processed( $db_size ); // Include in uncompressed "size on disk" total.
+				$embed_started = \microtime( true );
+				$db_written    = $handler->add_file( $db_file, 'database/' . \basename( $db_file ), true );
 				$handler->end_batch(); // Check size after adding DB file (may be large).
-				// Count database file as added and persist so a resumption mid-finalize
-				// does not re-embed it (#280); refresh the lock/timer around the add (#278).
-				++$files_added_total;
-				$checkpoints['db_embedded']       = true;
-				$checkpoints['files_added_total'] = $files_added_total;
+				ArchiveOperationEstimator::record_embed_duration( $db_size, \microtime( true ) - $embed_started );
+				// db_embedded is set regardless of $db_written: the file already vanished by the
+				// time add_file() ran, so a resumption re-attempting the embed would find nothing
+				// to add either. Only the counters differ, so verify_archive_entry_count() (#402)
+				// stays honest about what was actually written (#471).
+				$checkpoints['db_embedded'] = true;
+				if ( $db_written ) {
+					$this->status->add_bytes_processed( $db_size ); // Include in uncompressed "size on disk" total.
+					// Count database file as added and persist so a resumption mid-finalize
+					// does not re-embed it (#280); refresh the lock/timer around the add (#278).
+					++$files_added_total;
+					$checkpoints['files_added_total'] = $files_added_total;
+				} else {
+					++$files_skipped_total;
+					$checkpoints['files_skipped_total'] = $files_skipped_total;
+					$this->status->log( $job_id, LogManager::LEVEL_ERROR, sprintf( 'Database file disappeared before it could be archived: %s', $db_file ) );
+				}
 				$this->persist_checkpoints( $job_id, $checkpoints, true );
 				$this->resumption->record_activity();
 			} else {
@@ -936,10 +1012,11 @@ class FileBackup {
 	 * @param int                                        $processed_before_batch  Cumulative files processed before this batch (for progress UI). Use -1 to skip progress updates.
 	 * @param int                                        $total_file_count        Total file count for progress (0 = do not report).
 	 * @param callable|null                              $abort_check             Optional. Callable(): bool; when true, stop and return aborted flag.
-	 * @param callable|null                              $persist_before_end_batch Optional. Callable( int $next_file_index ): void; persist checkpoints before inner end_batch().
-	 * @return array{0: int, 1: bool, 2: int, 3: bool} [files_processed, stopped_early, unflushed_bytes, aborted].
+	 * @param callable|null                              $persist_mid_batch_checkpoint Optional. Callable( int $next_file_index ): void; persists the checkpoint after the inner end_batch() has committed it (#470).
+	 * @param float                                      $close_seconds_per_mb    Optional. Learned close throughput (seconds/MB, from ArchiveOperationEstimator::get_close_seconds_per_mb()); 0.0 disables the budget-aware early flush (#478).
+	 * @return array{0: int, 1: bool, 2: int, 3: bool, 4: int, 5: int} [files_processed, stopped_early, unflushed_bytes, aborted, files_written, files_skipped].
 	 */
-	private function process_batch( array $files, int $start_offset, string $root, string $component, array $job, ArchiveHandlerInterface $handler, int $flush_threshold, int $processed_before_batch = -1, int $total_file_count = 0, ?callable $abort_check = null, ?callable $persist_before_end_batch = null ): array {
+	private function process_batch( array $files, int $start_offset, string $root, string $component, array $job, ArchiveHandlerInterface $handler, int $flush_threshold, int $processed_before_batch = -1, int $total_file_count = 0, ?callable $abort_check = null, ?callable $persist_mid_batch_checkpoint = null, float $close_seconds_per_mb = 0.0 ): array {
 		$settings     = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
 		$skip_ext_str = $settings['skip_compression_extensions'] ?? 'jpg,jpeg,png,gif,zip,rar,7z,tar,gz,bz2';
 		$skip_exts    = array_map( 'trim', explode( ',', strtolower( $skip_ext_str ) ) );
@@ -947,7 +1024,13 @@ class FileBackup {
 		$time_check_interval = (int) apply_filters( 'backupridge_file_batch_interval', 50 );
 		$time_check_interval = max( 1, min( 500, $time_check_interval ) );
 
+		// $count tracks files iterated (written or skipped) — it drives the mid-batch
+		// resume offset and progress UI. $written/$skipped are the honest split of that
+		// total: only $written feeds files_added_total, so a skip can never inflate the
+		// entry-count verification's expected_entries (#471).
 		$count             = 0;
+		$written           = 0;
+		$skipped           = 0;
 		$bytes_since_flush = 0;
 		$file_count        = count( $files );
 		for ( $idx = $start_offset; $idx < $file_count; $idx++ ) {
@@ -956,6 +1039,7 @@ class FileBackup {
 
 			if ( ! \file_exists( $path ) || ! \is_readable( $path ) ) {
 				++$count;
+				++$skipped;
 				continue;
 			}
 
@@ -963,10 +1047,16 @@ class FileBackup {
 			$ext      = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
 			$compress = ! in_array( $ext, $skip_exts, true );
 
-			$handler->add_file( $path, $rel_path, $compress );
-			$this->status->add_bytes_processed( $file_info['size'] );
+			// The handler re-checks existence immediately before writing: the file can
+			// still vanish in the gap between the check above and here (#471).
+			if ( $handler->add_file( $path, $rel_path, $compress ) ) {
+				$this->status->add_bytes_processed( $file_info['size'] );
+				$bytes_since_flush += $file_info['size'];
+				++$written;
+			} else {
+				++$skipped;
+			}
 			$this->status->set_current_item( basename( $path ) );
-			$bytes_since_flush += $file_info['size'];
 			++$count;
 
 			// Run the periodic checks on a file-count tick OR once enough bytes have
@@ -974,8 +1064,13 @@ class FileBackup {
 			// components with few but large files (a handful of big media files): with a
 			// count-only gate they bypass every size/split and resumption check, so a
 			// part balloons far past the configured max and should_resume() is never
-			// evaluated while the large files are added (#270).
-			$flush_due = ( $bytes_since_flush >= $flush_threshold );
+			// evaluated while the large files are added (#270). Also flush early when the
+			// estimated close time for what's currently buffered would exceed the
+			// remaining budget — this bounds how large end_batch() (an uninterruptible
+			// operation) can grow as the deadline approaches, instead of only discovering
+			// the risk once should_resume() itself trips with little margin left (#478).
+			$flush_due = ( $bytes_since_flush >= $flush_threshold )
+				|| ( $bytes_since_flush > 0 && $this->resumption->exceeds_budget_for( ArchiveOperationEstimator::estimate_seconds( $bytes_since_flush, $close_seconds_per_mb ) ) );
 			if ( 0 === ( $count % $time_check_interval ) || $flush_due ) {
 				// Refresh the lock heartbeat on this tick, not only once the whole batch
 				// finishes. A batch is only fully accounted for (record_activity() called)
@@ -992,24 +1087,43 @@ class FileBackup {
 				}
 				if ( null !== $abort_check && $abort_check() ) {
 					$handler->close();
-					return [ $count, true, 0, true ];
+					return [ $count, true, 0, true, $written, $skipped ];
 				}
 				if ( $this->resumption->should_resume() ) {
 					$handler->close();
-					return [ $count, true, 0, false ];
+					return [ $count, true, 0, false, $written, $skipped ];
 				}
 
 				if ( $flush_due ) {
-					if ( null !== $persist_before_end_batch ) {
-						$persist_before_end_batch( $idx + 1 );
+					// Close before persisting the mid-batch checkpoint, same reasoning as the
+					// end-of-batch flush above: a kill during end_batch() must not leave the
+					// checkpoint pointing past entries that were never durably committed (#470).
+					$this->end_batch_and_record( $handler, $bytes_since_flush );
+					if ( null !== $persist_mid_batch_checkpoint ) {
+						$persist_mid_batch_checkpoint( $idx + 1 );
 					}
-					$handler->end_batch();
 					$bytes_since_flush = 0;
 				}
 			}
 		}
 
-		return [ $count, false, $bytes_since_flush, false ];
+		return [ $count, false, $bytes_since_flush, false, $written, $skipped ];
+	}
+
+	/**
+	 * Commit buffered archive data via end_batch(), timing the call so
+	 * ArchiveOperationEstimator can learn this host's close throughput (#478).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param ArchiveHandlerInterface $handler Archive handler instance.
+	 * @param int                     $bytes   Buffered (uncompressed) bytes this close is committing.
+	 * @return void
+	 */
+	private function end_batch_and_record( ArchiveHandlerInterface $handler, int $bytes ): void {
+		$started = \microtime( true );
+		$handler->end_batch();
+		ArchiveOperationEstimator::record_close_duration( $bytes, \microtime( true ) - $started );
 	}
 
 	/**
@@ -1323,13 +1437,48 @@ class FileBackup {
 	 * @param string                $component            Component name.
 	 * @param string                $root                 Component root directory.
 	 * @param ExclusionManager|null $exclusion_override   Optional. Exclusion rules override for this scan.
-	 * @return array{files: array<int, array{path: string, size: int}>, excluded_builtin_count: int, excluded_builtin_bytes: int} Filtered file list plus built-in-exclusion stats (#404).
+	 * @return array{files: array<int, array{path: string, size: int}>, excluded_builtin_count: int, excluded_builtin_bytes: int} Filtered file list plus built-in-exclusion stats (#404, #474).
 	 */
 	private function scan_and_filter_component( string $component, string $root, ?ExclusionManager $exclusion_override = null ): array {
 		$scan_result = $this->scanner->scan( $root, $exclusion_override );
-		$files       = $scan_result['files'];
+		$keep        = $this->component_scope_predicate( $component );
 
-		// Exclude files under those roots to avoid double-counting when multiple components selected.
+		$files = null === $keep ? $scan_result['files'] : array_values( array_filter( $scan_result['files'], $keep ) );
+
+		// The built-in-exclusion disclosure (#404) must reflect only the files that would
+		// otherwise have landed in *this* component, not the whole scanned tree — otherwise
+		// wp_content_other and wp_core both report every excluded file under their (wider)
+		// scan roots, double-counting the same files and wildly overstating what's missing (#474).
+		$excluded_builtin_files = null === $keep
+			? $scan_result['excluded_builtin_files']
+			: array_values( array_filter( $scan_result['excluded_builtin_files'], $keep ) );
+
+		$excluded_builtin_count = count( $excluded_builtin_files );
+		$excluded_builtin_bytes = array_sum( array_column( $excluded_builtin_files, 'size' ) );
+
+		return [
+			'files'                  => $files,
+			'excluded_builtin_count' => $excluded_builtin_count,
+			'excluded_builtin_bytes' => $excluded_builtin_bytes,
+		];
+	}
+
+	/**
+	 * Build the predicate used to narrow a whole-tree scan down to one component's scope.
+	 *
+	 * mu-plugins, uploads"; wp_core = "WordPress core files (wp-admin, wp-includes,
+	 * root-level PHP files)". Both scan a wider root than their component actually owns
+	 * (wp-content, public_html respectively) to avoid double-counting when multiple
+	 * components are selected together, so the wider scan must be narrowed back down —
+	 * for both the archived file list and the built-in-exclusion stats (#474).
+	 *
+	 * @since 1.29.2
+	 *
+	 * @param string $component Component name.
+	 * @return (callable(array{path: string, size: int}): bool)|null Predicate returning true to
+	 *         keep a file, or null when the component has no narrower scope than its scan root.
+	 */
+	private function component_scope_predicate( string $component ): ?callable {
 		if ( 'wp_content_other' === $component || 'other' === $component ) {
 			$exclude_prefixes = array_filter(
 				[
@@ -1340,39 +1489,28 @@ class FileBackup {
 				]
 			);
 			$exclude_prefixes = array_map( 'wp_normalize_path', $exclude_prefixes );
-			$files            = array_filter(
-				$files,
-				function ( $file_info ) use ( $exclude_prefixes ) {
-					$path = wp_normalize_path( $file_info['path'] );
-					foreach ( $exclude_prefixes as $prefix ) {
-						if ( '' !== $prefix && str_starts_with( $path, $prefix . '/' ) ) {
-							return false; // Excluded: under themes, plugins, mu-plugins, or uploads.
-						}
+
+			return function ( array $file_info ) use ( $exclude_prefixes ): bool {
+				$path = wp_normalize_path( $file_info['path'] );
+				foreach ( $exclude_prefixes as $prefix ) {
+					if ( '' !== $prefix && str_starts_with( $path, $prefix . '/' ) ) {
+						return false; // Excluded: under themes, plugins, mu-plugins, or uploads.
 					}
-					return true;
 				}
-			);
-			$files            = array_values( $files );
+				return true;
+			};
 		}
 
-		// Exclude wp-content to avoid double-counting when Core is selected with themes/plugins/uploads/wp_content_other.
 		if ( ( 'wp_core' === $component || 'core' === $component ) && defined( 'WP_CONTENT_DIR' ) ) {
 			$content_dir = wp_normalize_path( WP_CONTENT_DIR );
-			$files       = array_filter(
-				$files,
-				function ( $file_info ) use ( $content_dir ) {
-					$path = wp_normalize_path( $file_info['path'] );
-					return '' === $content_dir || ! str_starts_with( $path, $content_dir . '/' );
-				}
-			);
-			$files       = array_values( $files );
+
+			return function ( array $file_info ) use ( $content_dir ): bool {
+				$path = wp_normalize_path( $file_info['path'] );
+				return '' === $content_dir || ! str_starts_with( $path, $content_dir . '/' );
+			};
 		}
 
-		return [
-			'files'                  => $files,
-			'excluded_builtin_count' => $scan_result['excluded_builtin_count'],
-			'excluded_builtin_bytes' => $scan_result['excluded_builtin_bytes'],
-		];
+		return null;
 	}
 
 	/**

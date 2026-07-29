@@ -1567,4 +1567,32 @@ class SettingsManager {
 			'retention_count' => $count,
 		];
 	}
+
+	/**
+	 * Resolve the effective retention policy as a {@see \BackupRidge\Retention\RetentionPolicy}
+	 * spec, folding count mode into the GFS spec shape (`{last: N, daily: 0, weekly: 0,
+	 * monthly: 0, yearly: 0}`). This is what lets both retention call sites
+	 * ({@see \BackupRidge\Core\Scheduler::cleanup_old_backups()} and
+	 * {@see \BackupRidge\Storage\StorageManager::enforce_retention()}) drive the evaluator
+	 * through one code path with no `if ( gfs )` branch (#413).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return array{last:int,daily:int,weekly:int,monthly:int,yearly:int} Retention spec.
+	 */
+	public static function get_effective_retention_spec(): array {
+		$policy = self::get_effective_retention_policy();
+
+		if ( 'gfs' === $policy['mode'] && isset( $policy['retention_gfs'] ) ) {
+			return $policy['retention_gfs'];
+		}
+
+		return [
+			'last'    => (int) ( $policy['retention_count'] ?? 3 ),
+			'daily'   => 0,
+			'weekly'  => 0,
+			'monthly' => 0,
+			'yearly'  => 0,
+		];
+	}
 }

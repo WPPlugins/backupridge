@@ -32,6 +32,24 @@ class ResumptionManager {
 	private const STALL_RESUMPTION_MAX = 12;
 
 	/**
+	 * Extra safety margin (seconds) required on top of an estimated operation cost
+	 * before exceeds_budget_for() reports enough budget remains (#478). Throughput
+	 * estimates are approximate; this absorbs normal run-to-run variance.
+	 *
+	 * @var float
+	 */
+	private const OPERATION_BUDGET_MARGIN_SECONDS = 10.0;
+
+	/**
+	 * Fixed deadline safety buffer subtracted in TimeoutManager::get_deadline().
+	 * Mirrored here so interval_needed_for() can compute an interval that actually
+	 * yields the requested remaining budget once that buffer is applied.
+	 *
+	 * @var float
+	 */
+	private const DEADLINE_SAFETY_BUFFER_SECONDS = 30.0;
+
+	/**
 	 * Clock instance
 	 *
 	 * @var ClockInterface
@@ -205,6 +223,42 @@ class ResumptionManager {
 	}
 
 	/**
+	 * Check whether an impending uninterruptible operation (archive part close,
+	 * database embed) would exceed the remaining budget in this slice.
+	 *
+	 * Unlike should_resume(), which fires once the deadline itself is reached, this
+	 * looks ahead: an operation that cannot be paused or checkpointed mid-flight (e.g.
+	 * ZipArchive::close() on a large part) must not be *started* unless it can finish
+	 * before the deadline. Starting it anyway risks a host kill mid-operation, which is
+	 * exactly the failure mode #478 exists to prevent (root cause B, split out of #473).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $estimated_seconds Estimated duration of the operation (from ArchiveOperationEstimator).
+	 * @return bool True if the operation should not be started right now.
+	 */
+	public function exceeds_budget_for( float $estimated_seconds ): bool {
+		if ( ! $this->allow_resumption ) {
+			return false;
+		}
+		return $this->timeout->get_remaining() < ( $estimated_seconds + self::OPERATION_BUDGET_MARGIN_SECONDS );
+	}
+
+	/**
+	 * Compute the resume_interval needed for a fresh slice to have enough budget to
+	 * complete an operation of the given estimated duration, accounting for both the
+	 * operation margin and the fixed deadline safety buffer (#478).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $estimated_seconds Estimated duration of the operation.
+	 * @return float Minimum resume_interval (seconds) that provides enough remaining budget.
+	 */
+	public function interval_needed_for( float $estimated_seconds ): float {
+		return $estimated_seconds + self::OPERATION_BUDGET_MARGIN_SECONDS + self::DEADLINE_SAFETY_BUFFER_SECONDS;
+	}
+
+	/**
 	 * Record useful activity and ping PHP execution timer to avoid timeout on slow hosts.
 	 *
 	 * @return void
@@ -220,9 +274,15 @@ class ResumptionManager {
 	 * Adjust the resumption interval adaptively
 	 *
 	 *
+	 * @param float $min_floor_seconds Optional. Minimum resume_interval to guarantee regardless
+	 *                                 of the heuristic steps below (#478) — used when the caller
+	 *                                 knows a specific upcoming operation needs at least this much
+	 *                                 budget (e.g. a deferred database embed). Overrides the
+	 *                                 resumption_count<=2 cap and max_interval clamp, since this is
+	 *                                 a correctness requirement, not a heuristic preference.
 	 * @return void
 	 */
-	public function adjust_interval(): void {
+	public function adjust_interval( float $min_floor_seconds = 0.0 ): void {
 		$elapsed = $this->timeout->get_elapsed();
 
 		// Step 1: Grow the interval after a slice that ran for most of its budget.
@@ -249,6 +309,11 @@ class ResumptionManager {
 		// Step 4: Cap at 600 for first two resumptions.
 		if ( $this->resumption_count <= 2 && $this->resume_interval > 600 ) {
 			$this->resume_interval = 600;
+		}
+
+		// Step 5: Enforce the caller-supplied floor last so it always wins (#478).
+		if ( $min_floor_seconds > $this->resume_interval ) {
+			$this->resume_interval = (int) \ceil( $min_floor_seconds );
 		}
 	}
 
@@ -302,11 +367,15 @@ class ResumptionManager {
 	 * Schedule a resumption and terminate
 	 *
 	 *
-	 * @param string $job_id Job ID.
+	 * @param string $job_id            Job ID.
+	 * @param float  $min_interval_seconds Optional. Minimum resume_interval the next slice must
+	 *                                     have (#478) — pass when deferring a specific
+	 *                                     uninterruptible operation (see interval_needed_for()).
+	 *                                     Default 0.0 (no floor beyond the normal heuristics).
 	 * @return void
 	 * @throws ResumptionRequiredException Always thrown to unwind the call stack.
 	 */
-	public function schedule_resumption( string $job_id ): void {
+	public function schedule_resumption( string $job_id, float $min_interval_seconds = 0.0 ): void {
 		if ( $this->lock->is_abort_requested( $job_id ) ) {
 			throw new ResumptionRequiredException( 'Abort requested; resumption not scheduled.' );
 		}
@@ -320,7 +389,7 @@ class ResumptionManager {
 			++$this->resumption_count;
 		}
 
-		$this->adjust_interval();
+		$this->adjust_interval( $min_interval_seconds );
 		// No artificial delay: non-blocking self-call runs next; WP-Cron is scheduled for now as fallback.
 		// spawn_cron() below helps the fallback fire promptly when cron is enabled.
 		$cron_delay_sec = 0;

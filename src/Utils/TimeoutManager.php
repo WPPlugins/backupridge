@@ -157,6 +157,20 @@ class TimeoutManager {
 	}
 
 	/**
+	 * Get remaining time until the safety deadline.
+	 *
+	 * Used to decide, before starting an uninterruptible operation (e.g. an archive
+	 * part close or database embed), whether it can complete before the deadline (#478).
+	 * Can be negative once the deadline has passed.
+	 *
+	 * @since 1.0.0
+	 * @return float Remaining seconds (negative if the deadline has already passed).
+	 */
+	public function get_remaining(): float {
+		return $this->get_deadline() - $this->clock->microtime();
+	}
+
+	/**
 	 * Get execution start time
 	 *
 	 * @return float Execution start timestamp.

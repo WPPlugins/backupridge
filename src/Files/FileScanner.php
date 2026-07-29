@@ -41,13 +41,14 @@ class FileScanner {
 	 *
 	 * @param string                $directory Directory path to scan.
 	 * @param ExclusionManager|null $override Optional exclusion manager (e.g. from job settings_snapshot via with_settings). When null, uses constructor instance.
-	 * @return array{files: array<int, array{path: string, size: int}>, total_bytes: int, excluded_builtin_count: int, excluded_builtin_bytes: int} Scan results.
+	 * @return array{files: array<int, array{path: string, size: int}>, total_bytes: int, excluded_builtin_count: int, excluded_builtin_bytes: int, excluded_builtin_files: array<int, array{path: string, size: int}>} Scan results.
 	 */
 	public function scan( string $directory, ?ExclusionManager $override = null ): array {
 		$files                  = [];
 		$total_bytes            = 0;
 		$excluded_builtin_count = 0;
 		$excluded_builtin_bytes = 0;
+		$excluded_builtin_files = [];
 		$directory              = rtrim( wp_normalize_path( $directory ), '/' );
 		$exclusions             = $override ?? $this->exclusions;
 
@@ -76,7 +77,11 @@ class FileScanner {
 					// don't need this disclosure (#404).
 					if ( $exclusions->is_excluded_by_builtin( $path ) ) {
 						++$excluded_builtin_count;
-						$excluded_builtin_bytes += $size;
+						$excluded_builtin_bytes  += $size;
+						$excluded_builtin_files[] = [
+							'path' => $path,
+							'size' => $size,
+						];
 					}
 					continue;
 				}
@@ -101,6 +106,7 @@ class FileScanner {
 			'total_bytes'            => $total_bytes,
 			'excluded_builtin_count' => $excluded_builtin_count,
 			'excluded_builtin_bytes' => $excluded_builtin_bytes,
+			'excluded_builtin_files' => $excluded_builtin_files,
 		];
 	}
 }

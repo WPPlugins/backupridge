@@ -31,12 +31,19 @@ interface ArchiveHandlerInterface {
 	/**
 	 * Add a file to the archive
 	 *
+	 * A source file that no longer exists between the caller's scan and this call
+	 * (deleted, rotated, or otherwise vanished) is skipped rather than treated as
+	 * an error: this is a normal race on a busy site, not archive corruption.
+	 * The return value is how the caller distinguishes a skip from a real write,
+	 * so it can count "added to archive" separately from "iterated" (#471).
+	 *
 	 * @param string $source_path   Path to the source file.
 	 * @param string $archive_path  Path within the archive.
 	 * @param bool   $compress      Whether to compress the file.
-	 * @return void
+	 * @return bool True if the file was written to the archive, false if it was
+	 *              skipped because the source no longer exists.
 	 */
-	public function add_file( string $source_path, string $archive_path, bool $compress = true ): void;
+	public function add_file( string $source_path, string $archive_path, bool $compress = true ): bool;
 
 	/**
 	 * Add string content to the archive
