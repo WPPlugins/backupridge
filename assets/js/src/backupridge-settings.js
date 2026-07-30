@@ -2681,13 +2681,20 @@
     var wrap = document.getElementById('backupridge-advanced-schedules-wrap');
     var upgrade = document.getElementById('backupridge-schedules-offer-prompt');
     var content = document.getElementById('backupridge-schedules-content');
+    var licensePrompt = document.getElementById('backupridge-schedules-license-prompt');
     if (!wrap) return;
     var hasFeature = window.backupridgeAdmin && window.backupridgeAdmin.commerce && window.backupridgeAdmin.commerce.features && window.backupridgeAdmin.commerce.features.advanced_scheduling;
     if (hasFeature) {
       if (upgrade) upgrade.style.display = 'none';
+      if (licensePrompt) licensePrompt.style.display = 'none';
       if (content) content.style.display = 'block';
       this.loadSchedules();
       this.bindScheduleEvents();
+    } else if (licensePrompt) {
+      // This markup only exists in the Pro build branch, so its presence means the feature
+      // is off for a reason other than "not on Pro" (see #500).
+      if (content) content.style.display = 'none';
+      licensePrompt.style.display = '';
     } else {
       if (upgrade) upgrade.style.display = '';
       if (content) content.style.display = 'none';

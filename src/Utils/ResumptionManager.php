@@ -41,15 +41,6 @@ class ResumptionManager {
 	private const OPERATION_BUDGET_MARGIN_SECONDS = 10.0;
 
 	/**
-	 * Fixed deadline safety buffer subtracted in TimeoutManager::get_deadline().
-	 * Mirrored here so interval_needed_for() can compute an interval that actually
-	 * yields the requested remaining budget once that buffer is applied.
-	 *
-	 * @var float
-	 */
-	private const DEADLINE_SAFETY_BUFFER_SECONDS = 30.0;
-
-	/**
 	 * Clock instance
 	 *
 	 * @var ClockInterface
@@ -245,17 +236,18 @@ class ResumptionManager {
 	}
 
 	/**
-	 * Compute the resume_interval needed for a fresh slice to have enough budget to
-	 * complete an operation of the given estimated duration, accounting for both the
-	 * operation margin and the fixed deadline safety buffer (#478).
+	 * Get remaining time until the current slice's safety deadline.
+	 *
+	 * Used by ArchiveOperationEstimator::compute_embed_part_size() (#492) to size a
+	 * chunked database-embed part so it comfortably fits in what is left of the
+	 * current slice's budget, mirroring how exceeds_budget_for() looks ahead before
+	 * starting an uninterruptible operation.
 	 *
 	 * @since 1.0.0
-	 *
-	 * @param float $estimated_seconds Estimated duration of the operation.
-	 * @return float Minimum resume_interval (seconds) that provides enough remaining budget.
+	 * @return float Remaining seconds (negative if the deadline has already passed).
 	 */
-	public function interval_needed_for( float $estimated_seconds ): float {
-		return $estimated_seconds + self::OPERATION_BUDGET_MARGIN_SECONDS + self::DEADLINE_SAFETY_BUFFER_SECONDS;
+	public function get_remaining_seconds(): float {
+		return $this->timeout->get_remaining();
 	}
 
 	/**
@@ -370,7 +362,7 @@ class ResumptionManager {
 	 * @param string $job_id            Job ID.
 	 * @param float  $min_interval_seconds Optional. Minimum resume_interval the next slice must
 	 *                                     have (#478) — pass when deferring a specific
-	 *                                     uninterruptible operation (see interval_needed_for()).
+	 *                                     uninterruptible operation.
 	 *                                     Default 0.0 (no floor beyond the normal heuristics).
 	 * @return void
 	 * @throws ResumptionRequiredException Always thrown to unwind the call stack.

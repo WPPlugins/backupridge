@@ -3435,7 +3435,16 @@ input[type="range"].backupridge-input::-moz-range-thumb {
 .backupridge-storage-card__footer {
   display: flex;
   justify-content: flex-end;
+  gap: var(--backupridge-space-xs);
   margin-top: auto;
+}
+
+.backupridge-storage-card__orphans {
+  margin-top: var(--backupridge-space-md);
+}
+
+.backupridge-storage-card__orphans .backupridge-table-container {
+  margin: 0;
 }
 
 /* ────────────────────────────────────────────────────────────────────────────

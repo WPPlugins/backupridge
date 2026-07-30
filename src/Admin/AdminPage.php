@@ -1136,6 +1136,35 @@ class AdminPage {
 			'storageModalEdit'      => \__( 'Edit %s', 'backupridge' ),
 			'scheduleStorageRequired' => \__( 'Select at least one storage destination for scheduled backups.', 'backupridge' ),
 
+			// Remote orphan scan (#458): per-provider, read-only listing of untracked remote archive groups.
+			'scanForOrphans'          => \__( 'Scan for orphaned files', 'backupridge' ),
+			'scanningOrphans'         => \__( 'Scanning…', 'backupridge' ),
+			'orphanScanFailed'        => \__( 'Scan failed.', 'backupridge' ),
+			'noOrphansFound'          => \__( 'No orphaned files found.', 'backupridge' ),
+			/* translators: %d: number of orphaned archive groups found on the provider. */
+			'orphanGroupsFound'       => \__( 'Found %d orphaned group(s).', 'backupridge' ),
+			'orphanColGroup'          => \__( 'Group', 'backupridge' ),
+			'orphanColClass'          => \__( 'Classification', 'backupridge' ),
+			'orphanColParts'          => \__( 'Parts', 'backupridge' ),
+			'orphanColSize'           => \__( 'Size', 'backupridge' ),
+			'orphanColModified'       => \__( 'Modified', 'backupridge' ),
+			'orphanClassInFlight'     => \__( 'In progress', 'backupridge' ),
+			'orphanClassForeign'      => \__( 'Foreign / unrecognized', 'backupridge' ),
+			'orphanClassFailedRun'    => \__( 'Failed run', 'backupridge' ),
+			'orphanClassPartialUpload' => \__( 'Partial upload', 'backupridge' ),
+			'orphanClassPurgedJob'    => \__( 'History removed', 'backupridge' ),
+
+			// Remote orphan per-group delete (#459).
+			'orphanDelete'            => \__( 'Delete', 'backupridge' ),
+			'orphanDeleteConfirm'     => \__( 'Delete this orphaned file group? This cannot be undone.', 'backupridge' ),
+			'orphanDeleted'           => \__( 'Orphaned files deleted.', 'backupridge' ),
+			'orphanDeleteFailed'      => \__( 'Delete failed.', 'backupridge' ),
+
+			// Ignore/dismiss action for detected orphans (#460).
+			'ignoreOrphanGroup'       => \__( 'Ignore', 'backupridge' ),
+			'orphanGroupIgnored'      => \__( 'Orphan group ignored. It will no longer appear in scan results.', 'backupridge' ),
+			'orphanIgnoreFailed'      => \__( 'Failed to ignore orphan group.', 'backupridge' ),
+
 			// Toast close (aria-label); same English word as dismissToast for screen readers.
 			'dismissToast'     => \__( 'Dismiss', 'backupridge' ),
 			'upload_archive_file' => \__( 'Upload backup archive...', 'backupridge' ),

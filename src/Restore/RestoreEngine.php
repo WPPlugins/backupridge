@@ -1067,7 +1067,9 @@ class RestoreEngine {
 	/**
 	 * Resolve path to database dump: prefer extracted archive SQL, then manifest path.
 	 *
-	 * When multiple *.sql files exist under the extract dir, prefer the largest (main dump).
+	 * Chunked multi-part dumps (`{base}_database.sql.part{NNN}`, #492) are reassembled into a
+	 * whole `.sql` file first (see reassemble_multipart_database_dumps()). When multiple *.sql
+	 * files exist under the extract dir, prefer the largest (main dump).
 	 *
 	 * @since 1.0.0
 	 *
@@ -1076,6 +1078,8 @@ class RestoreEngine {
 	 * @return string Absolute path to .sql, or empty string if none found.
 	 */
 	private function resolve_database_sql_path( string $db_extract_dir, array $manifest ): string {
+		$this->reassemble_multipart_database_dumps( $db_extract_dir );
+
 		$glob = glob( $db_extract_dir . '/*.sql' );
 		if ( is_array( $glob ) && count( $glob ) > 0 ) {
 			usort(
@@ -1101,6 +1105,88 @@ class RestoreEngine {
 			return $manifest_path;
 		}
 		return '';
+	}
+
+	/**
+	 * Reassemble chunked database-embed parts (#492's `{base}_database.sql.part{NNN}` archive
+	 * entries) into whole `.sql` files before the normal single-file selection logic in
+	 * resolve_database_sql_path() runs.
+	 *
+	 * Only activates when `.part*` files are actually present under $db_extract_dir — backups
+	 * predating #492 extract a lone `*.sql` with no parts and take this method's early return,
+	 * leaving their restore path completely unchanged (#493).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $db_extract_dir Directory containing extracted database/* entries.
+	 * @return void
+	 */
+	private function reassemble_multipart_database_dumps( string $db_extract_dir ): void {
+		$part_files = glob( $db_extract_dir . '/*_database.sql.part*' );
+		if ( ! is_array( $part_files ) || empty( $part_files ) ) {
+			return;
+		}
+
+		$parts_by_base = [];
+		foreach ( $part_files as $part_file ) {
+			if ( ! preg_match( '/^(.+_database\.sql)\.part(\d+)$/', basename( $part_file ), $matches ) ) {
+				continue;
+			}
+			$parts_by_base[ $matches[1] ][ (int) $matches[2] ] = $part_file;
+		}
+
+		foreach ( $parts_by_base as $base_filename => $parts ) {
+			ksort( $parts, SORT_NUMERIC );
+			// Regenerate on every run rather than trusting a pre-existing target: the extract
+			// dir is reused across restore attempts for the same job, so a stale partial file
+			// from an earlier failed attempt must not be mistaken for a complete reassembly.
+			$target = $db_extract_dir . '/' . $base_filename;
+			$this->concatenate_database_parts( array_values( $parts ), $target );
+		}
+	}
+
+	/**
+	 * Stream-concatenate ordered database dump parts into a single target file.
+	 *
+	 * Reads and writes in bounded chunks (mirrors ChunkedUploader::upload()'s read pattern in
+	 * src/Storage/ChunkedUploader.php) so reassembly never loads a full multi-gigabyte dump into
+	 * memory at once, regardless of database size.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, string> $parts  Ordered absolute paths to dump parts.
+	 * @param string             $target Absolute path to write the reassembled .sql file to.
+	 * @return void
+	 */
+	private function concatenate_database_parts( array $parts, string $target ): void {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming reassembly of large SQL dump parts.
+		$out = fopen( $target, 'wb' );
+		if ( false === $out ) {
+			return;
+		}
+		foreach ( $parts as $part_path ) {
+			if ( ! is_readable( $part_path ) ) {
+				continue;
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Streaming read of one dump part.
+			$in = fopen( $part_path, 'rb' );
+			if ( false === $in ) {
+				continue;
+			}
+			while ( ! feof( $in ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Streaming read of one dump part.
+				$chunk = fread( $in, 8 * 1024 * 1024 );
+				if ( false === $chunk ) {
+					break;
+				}
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Streaming reassembly of large SQL dump parts.
+				fwrite( $out, $chunk );
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen for streaming read of one dump part.
+			fclose( $in );
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen for streaming reassembly of large SQL dump parts.
+		fclose( $out );
 	}
 
 	/**

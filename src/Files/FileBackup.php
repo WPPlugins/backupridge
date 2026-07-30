@@ -725,14 +725,35 @@ class FileBackup {
 		// Entering the archive-finalize step (embed DB + close). Mark it so the
 		// watchdog grants a grace period instead of mistaking the long, heartbeat-
 		// light close() for a dead worker and double-dispatching a resumption (#278).
+		// Deliberately does not call record_activity() here: mere entry into this
+		// branch is not progress, and doing so every slice defeats
+		// detect_stall_or_abort() by resetting no_progress_count even when the
+		// DB-embed budget check below defers forever without ever advancing (#490).
 		if ( null !== $handler ) {
 			\update_option( 'backupridge_finalizing_' . $job_id, \time(), false );
-			$this->resumption->record_activity();
 		}
 
 		// Add database file to archive if database component is selected.
 		// This must be done before closing the archive. Guarded by a checkpoint so a
 		// resumption that only needs to close the archive does not embed it twice (#280).
+
+		/*
+		 * Chunked database-embed checkpoint schema (#491; groundwork for #492's embed
+		 * loop and #493's restore reassembly). Mirrors the files_{component}_batch /
+		 * files_{component}_offset two-tier pattern used by the file-batch loop above,
+		 * adapted for a single large .sql split into bounded, resumable archive-entry
+		 * parts instead of many small files:
+		 *
+		 * - db_embed_part_size  (int)  Bytes per part. Computed once via
+		 *   ArchiveOperationEstimator::compute_embed_part_size() and frozen in
+		 *   checkpoints from then on for this job, so a resumption never recomputes a
+		 *   different part size mid-embed from a since-changed estimate.
+		 * - db_embed_offset     (int)  Byte offset into the source .sql already embedded.
+		 * - db_embed_part_index (int)  Next part number to write; drives the
+		 *   archive-entry name database/{base_name}_database.sql.part{NNN} (zero-padded).
+		 * - db_embedded         (bool) Final flag, set only once
+		 *   db_embed_offset >= filesize.
+		 */
 		if ( null !== $handler && ! empty( $components['database'] ) && empty( $checkpoints['db_embedded'] ) ) {
 			$temp_dir  = $this->resolve_temp_dir( $job );
 			$base_name = ! empty( $job['backup_name'] ) ? (string) $job['backup_name'] : $job_id;
@@ -740,55 +761,84 @@ class FileBackup {
 			if ( \file_exists( $db_file ) && \is_readable( $db_file ) ) {
 				$db_size = (int) \filesize( $db_file );
 
-				// add_file() on a large .sql immediately followed by end_batch() has no
-				// checkpoint in between, so it is uninterruptible: unlike the file-batch
-				// loop, there is nothing buffered yet to lose by deferring. Estimate the
-				// cost from observed throughput and hand off to a fresh slice with enough
-				// budget rather than starting it and risking a host kill mid-embed (#478).
-				$embed_seconds_per_mb = ArchiveOperationEstimator::get_embed_seconds_per_mb();
-				$estimated_seconds    = ArchiveOperationEstimator::estimate_seconds( $db_size, $embed_seconds_per_mb );
-				if ( $this->resumption->exceeds_budget_for( $estimated_seconds ) ) {
-					$this->status->log(
-						$job_id,
-						'info',
-						sprintf(
-							/* translators: 1: estimated seconds needed, 2: database file size */
-							__( 'Deferring database embed (estimated %1$ds for %2$s, an uninterruptible operation) to a fresh slice with more budget.', 'backupridge' ),
-							(int) \ceil( $estimated_seconds ),
-							size_format( $db_size, 2 )
-						)
-					);
+				// Part size is computed once per job and frozen in checkpoints so a
+				// resumption never recomputes a different size mid-embed from a
+				// since-changed throughput estimate (#491).
+				$db_embed_part_size = (int) ( $checkpoints['db_embed_part_size'] ?? 0 );
+				if ( $db_embed_part_size <= 0 ) {
+					$db_embed_part_size = ArchiveOperationEstimator::compute_embed_part_size( $this->resumption->get_remaining_seconds() );
+					$checkpoints['db_embed_part_size'] = $db_embed_part_size;
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
-					$this->resumption->schedule_resumption( $job_id, $this->resumption->interval_needed_for( $estimated_seconds ) );
-					return []; // Unreachable: schedule_resumption() throws.
 				}
 
-				$this->status->log( $job_id, 'info', sprintf( 'Adding database file to archive: %s (%s)', basename( $db_file ), size_format( $db_size, 2 ) ) );
-				// Add database file to archive with path: database/{job_id}_database.sql.
-				$embed_started = \microtime( true );
-				$db_written    = $handler->add_file( $db_file, 'database/' . \basename( $db_file ), true );
-				$handler->end_batch(); // Check size after adding DB file (may be large).
-				ArchiveOperationEstimator::record_embed_duration( $db_size, \microtime( true ) - $embed_started );
-				// db_embedded is set regardless of $db_written: the file already vanished by the
-				// time add_file() ran, so a resumption re-attempting the embed would find nothing
-				// to add either. Only the counters differ, so verify_archive_entry_count() (#402)
-				// stays honest about what was actually written (#471).
-				$checkpoints['db_embedded'] = true;
-				if ( $db_written ) {
-					$this->status->add_bytes_processed( $db_size ); // Include in uncompressed "size on disk" total.
-					// Count database file as added and persist so a resumption mid-finalize
-					// does not re-embed it (#280); refresh the lock/timer around the add (#278).
+				$db_embed_offset     = (int) ( $checkpoints['db_embed_offset'] ?? 0 );
+				$db_embed_part_index = (int) ( $checkpoints['db_embed_part_index'] ?? 1 );
+
+				while ( $db_embed_offset < $db_size ) {
+					list( $chunk_written, $chunk_bytes ) = $this->embed_database_chunk(
+						$handler,
+						$db_file,
+						$temp_dir,
+						$base_name,
+						$db_embed_offset,
+						$db_embed_part_size,
+						$db_embed_part_index
+					);
+
+					if ( ! $chunk_written ) {
+						// Do not advance offset/part_index: retry the same range next slice.
+						// Deliberately does not call record_activity() here — a chunk that
+						// cannot be written is not progress, and a permanently broken chunk
+						// (e.g. the source .sql vanished mid-embed) must eventually trip
+						// ResumptionManager's stall guard instead of retrying forever (#490).
+						// Yielding immediately (rather than looping again in this same slice)
+						// avoids a tight retry loop against a still-broken chunk with no
+						// wall-clock progress to trip should_resume() on its own.
+						$this->status->log(
+							$job_id,
+							LogManager::LEVEL_ERROR,
+							sprintf(
+								/* translators: 1: part number, 2: byte offset, 3: database file size */
+								__( 'Database embed part %1$d failed at offset %2$d of %3$d bytes; will retry.', 'backupridge' ),
+								$db_embed_part_index,
+								$db_embed_offset,
+								$db_size
+							)
+						);
+						$this->persist_checkpoints( $job_id, $checkpoints, true );
+						$this->resumption->schedule_resumption( $job_id );
+						return []; // Unreachable: schedule_resumption() throws.
+					}
+
 					++$files_added_total;
 					$checkpoints['files_added_total'] = $files_added_total;
-				} else {
-					++$files_skipped_total;
-					$checkpoints['files_skipped_total'] = $files_skipped_total;
-					$this->status->log( $job_id, LogManager::LEVEL_ERROR, sprintf( 'Database file disappeared before it could be archived: %s', $db_file ) );
+					$this->status->add_bytes_processed( $chunk_bytes );
+
+					$db_embed_offset                    += $chunk_bytes;
+					++$db_embed_part_index;
+					$checkpoints['db_embed_offset']      = $db_embed_offset;
+					$checkpoints['db_embed_part_index']  = $db_embed_part_index;
+					$this->persist_checkpoints( $job_id, $checkpoints, true );
+					$this->resumption->record_activity();
+
+					if ( $this->resumption->should_resume() ) {
+						$this->resumption->schedule_resumption( $job_id );
+						return []; // Unreachable: schedule_resumption() throws.
+					}
 				}
+
+				$checkpoints['db_embedded'] = true;
 				$this->persist_checkpoints( $job_id, $checkpoints, true );
-				$this->resumption->record_activity();
 			} else {
-				$this->status->log( $job_id, LogManager::LEVEL_ERROR, sprintf( 'Database file not found or not readable: %s', $db_file ) );
+				// Mirror the chunk-retry branch above (#510): a missing/unreadable source
+				// .sql must not be silently skipped -- retry via schedule_resumption() so a
+				// one-off transient blip (e.g. filesystem caching lag) can heal itself, and a
+				// permanently missing file eventually trips ResumptionManager's stall guard
+				// and fails the job loudly instead of completing with no database embedded.
+				$this->status->log( $job_id, LogManager::LEVEL_ERROR, sprintf( 'Database file not found or not readable: %s; will retry.', $db_file ) );
+				$this->persist_checkpoints( $job_id, $checkpoints, true );
+				$this->resumption->schedule_resumption( $job_id );
+				return []; // Unreachable: schedule_resumption() throws.
 			}
 		}
 
@@ -1124,6 +1174,64 @@ class FileBackup {
 		$started = \microtime( true );
 		$handler->end_batch();
 		ArchiveOperationEstimator::record_close_duration( $bytes, \microtime( true ) - $started );
+	}
+
+	/**
+	 * Embed one bounded, checkpointable part of a chunked database-embed (#492).
+	 *
+	 * Reads a $part_size byte range starting at $offset from the source .sql dump into a
+	 * small scratch part file, embeds that part as its own archive entry (add_file() +
+	 * end_batch(), timed to refine ArchiveOperationEstimator's throughput estimate with
+	 * frequent small samples instead of one large one), then deletes the scratch file.
+	 * Never throws; a failed read or write is reported via the return value so the caller
+	 * can decide whether to retry the same range rather than silently losing it.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param ArchiveHandlerInterface $handler    Archive handler instance.
+	 * @param string                  $db_file    Path to the source .sql dump.
+	 * @param string                  $temp_dir   Directory for the scratch part file.
+	 * @param string                  $base_name  Backup base name (drives the archive-entry name).
+	 * @param int                     $offset     Byte offset into $db_file to start reading from.
+	 * @param int                     $part_size  Target chunk size in bytes (frozen db_embed_part_size).
+	 * @param int                     $part_index Part number; drives the archive-entry suffix (zero-padded).
+	 * @return array{0: bool, 1: int} [written, bytes_read]. bytes_read is 0 when written is false.
+	 */
+	private function embed_database_chunk( ArchiveHandlerInterface $handler, string $db_file, string $temp_dir, string $base_name, int $offset, int $part_size, int $part_index ): array {
+		$remaining = (int) \filesize( $db_file ) - $offset;
+		if ( $remaining <= 0 ) {
+			return [ false, 0 ];
+		}
+		$chunk_bytes = min( $part_size, $remaining );
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Byte-range read required for chunked embed.
+		$source = \fopen( $db_file, 'rb' );
+		if ( false === $source ) {
+			return [ false, 0 ];
+		}
+		\fseek( $source, $offset );
+		$chunk = \fread( $source, $chunk_bytes );
+		\fclose( $source );
+		if ( false === $chunk || '' === $chunk ) {
+			return [ false, 0 ];
+		}
+
+		$part_suffix    = sprintf( '%03d', $part_index );
+		$part_name      = 'database/' . $base_name . '_database.sql.part' . $part_suffix;
+		$part_temp_path = $temp_dir . '/' . $base_name . '_database.sql.part' . $part_suffix . '.tmp';
+		\file_put_contents( $part_temp_path, $chunk );
+
+		$embed_started = \microtime( true );
+		$written       = $handler->add_file( $part_temp_path, $part_name, true );
+		$handler->end_batch();
+		ArchiveOperationEstimator::record_embed_duration( \strlen( $chunk ), \microtime( true ) - $embed_started );
+
+		if ( \file_exists( $part_temp_path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Scratch part file cleanup.
+			\unlink( $part_temp_path );
+		}
+
+		return [ (bool) $written, \strlen( $chunk ) ];
 	}
 
 	/**

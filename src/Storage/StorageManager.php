@@ -80,6 +80,68 @@ class StorageManager {
 	public const OAUTH_PROVIDER_TYPES = [ 'gdrive', 'dropbox', 'onedrive' ];
 
 	/**
+	 * Find_orphan_groups() classification: mtime falls at/after when a currently pending/running
+	 * job started — may still be uploading. Never offer any action.
+	 *
+	 * @since 1.30.0
+	 */
+	public const ORPHAN_CLASS_IN_FLIGHT = 'in_flight';
+
+	/**
+	 * Find_orphan_groups() classification: stem does not match this site's naming convention —
+	 * likely another site sharing the same bucket/prefix. Never offer bulk delete.
+	 *
+	 * @since 1.30.0
+	 */
+	public const ORPHAN_CLASS_FOREIGN = 'foreign';
+
+	/**
+	 * Find_orphan_groups() classification: stem matches a 'failed' or 'aborted' job record.
+	 *
+	 * @since 1.30.0
+	 */
+	public const ORPHAN_CLASS_FAILED_RUN = 'failed_run';
+
+	/**
+	 * Find_orphan_groups() classification: gap in the group's `_NNN` part sequence, or a `.part`
+	 * marker id.
+	 *
+	 * @since 1.30.0
+	 */
+	public const ORPHAN_CLASS_PARTIAL_UPLOAD = 'partial_upload';
+
+	/**
+	 * Find_orphan_groups() classification: matches this site's naming convention, no job record,
+	 * no structural defect — the job history entry was likely pruned while the archive survived.
+	 *
+	 * @since 1.30.0
+	 */
+	public const ORPHAN_CLASS_PURGED_JOB = 'purged_job';
+
+	/**
+	 * Classifications {@see delete_orphan_group()} will act on. Deliberately excludes
+	 * {@see self::ORPHAN_CLASS_IN_FLIGHT} (may still be uploading) and
+	 * {@see self::ORPHAN_CLASS_FOREIGN} (not confidently this site's own object) — per #459,
+	 * those two must never be offered a delete action.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @var string[]
+	 */
+	private const DELETABLE_ORPHAN_CLASSES = [
+		self::ORPHAN_CLASS_FAILED_RUN,
+		self::ORPHAN_CLASS_PARTIAL_UPLOAD,
+		self::ORPHAN_CLASS_PURGED_JOB,
+	];
+
+	/**
+	 * Option name backing {@see dismiss_orphan_group()}: `{provider_id: {key: true}}`.
+	 *
+	 * @since 1.30.0
+	 */
+	private const DISMISSED_ORPHANS_OPTION = 'backupridge_dismissed_orphan_groups';
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.0.0
@@ -706,21 +768,9 @@ class StorageManager {
 
 			$groups = $this->group_files_for_retention( $files );
 
-			$trusted_groups = [];
-			$orphan_groups  = [];
-			if ( null === $trusted_stems ) {
-				$trusted_groups = $groups;
-			} else {
-				$trusted_lookup = array_fill_keys( array_map( 'strval', $trusted_stems ), true );
-				foreach ( $groups as $group ) {
-					$key = (string) $group['key'];
-					if ( '' !== $key && isset( $trusted_lookup[ $key ] ) ) {
-						$trusted_groups[] = $group;
-					} else {
-						$orphan_groups[] = $group;
-					}
-				}
-			}
+			$partitioned    = $this->partition_groups_by_trusted_stems( $groups, $trusted_stems );
+			$trusted_groups = $partitioned['trusted'];
+			$orphan_groups  = $partitioned['orphan'];
 
 			if ( ! empty( $orphan_groups ) ) {
 				// Surface orphan files so the user can decide what to do. No deletion here.
@@ -1246,6 +1296,456 @@ class StorageManager {
 	}
 
 	/**
+	 * Detect remote archive groups that exist in $provider's storage but are not tracked by a
+	 * complete job record on this site, classified by likely cause.
+	 *
+	 * Read-only: performs no deletion, adoption, or dismissal — those are separate sub-issues of
+	 * #422. Reuses {@see group_files_for_retention()} and the exact trusted/orphan split
+	 * {@see enforce_retention()} already performs via {@see partition_groups_by_trusted_stems()},
+	 * so the two paths can never disagree about what counts as an orphan.
+	 *
+	 * Classification precedence (first match wins), from most to least protective:
+	 * 1. {@see self::ORPHAN_CLASS_IN_FLIGHT} — the group's mtime falls at or after when a
+	 *    currently pending/running job started, so it may be a part that job is still uploading.
+	 * 2. {@see self::ORPHAN_CLASS_FOREIGN} — the stem does not match this site's
+	 *    `filename_prefix` naming convention. Checked before every rule below so a foreign
+	 *    object (e.g. another site sharing the bucket, #422) is never reclassified by a
+	 *    heuristic that assumes it belongs to this site.
+	 * 3. {@see self::ORPHAN_CLASS_FAILED_RUN} — the stem matches a 'failed' or 'aborted' job
+	 *    record.
+	 * 4. {@see self::ORPHAN_CLASS_PARTIAL_UPLOAD} — the group has a gap in its `_NNN` part
+	 *    sequence, or an id ending `.part`.
+	 * 5. {@see self::ORPHAN_CLASS_PURGED_JOB} — matches this site's naming convention, no job
+	 *    record, no structural defect; the job history entry was likely pruned while the
+	 *    archive itself survived.
+	 *
+	 * Guard: when the underlying job lookups fail (TaskManager unavailable, DB error), every
+	 * group is still reported here rather than silently dropped — this method takes no
+	 * destructive action, so unlike {@see enforce_retention()} there is nothing for the
+	 * "trust nothing on error" guard to protect against.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param AbstractProvider $provider Storage provider to scan.
+	 * @return array<int, array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>, classification: string}>
+	 *
+	 * @throws \RuntimeException If the provider's listing request fails (propagated from {@see AbstractProvider::list_files()}).
+	 */
+	public function find_orphan_groups( AbstractProvider $provider ): array {
+		$files  = $provider->list_files();
+		$groups = $this->group_files_for_retention( $files );
+
+		$run_map       = $this->get_complete_job_run_map();
+		$trusted_stems = array_keys( $run_map );
+
+		$orphan_groups = $this->partition_groups_by_trusted_stems( $groups, $trusted_stems )['orphan'];
+		if ( [] === $orphan_groups ) {
+			return [];
+		}
+
+		$failed_stems     = $this->get_incomplete_job_stems( [ 'failed', 'aborted' ] );
+		$in_flight_cutoff = $this->get_earliest_active_job_start();
+		$prefix_pattern   = $this->get_site_stem_pattern();
+
+		$result = [];
+		foreach ( $orphan_groups as $group ) {
+			$result[] = [
+				'key'            => (string) $group['key'],
+				'part_count'     => count( $group['ids'] ),
+				'total_size'     => (int) $group['size'],
+				'modified'       => (int) $group['modified'],
+				'ids'            => $group['ids'],
+				'classification' => $this->classify_orphan_group( $group, $failed_stems, $in_flight_cutoff, $prefix_pattern ),
+			];
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Delete every remote file in one orphan group detected by {@see find_orphan_groups()} (#459).
+	 *
+	 * Re-runs find_orphan_groups() itself rather than trusting a caller-supplied classification —
+	 * an AJAX handler must not let client input decide whether a delete is safe. Only groups
+	 * classified {@see self::DELETABLE_ORPHAN_CLASSES} (failed_run, partial_upload, purged_job)
+	 * are ever deleted; in_flight (may still be uploading) and foreign (not confidently this
+	 * site's own object) are always refused, matching #422's "why it must not auto-delete"
+	 * rationale for an undifferentiated bulk action.
+	 *
+	 * Guard: when the trusted-stem set (see {@see get_complete_job_run_map()}) is empty, every
+	 * remote group would classify as an orphan regardless of whether it is genuinely untracked or
+	 * this call simply couldn't read job history (TaskManager unavailable, DB error) — the same
+	 * ambiguity {@see partition_groups_by_trusted_stems()} already documents for
+	 * {@see enforce_retention()}. Unlike that read-only path, this one deletes, so a transient
+	 * error must never be able to present as "everything is safe to delete": refuse outright
+	 * rather than guess.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param AbstractProvider $provider   Storage provider to delete from.
+	 * @param string           $group_key  Group key (stem) as returned by {@see find_orphan_groups()}.
+	 * @return string[] Per-file error messages; empty array means every file in the group was deleted.
+	 *
+	 * @throws \RuntimeException If the trusted-stem set is empty, the group can no longer be
+	 *                            found among current orphans, or its classification is not
+	 *                            deletable.
+	 */
+	public function delete_orphan_group( AbstractProvider $provider, string $group_key ): array {
+		// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception messages, escaped by the AJAX handler before output.
+		if ( [] === array_keys( $this->get_complete_job_run_map() ) ) {
+			throw new \RuntimeException(
+				\__( 'Cannot verify this site\'s backup history right now, so no remote files can be deleted. Try again shortly.', 'backupridge' )
+			);
+		}
+
+		$groups = $this->find_orphan_groups( $provider );
+
+		$group = null;
+		foreach ( $groups as $candidate ) {
+			if ( $candidate['key'] === $group_key ) {
+				$group = $candidate;
+				break;
+			}
+		}
+
+		if ( null === $group ) {
+			throw new \RuntimeException(
+				\__( 'This group is no longer a detected orphan; refusing to delete it.', 'backupridge' )
+			);
+		}
+
+		if ( ! \in_array( $group['classification'], self::DELETABLE_ORPHAN_CLASSES, true ) ) {
+			throw new \RuntimeException(
+				\__( 'This group\'s classification does not allow deletion.', 'backupridge' )
+			);
+		}
+		// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+
+		$errors = [];
+		foreach ( $group['ids'] as $id ) {
+			if ( ! \is_string( $id ) || '' === $id ) {
+				continue;
+			}
+			try {
+				if ( ! $provider->delete_file( $id ) ) {
+					$errors[] = $id . ': ' . \__( 'Failed to delete file.', 'backupridge' );
+				}
+			} catch ( \Throwable $e ) {
+				$errors[] = $id . ': ' . $e->getMessage();
+			}
+		}
+
+		return $errors;
+	}
+
+	/**
+	 * Persist a dismissal for one orphan group so it stops reappearing in future scans.
+	 *
+	 * Keyed by provider + group key (per-site only; #460). Callers rendering an orphan list
+	 * (e.g. {@see \BackupRidge\Admin\StorageAjaxHandler::handle_scan_remote_orphans()}) should
+	 * exclude dismissed keys via {@see is_orphan_group_dismissed()} and prune stale ones via
+	 * {@see prune_dismissed_orphan_groups()} on every scan.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $provider_id Provider ID (destination key), e.g. 's3'.
+	 * @param string $key         Orphan group key, from {@see find_orphan_groups()}'s `key` field.
+	 * @return void
+	 */
+	public function dismiss_orphan_group( string $provider_id, string $key ): void {
+		$dismissed                         = $this->get_dismissed_orphan_groups_option();
+		$dismissed[ $provider_id ][ $key ] = true;
+		OptionPersistence::persist_with_retry( self::DISMISSED_ORPHANS_OPTION, $dismissed );
+	}
+
+	/**
+	 * Whether a group has been dismissed for the given provider.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $provider_id Provider ID.
+	 * @param string $key         Orphan group key.
+	 * @return bool
+	 */
+	public function is_orphan_group_dismissed( string $provider_id, string $key ): bool {
+		$dismissed = $this->get_dismissed_orphan_groups_option();
+		return isset( $dismissed[ $provider_id ][ $key ] );
+	}
+
+	/**
+	 * Drop dismissed keys for $provider_id whose archive is no longer among the current orphan
+	 * groups — i.e. the underlying archive disappeared (deleted out-of-band, bucket cleaned up
+	 * manually). Without this the dismissed-groups option would grow forever (#460).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string                                                 $provider_id    Provider ID.
+	 * @param array<int, array{key: string, classification: string}> $current_groups Fresh result from {@see find_orphan_groups()} for this provider.
+	 * @return void
+	 */
+	public function prune_dismissed_orphan_groups( string $provider_id, array $current_groups ): void {
+		$dismissed = $this->get_dismissed_orphan_groups_option();
+		if ( empty( $dismissed[ $provider_id ] ) ) {
+			return;
+		}
+
+		$current_keys = [];
+		foreach ( $current_groups as $group ) {
+			$current_keys[ (string) $group['key'] ] = true;
+		}
+
+		$pruned = array_intersect_key( $dismissed[ $provider_id ], $current_keys );
+		if ( $pruned === $dismissed[ $provider_id ] ) {
+			return;
+		}
+
+		if ( [] === $pruned ) {
+			unset( $dismissed[ $provider_id ] );
+		} else {
+			$dismissed[ $provider_id ] = $pruned;
+		}
+		OptionPersistence::persist_with_retry( self::DISMISSED_ORPHANS_OPTION, $dismissed );
+	}
+
+	/**
+	 * Read the raw dismissed-orphans option.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return array<string, array<string, bool>> provider_id => key => true.
+	 */
+	private function get_dismissed_orphan_groups_option(): array {
+		$dismissed = \get_option( self::DISMISSED_ORPHANS_OPTION, [] );
+		return is_array( $dismissed ) ? $dismissed : [];
+	}
+
+	/**
+	 * Classify a single orphan group per the precedence documented on {@see find_orphan_groups()}.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array{key: string, modified: int, ids: array<int, string>, size: int} $group            Orphan group.
+	 * @param array<string, bool>                                                   $failed_stems     From {@see get_incomplete_job_stems()}.
+	 * @param int|null                                                              $in_flight_cutoff From {@see get_earliest_active_job_start()}.
+	 * @param string|null                                                           $prefix_pattern   From {@see get_site_stem_pattern()}.
+	 * @return string One of the self::ORPHAN_CLASS_* constants.
+	 */
+	private function classify_orphan_group( array $group, array $failed_stems, ?int $in_flight_cutoff, ?string $prefix_pattern ): string {
+		if ( null !== $in_flight_cutoff && (int) $group['modified'] >= $in_flight_cutoff ) {
+			return self::ORPHAN_CLASS_IN_FLIGHT;
+		}
+
+		$key = (string) $group['key'];
+		if ( null === $prefix_pattern || 1 !== \preg_match( $prefix_pattern, $key ) ) {
+			return self::ORPHAN_CLASS_FOREIGN;
+		}
+
+		if ( isset( $failed_stems[ $key ] ) ) {
+			return self::ORPHAN_CLASS_FAILED_RUN;
+		}
+
+		if ( $this->group_has_partial_upload_signal( $group ) ) {
+			return self::ORPHAN_CLASS_PARTIAL_UPLOAD;
+		}
+
+		return self::ORPHAN_CLASS_PURGED_JOB;
+	}
+
+	/**
+	 * Whether a group shows structural evidence of an incomplete multipart upload: a numbered
+	 * part missing from its `_NNN` sequence (or duplicated), or any id ending in `.part` (an
+	 * in-progress multipart marker some providers may write before finalizing an object).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array{ids: array<int, string>} $group Group from {@see group_files_for_retention()}.
+	 * @return bool
+	 */
+	private function group_has_partial_upload_signal( array $group ): bool {
+		$part_numbers = [];
+		foreach ( $group['ids'] as $id ) {
+			if ( ! is_string( $id ) ) {
+				continue;
+			}
+			$filename = basename( $id );
+			if ( preg_match( '/\.part$/i', $filename ) ) {
+				return true;
+			}
+			if ( preg_match( '/_(\d{3})\.(?:zip|tar\.gz)$/i', $filename, $m ) ) {
+				$part_numbers[] = (int) $m[1];
+			}
+		}
+
+		if ( [] === $part_numbers ) {
+			return false;
+		}
+
+		// Expect exactly parts 1..max, one each; anything else is a gap or a duplicate.
+		$max = max( $part_numbers );
+		return count( array_unique( $part_numbers ) ) !== $max || count( $part_numbers ) !== $max;
+	}
+
+	/**
+	 * Bare stems (matching {@see get_complete_job_run_map()}'s key format) of every job
+	 * currently in one of $statuses. Used by {@see find_orphan_groups()} to recognize a
+	 * "failed-run leftover": an archive whose upload started but whose job never reached
+	 * 'complete'.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array<int, string> $statuses Job statuses to include (e.g. ['failed', 'aborted']).
+	 * @return array<string, bool> Stem => true lookup. Empty when TaskManager is unavailable.
+	 */
+	private function get_incomplete_job_stems( array $statuses ): array {
+		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return [];
+		}
+
+		try {
+			$task_manager = new \BackupRidge\Core\TaskManager();
+			$jobs         = $task_manager->list_jobs_by_status( $statuses, 1000 );
+		} catch ( \Throwable $e ) {
+			return [];
+		}
+
+		$stems = [];
+		foreach ( $jobs as $job ) {
+			if ( ! is_array( $job ) ) {
+				continue;
+			}
+			$stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$stem = $job['backup_name'];
+			}
+			if ( '' !== $stem ) {
+				$stems[ $stem ] = true;
+			}
+		}
+
+		return $stems;
+	}
+
+	/**
+	 * Earliest `backup_start_time` among currently pending/running jobs, i.e. the cutoff after
+	 * which a remote object's mtime could belong to a backup that is still uploading. Used by
+	 * {@see find_orphan_groups()} for the 'in_flight' classification so an in-progress
+	 * multi-part upload is never mistaken for an orphan mid-scan.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return int|null Earliest active job start time, or null when no job is active (or
+	 *                   TaskManager is unavailable).
+	 */
+	private function get_earliest_active_job_start(): ?int {
+		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return null;
+		}
+
+		try {
+			$task_manager = new \BackupRidge\Core\TaskManager();
+			$active       = $task_manager->list_jobs_by_status( [ 'pending', 'running' ], 1000 );
+		} catch ( \Throwable $e ) {
+			return null;
+		}
+
+		$starts = [];
+		foreach ( $active as $job ) {
+			if ( ! is_array( $job ) ) {
+				continue;
+			}
+			$starts[] = (int) ( $job['backup_start_time'] ?? $job['created_at'] ?? 0 );
+		}
+
+		return [] === $starts ? null : min( $starts );
+	}
+
+	/**
+	 * Regex matching this site's backup filename stem convention
+	 * ({@see \BackupRidge\Core\FilenameTemplate::build_backup_stem()}: `{prefix}_{YYYYMMDD}_{HHMMSS}`,
+	 * optionally followed by the `-{archive_secret}` suffix {@see \BackupRidge\Core\TaskManager::create_job()}
+	 * bakes into `backup_name_stem`). Used by {@see find_orphan_groups()} to separate this
+	 * site's own untracked archives from a foreign object sharing the same bucket/prefix path
+	 * (#422) — a stem this pattern doesn't match is never further classified as
+	 * failed/purged/partial, only 'foreign'.
+	 *
+	 * site using one will see its own archives classified 'foreign' here, which is the safe
+	 * (never-offer-bulk-delete) outcome rather than a wrong guess at an arbitrary template's
+	 * shape.
+	 *
+	 * Anchored at the start only, not the end: a group key that {@see derive_retention_run_key()}
+	 * could not fully normalize (e.g. an id ending `.part`, which matches neither the `_NNN.zip`
+	 * part-suffix pattern nor the plain-extension fallback, so the whole filename survives as the
+	 * key) must still be recognized as this site's own for {@see group_has_partial_upload_signal()}
+	 * to ever be reached — trailing cruft after the `prefix_YYYYMMDD_HHMMSS` shape does not make a
+	 * stem foreign.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return string|null Regex pattern, or null when the prefix cannot be resolved.
+	 */
+	private function get_site_stem_pattern(): ?string {
+		$settings   = \get_option( 'backupridge_settings', [] );
+		$prefix_key = is_array( $settings ) && isset( $settings['filename_prefix'] ) && is_string( $settings['filename_prefix'] )
+			? $settings['filename_prefix']
+			: 'backupridge';
+
+		$prefix = ( new \BackupRidge\Core\FilenameTemplate() )->resolve_prefix( $prefix_key );
+		if ( '' === $prefix ) {
+			return null;
+		}
+
+		return '/^' . preg_quote( $prefix, '/' ) . '_\d{8}_\d{6}/';
+	}
+
+	/**
+	 * Split provider file groups into a trusted set (stem belongs to a complete job) and an
+	 * orphan set (it does not), given a list of trusted stems.
+	 *
+	 * Shared by {@see enforce_retention()}, which acts only on the trusted set, and
+	 * {@see find_orphan_groups()}, which classifies only the orphan set — both must agree on
+	 * what counts as an orphan, so this split exists in exactly one place (#457).
+	 *
+	 * Passing null for $trusted_stems treats every group as trusted (pre-1.24 behavior); passing
+	 * `[]` trusts nothing, so every group is reported as an orphan. Callers driving a destructive
+	 * action from this split must apply {@see enforce_retention()}'s existing guard themselves:
+	 * an empty $trusted_stems caused by an upstream error must never be read as "delete
+	 * everything" (find_orphan_groups() is report-only, so this guard does not apply to it).
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array<int, array{key: string, modified: int, ids: array<int, string>, size: int}> $groups        Groups from {@see group_files_for_retention()}.
+	 * @param array<int, string>|null                                                           $trusted_stems Trusted stems, or null to trust every group.
+	 * @return array{trusted: array<int, array<string, mixed>>, orphan: array<int, array<string, mixed>>}
+	 */
+	private function partition_groups_by_trusted_stems( array $groups, ?array $trusted_stems ): array {
+		if ( null === $trusted_stems ) {
+			return [
+				'trusted' => $groups,
+				'orphan'  => [],
+			];
+		}
+
+		$trusted_lookup = array_fill_keys( array_map( 'strval', $trusted_stems ), true );
+		$trusted_groups = [];
+		$orphan_groups  = [];
+		foreach ( $groups as $group ) {
+			$key = (string) $group['key'];
+			if ( '' !== $key && isset( $trusted_lookup[ $key ] ) ) {
+				$trusted_groups[] = $group;
+			} else {
+				$orphan_groups[] = $group;
+			}
+		}
+
+		return [
+			'trusted' => $trusted_groups,
+			'orphan'  => $orphan_groups,
+		];
+	}
+
+	/**
 	 * Group provider file listings into "backup runs" for retention decisions.
 	 *
 	 * Retention is defined in terms of complete backup runs (a logical backup), not
@@ -1257,7 +1757,7 @@ class StorageManager {
 	 * @since 1.0.0
 	 *
 	 * @param array<int, array<string, mixed>> $files Provider list_files() results.
-	 * @return array<int, array{key: string, modified: int, ids: array<int, string>}> Grouped runs.
+	 * @return array<int, array{key: string, modified: int, ids: array<int, string>, size: int}> Grouped runs.
 	 */
 	private function group_files_for_retention( array $files ): array {
 		$groups = [];
@@ -1269,6 +1769,7 @@ class StorageManager {
 
 			$id       = $this->get_provider_file_identifier( $file );
 			$modified = $this->normalize_modified_time( $file['modified'] ?? 0 );
+			$size     = isset( $file['size'] ) && is_numeric( $file['size'] ) ? (int) $file['size'] : 0;
 
 			if ( '' === $id ) {
 				continue;
@@ -1280,11 +1781,13 @@ class StorageManager {
 					'key'      => $run_key,
 					'modified' => $modified,
 					'ids'      => [ $id ],
+					'size'     => $size,
 				];
 				continue;
 			}
 
 			$groups[ $run_key ]['ids'][] = $id;
+			$groups[ $run_key ]['size'] += $size;
 			if ( $modified > (int) $groups[ $run_key ]['modified'] ) {
 				$groups[ $run_key ]['modified'] = $modified;
 			}

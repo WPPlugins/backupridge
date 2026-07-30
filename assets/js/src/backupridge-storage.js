@@ -38,6 +38,35 @@
     return (type === 'ftp' || type === 'sftp') ? '/' : '/backups';
   }
 
+  function formatBytes(bytes) {
+    var n = Number(bytes) || 0;
+    if (n <= 0) return '0 B';
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
+    var value = n / Math.pow(1024, i);
+    return (i === 0 ? value : value.toFixed(1)) + ' ' + units[i];
+  }
+
+  var ORPHAN_CLASS_LABEL_KEYS = {
+    in_flight: ['orphanClassInFlight', 'In progress'],
+    foreign: ['orphanClassForeign', 'Foreign / unrecognized'],
+    failed_run: ['orphanClassFailedRun', 'Failed run'],
+    partial_upload: ['orphanClassPartialUpload', 'Partial upload'],
+    purged_job: ['orphanClassPurgedJob', 'History removed']
+  };
+
+  // Mirrors StorageManager::DELETABLE_ORPHAN_CLASSES (#459) — in_flight/foreign never get a
+  // delete button, but the server re-verifies classification itself regardless of this list.
+  var ORPHAN_DELETABLE_CLASSES = ['failed_run', 'partial_upload', 'purged_job'];
+
+  var ORPHAN_CLASS_BADGE_VARIANT = {
+    in_flight: 'backupridge-badge--info',
+    foreign: 'backupridge-badge--warning',
+    failed_run: 'backupridge-badge--error',
+    partial_upload: 'backupridge-badge--warning',
+    purged_job: 'backupridge-badge--primary'
+  };
+
   function normalizeRemotePath(path, type) {
     var def = defaultRemotePathForType(type || 's3');
     var raw = String(path || '').trim();
@@ -487,7 +516,10 @@
         '<div class="backupridge-storage-card__body">' +
         '<div class="backupridge-storage-card__detail"><strong>' + t('typeLabel', 'Type:') + '</strong> <span>' + typeEsc + '</span></div>' +
         '<div class="backupridge-storage-card__detail"><strong>' + t('pathLabel', 'Path:') + '</strong> <span>' + pathEsc + '</span></div></div>' +
-        '<div class="backupridge-storage-card__footer"><button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-test" data-provider-id="' + idAttr + '">' + t('testConnection', 'Test Connection') + '</button></div>';
+        '<div class="backupridge-storage-card__footer">' +
+        '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-scan-orphans" data-provider-id="' + idAttr + '">' + t('scanForOrphans', 'Scan for orphaned files') + '</button>' +
+        '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-test" data-provider-id="' + idAttr + '">' + t('testConnection', 'Test Connection') + '</button></div>' +
+        '<div class="backupridge-storage-card__orphans" data-provider-id="' + idAttr + '" style="display: none;"></div>';
       grid.appendChild(card);
     });
     bindCardActions();
@@ -502,6 +534,9 @@
     });
     document.querySelectorAll('.backupridge-storage-test').forEach(function(btn) {
       btn.addEventListener('click', handleTestClick);
+    });
+    document.querySelectorAll('.backupridge-storage-scan-orphans').forEach(function(btn) {
+      btn.addEventListener('click', handleScanOrphansClick);
     });
   }
 
@@ -569,6 +604,151 @@
         backupridgeAdmin.Toast.show('success', (res.data && res.data.message) ? res.data.message : t('connectionTested', 'Connection test successful.'));
       } else {
         if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', (res.data && res.data.message) ? res.data.message : t('connectionFailed', 'Connection test failed.'));
+      }
+    });
+  }
+
+  /**
+   * Render a table of orphaned remote archive groups for one provider. Groups whose
+   * classification is deletable (#459) get a per-group Delete button; every group also gets an
+   * "Ignore" action (#460) that persists a dismissal so it stops reappearing in later scans.
+   * in_flight/foreign groups render with no delete action, per #422's rationale for never
+   * offering an undifferentiated bulk delete — the server re-verifies classification
+   * independently of what this render decides.
+   *
+   * @param {HTMLElement} panel Container element for this provider's results. Falls back to this
+   *   element's `data-provider-id` attribute when providerId isn't passed explicitly.
+   * @param {Array} groups Orphan groups from the scan_remote_orphans AJAX response.
+   * @param {string} [providerId] Provider these groups belong to, for the delete/ignore buttons'
+   *   data attributes.
+   * @returns {void}
+   */
+  function renderOrphanResults(panel, groups, providerId) {
+    if (!groups || groups.length === 0) {
+      panel.innerHTML = '<p class="backupridge-text-secondary">' + t('noOrphansFound', 'No orphaned files found.') + '</p>';
+      panel.style.display = '';
+      return;
+    }
+    providerId = providerId || panel.getAttribute('data-provider-id') || '';
+    var rows = groups.map(function(g) {
+      var labelPair = ORPHAN_CLASS_LABEL_KEYS[g.classification] || [null, g.classification];
+      var label = t(labelPair[0], labelPair[1]);
+      var badgeClass = ORPHAN_CLASS_BADGE_VARIANT[g.classification] || 'backupridge-badge--primary';
+      var modified = g.modified ? new Date(g.modified * 1000).toLocaleString() : '';
+      var deletable = ORPHAN_DELETABLE_CLASSES.indexOf(g.classification) !== -1;
+      var deleteBtn = deletable
+        ? '<button type="button" class="backupridge-btn backupridge-btn--danger backupridge-btn--sm backupridge-orphan-delete" data-provider-id="' + escapeAttrBr(providerId) + '" data-group-key="' + escapeAttrBr(g.key) + '">' + t('orphanDelete', 'Delete') + '</button>'
+        : '';
+      var ignoreBtn = '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-orphan-ignore" data-provider-id="' + escapeAttrBr(providerId) + '" data-key="' + escapeAttrBr(g.key) + '">' + t('ignoreOrphanGroup', 'Ignore') + '</button>';
+      return '<tr data-orphan-key="' + escapeAttrBr(g.key) + '">' +
+        '<td>' + escapeHtmlBr(g.key) + '</td>' +
+        '<td><span class="backupridge-badge ' + badgeClass + '">' + escapeHtmlBr(label) + '</span></td>' +
+        '<td>' + escapeHtmlBr(String(g.part_count)) + '</td>' +
+        '<td>' + escapeHtmlBr(formatBytes(g.total_size)) + '</td>' +
+        '<td>' + escapeHtmlBr(modified) + '</td>' +
+        '<td>' + deleteBtn + ' ' + ignoreBtn + '</td>' +
+        '</tr>';
+    }).join('');
+    panel.innerHTML = '<div class="backupridge-table-container"><table class="backupridge-table backupridge-table--orphans">' +
+      '<thead><tr>' +
+      '<th>' + t('orphanColGroup', 'Group') + '</th>' +
+      '<th>' + t('orphanColClass', 'Classification') + '</th>' +
+      '<th>' + t('orphanColParts', 'Parts') + '</th>' +
+      '<th>' + t('orphanColSize', 'Size') + '</th>' +
+      '<th>' + t('orphanColModified', 'Modified') + '</th>' +
+      '<th></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    panel.style.display = '';
+    panel.querySelectorAll('.backupridge-orphan-delete').forEach(function(btn) {
+      btn.addEventListener('click', handleDeleteOrphanGroupClick);
+    });
+    panel.querySelectorAll('.backupridge-orphan-ignore').forEach(function(btn) {
+      btn.addEventListener('click', handleDismissOrphanClick);
+    });
+  }
+
+  /**
+   * Handle a per-group orphan delete click. Always requires an explicit confirm (#459) — there is
+   * no bulk-delete-all action anywhere in this UI.
+   *
+   * @param {Event} e Click event from a .backupridge-orphan-delete button.
+   * @returns {void}
+   */
+  function handleDeleteOrphanGroupClick(e) {
+    var btn = e.currentTarget;
+    var providerId = btn.getAttribute('data-provider-id');
+    var groupKey = btn.getAttribute('data-group-key');
+    if (!providerId || !groupKey) return;
+    if (!window.confirm(t('orphanDeleteConfirm', 'Delete this orphaned file group? This cannot be undone.'))) {
+      return;
+    }
+    btn.disabled = true;
+    backupridgeAdmin.Core.ajax('backupridge_delete_remote_orphan_group', { provider_id: providerId, group_key: groupKey }, function(res) {
+      if (res && res.success) {
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('success', (res.data && res.data.message) || t('orphanDeleted', 'Orphaned files deleted.'));
+        var row = btn.closest('tr');
+        if (row && row.parentNode) row.parentNode.removeChild(row);
+      } else {
+        btn.disabled = false;
+        var msg = (res && res.data && res.data.message) ? res.data.message : t('orphanDeleteFailed', 'Delete failed.');
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+      }
+    });
+  }
+
+  /**
+   * Handle clicking a rendered orphan row's "Ignore" button: persist the dismissal via
+   * dismiss_orphan_group (#460), then drop the row from view on success so the ignored group
+   * disappears immediately rather than waiting for the next scan.
+   *
+   * @param {Event} e Click event from a `.backupridge-orphan-ignore` button.
+   * @returns {void}
+   */
+  function handleDismissOrphanClick(e) {
+    var btn = e.currentTarget;
+    var providerId = btn.getAttribute('data-provider-id');
+    var key = btn.getAttribute('data-key');
+    if (!providerId || !key) return;
+    btn.disabled = true;
+    backupridgeAdmin.Core.ajax('backupridge_dismiss_orphan_group', { provider_id: providerId, key: key }, function(res) {
+      if (res && res.success) {
+        var row = btn.closest('tr');
+        if (row && row.parentNode) row.parentNode.removeChild(row);
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('success', (res.data && res.data.message) ? res.data.message : t('orphanGroupIgnored', 'Orphan group ignored.'));
+        }
+      } else {
+        btn.disabled = false;
+        var msg = (res && res.data && res.data.message) ? res.data.message : t('orphanIgnoreFailed', 'Failed to ignore orphan group.');
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+      }
+    });
+  }
+
+  function handleScanOrphansClick(e) {
+    var btn = e.currentTarget;
+    var id = btn.getAttribute('data-provider-id');
+    if (!id) return;
+    var panel = document.querySelector('.backupridge-storage-card__orphans[data-provider-id="' + id + '"]');
+    btn.disabled = true;
+    var originalText = btn.textContent;
+    btn.textContent = t('scanningOrphans', 'Scanning…');
+    backupridgeAdmin.Core.ajax('backupridge_scan_remote_orphans', { provider_id: id }, function(res) {
+      btn.disabled = false;
+      btn.textContent = originalText;
+      if (res && res.success) {
+        var groups = (res.data && res.data.groups) || [];
+        if (panel) renderOrphanResults(panel, groups);
+        if (backupridgeAdmin.Toast) {
+          if (groups.length > 0) {
+            backupridgeAdmin.Toast.show('info', t('orphanGroupsFound', 'Found %d orphaned group(s).').replace('%d', groups.length));
+          } else {
+            backupridgeAdmin.Toast.show('success', t('noOrphansFound', 'No orphaned files found.'));
+          }
+        }
+      } else {
+        var msg = (res && res.data && res.data.message) ? res.data.message : t('orphanScanFailed', 'Scan failed.');
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
       }
     });
   }
@@ -813,6 +993,11 @@
   backupridgeAdmin.Storage.handleEditClick = handleEditClick;
   backupridgeAdmin.Storage.handleDeleteClick = handleDeleteClick;
   backupridgeAdmin.Storage.handleTestClick = handleTestClick;
+  backupridgeAdmin.Storage.handleScanOrphansClick = handleScanOrphansClick;
+  backupridgeAdmin.Storage.renderOrphanResults = renderOrphanResults;
+  backupridgeAdmin.Storage.handleDeleteOrphanGroupClick = handleDeleteOrphanGroupClick;
+  backupridgeAdmin.Storage.formatBytes = formatBytes;
+  backupridgeAdmin.Storage.handleDismissOrphanClick = handleDismissOrphanClick;
   backupridgeAdmin.Storage.bindCardActions = bindCardActions;
   backupridgeAdmin.Storage.refreshGrid = refreshGrid;
   window.backupridgeAdmin = window.backupridgeAdmin || {};

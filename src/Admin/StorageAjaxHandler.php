@@ -34,6 +34,9 @@ class StorageAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_delete_storage', [ $this, 'handle_delete_storage' ] );
 		\add_action( 'wp_ajax_backupridge_list_incomplete_multiparts', [ $this, 'handle_list_incomplete_multiparts' ] );
 		\add_action( 'wp_ajax_backupridge_abort_incomplete_multiparts', [ $this, 'handle_abort_incomplete_multiparts' ] );
+		\add_action( 'wp_ajax_backupridge_scan_remote_orphans', [ $this, 'handle_scan_remote_orphans' ] );
+		\add_action( 'wp_ajax_backupridge_delete_remote_orphan_group', [ $this, 'handle_delete_remote_orphan_group' ] );
+		\add_action( 'wp_ajax_backupridge_dismiss_orphan_group', [ $this, 'handle_dismiss_orphan_group' ] );
 	}
 
 	/**
@@ -437,6 +440,206 @@ class StorageAjaxHandler extends AjaxHandler {
 		} catch ( \Throwable $e ) {
 			$this->send_error( \esc_html( $e->getMessage() ), 500 );
 		}
+	}
+
+	/**
+	 * Handle scan_remote_orphans AJAX request.
+	 *
+	 * Scans exactly one provider's remote storage for archive groups this site's job history no
+	 * longer tracks, classified via {@see StorageManager::find_orphan_groups()} (#457). Read-only
+	 * — no delete or adopt action is taken here; those are separate sub-issues of #422. Groups
+	 * previously dismissed via {@see handle_dismiss_orphan_group()} (#460) are excluded from the
+	 * response, and the dismissed-groups store is pruned of any key no longer present in this
+	 * scan so it never grows unbounded once the underlying archive is gone.
+	 * Only ever scans one provider per request (never loops every configured provider in one
+	 * call) since a remote listing is slow and network-bound; the admin UI is expected to trigger
+	 * this per-provider, on demand, never on cron or page load.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function handle_scan_remote_orphans(): void {
+		\backupridge_verify_ajax_request();
+
+		$provider_id = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
+		if ( '' === $provider_id ) {
+			$this->send_error( \__( 'Missing provider_id.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$settings_manager = new SettingsManager();
+		$settings         = $settings_manager->get_all();
+		$provider_config  = $settings['storage_providers'][ $provider_id ] ?? null;
+
+		if ( null === $provider_config ) {
+			$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$security       = new Security();
+		$upload_dir     = \wp_upload_dir()['basedir'];
+		$clock          = new \BackupRidge\Utils\SystemClock();
+		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
+		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
+		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
+		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
+		$uploader       = new ChunkedUploader( $resumption, $status_manager );
+		$manager        = new StorageManager( $uploader, $security );
+
+		try {
+			$provider = $manager->instantiate_provider( $provider_config );
+			$groups   = $manager->find_orphan_groups( $provider );
+		} catch ( \Throwable $e ) {
+			$this->send_error( \esc_html( $e->getMessage() ), 500 );
+			return;
+		}
+
+		$manager->prune_dismissed_orphan_groups( $provider_id, $groups );
+		$groups = \array_values(
+			\array_filter(
+				$groups,
+				static function ( array $group ) use ( $manager, $provider_id ): bool {
+					return ! $manager->is_orphan_group_dismissed( $provider_id, (string) $group['key'] );
+				}
+			)
+		);
+
+		$this->send_success(
+			[
+				'provider_id'   => $provider_id,
+				'provider_name' => \sanitize_text_field( (string) ( $provider_config['name'] ?? $provider_id ) ),
+				'groups'        => \array_map(
+					static function ( array $group ): array {
+						return [
+							'key'            => \sanitize_text_field( (string) $group['key'] ),
+							'part_count'     => (int) $group['part_count'],
+							'total_size'     => (int) $group['total_size'],
+							'modified'       => (int) $group['modified'],
+							'classification' => \sanitize_text_field( (string) $group['classification'] ),
+						];
+					},
+					$groups
+				),
+			]
+		);
+	}
+
+	/**
+	 * Handle delete_remote_orphan_group AJAX request (#459).
+	 *
+	 * Per-group, explicitly confirmed delete for one archive group surfaced by
+	 * {@see StorageManager::find_orphan_groups()} (#457) / the scan_remote_orphans read-only list
+	 * (#458). Delegates every safety decision — the trusted-stem guard and the deletable-
+	 * classification check — to {@see StorageManager::delete_orphan_group()}, which re-verifies
+	 * the group's classification itself rather than trusting the `classification` this request may
+	 * carry; only that server-side recheck decides whether the delete proceeds.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function handle_delete_remote_orphan_group(): void {
+		\backupridge_verify_ajax_request();
+
+		$provider_id = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
+		$group_key   = \sanitize_text_field( \wp_unslash( $_POST['group_key'] ?? '' ) );
+		if ( '' === $provider_id || '' === $group_key ) {
+			$this->send_error( \__( 'Missing provider_id or group_key.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$settings_manager = new SettingsManager();
+		$settings         = $settings_manager->get_all();
+		$provider_config  = $settings['storage_providers'][ $provider_id ] ?? null;
+
+		if ( null === $provider_config ) {
+			$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$security       = new Security();
+		$upload_dir     = \wp_upload_dir()['basedir'];
+		$clock          = new \BackupRidge\Utils\SystemClock();
+		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
+		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
+		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
+		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
+		$uploader       = new ChunkedUploader( $resumption, $status_manager );
+		$manager        = new StorageManager( $uploader, $security );
+
+		try {
+			$provider = $manager->instantiate_provider( $provider_config );
+			$errors   = $manager->delete_orphan_group( $provider, $group_key );
+		} catch ( \Throwable $e ) {
+			$this->send_error( \esc_html( $e->getMessage() ), 409 );
+			return;
+		}
+
+		if ( ! empty( $errors ) ) {
+			$this->send_success(
+				[
+					'message' => \__( 'Some files in this group could not be deleted:', 'backupridge' ) . ' ' . implode( '; ', array_slice( $errors, 0, 5 ) ),
+				]
+			);
+			return;
+		}
+
+		$this->send_success( [ 'message' => \__( 'Orphaned files deleted.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Handle dismiss_orphan_group AJAX request.
+	 *
+	 * Persists an "ignore" for one orphan group (#460) so it stops reappearing in future
+	 * {@see handle_scan_remote_orphans()} results for this site. Per-site only; no cross-site
+	 * state. Does not verify the group still exists in the provider's remote storage before
+	 * dismissing — an already-gone group is harmless to dismiss and will simply never resurface,
+	 * and the next scan's pruning removes it from the store once it can confirm that.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_orphan_group(): void {
+		\backupridge_verify_ajax_request();
+
+		$provider_id = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
+		if ( '' === $provider_id ) {
+			$this->send_error( \__( 'Missing provider_id.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$key = \sanitize_text_field( \wp_unslash( $_POST['key'] ?? '' ) );
+		if ( '' === $key ) {
+			$this->send_error( \__( 'Missing key.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$settings_manager = new SettingsManager();
+		$settings         = $settings_manager->get_all();
+		if ( ! isset( $settings['storage_providers'][ $provider_id ] ) ) {
+			$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$security       = new Security();
+		$upload_dir     = \wp_upload_dir()['basedir'];
+		$clock          = new \BackupRidge\Utils\SystemClock();
+		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
+		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
+		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
+		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
+		$uploader       = new ChunkedUploader( $resumption, $status_manager );
+		$manager        = new StorageManager( $uploader, $security );
+
+		$manager->dismiss_orphan_group( $provider_id, $key );
+
+		$this->send_success(
+			[
+				'message' => \__( 'Orphan group ignored. It will no longer appear in scan results.', 'backupridge' ),
+			]
+		);
 	}
 
 	/**

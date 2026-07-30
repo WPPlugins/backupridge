@@ -56,6 +56,40 @@ class ArchiveOperationEstimator {
 	private const MIN_SAMPLE_BYTES = 100 * 1024;
 
 	/**
+	 * Floor for a computed database-embed part size. Kept safely above
+	 * MIN_SAMPLE_BYTES so every part's observed embed duration still qualifies as a
+	 * valid throughput sample for record_embed_duration() (#491).
+	 *
+	 * @var int
+	 */
+	private const MIN_EMBED_PART_BYTES = 2 * 1024 * 1024;
+
+	/**
+	 * Ceiling for a computed database-embed part size, to avoid pathological part
+	 * counts (and equally pathological per-part durations) on very fast hosts (#491).
+	 *
+	 * @var int
+	 */
+	private const MAX_EMBED_PART_BYTES = 100 * 1024 * 1024;
+
+	/**
+	 * Fraction of a slice's remaining time budget a database-embed part is allowed to
+	 * target, leaving headroom for other per-slice work (checkpoint persistence,
+	 * status updates, the rest of the file-batch loop) that runs in the same slice (#491).
+	 *
+	 * @var float
+	 */
+	private const EMBED_PART_BUDGET_FRACTION = 0.5;
+
+	/**
+	 * Fixed safety margin (seconds) subtracted from the usable budget before sizing a
+	 * database-embed part, on top of the EMBED_PART_BUDGET_FRACTION headroom (#491).
+	 *
+	 * @var float
+	 */
+	private const EMBED_PART_MARGIN_SECONDS = 5.0;
+
+	/**
 	 * Get the learned seconds-per-MB for a part close (ZipArchive::close() et al).
 	 *
 	 * @since 1.0.0
@@ -89,6 +123,44 @@ class ArchiveOperationEstimator {
 			return 0.0;
 		}
 		return ( $bytes / ( 1024 * 1024 ) ) * $seconds_per_mb;
+	}
+
+	/**
+	 * Compute the target byte size for one part of a chunked database embed (#491).
+	 *
+	 * Sizes the part so estimate_seconds( part_bytes, get_embed_seconds_per_mb() ) plus
+	 * EMBED_PART_MARGIN_SECONDS comfortably fits under EMBED_PART_BUDGET_FRACTION of the
+	 * slice's remaining time budget, then clamps the result to
+	 * [MIN_EMBED_PART_BYTES, MAX_EMBED_PART_BYTES].
+	 *
+	 * The chosen size must be frozen for the lifetime of a job (persisted as the
+	 * db_embed_part_size checkpoint) so a resumption never recomputes a different part
+	 * size mid-embed from a since-changed throughput estimate. Pass the checkpointed
+	 * value back in as $frozen_part_size on every call after the first; it is returned
+	 * unchanged and no fresh computation is performed.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $remaining_seconds Remaining time budget in the current slice.
+	 * @param int   $frozen_part_size  Optional. Previously computed part size for this
+	 *                                 job (the db_embed_part_size checkpoint value). When
+	 *                                 greater than 0, it is returned as-is.
+	 * @return int Target part size in bytes.
+	 */
+	public static function compute_embed_part_size( float $remaining_seconds, int $frozen_part_size = 0 ): int {
+		if ( $frozen_part_size > 0 ) {
+			return $frozen_part_size;
+		}
+
+		$usable_seconds = ( $remaining_seconds * self::EMBED_PART_BUDGET_FRACTION ) - self::EMBED_PART_MARGIN_SECONDS;
+		if ( $usable_seconds <= 0.0 ) {
+			return self::MIN_EMBED_PART_BYTES;
+		}
+
+		$seconds_per_mb = self::get_embed_seconds_per_mb();
+		$target_bytes   = (int) ( ( $usable_seconds / $seconds_per_mb ) * 1024 * 1024 );
+
+		return max( self::MIN_EMBED_PART_BYTES, min( self::MAX_EMBED_PART_BYTES, $target_bytes ) );
 	}
 
 	/**

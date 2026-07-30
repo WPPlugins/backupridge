@@ -263,7 +263,19 @@ class Plugin {
 		// completes; this daily catch-all covers a run that never reached that point cleanly
 		// (crashed, killed mid-job, etc.) so a configured destination is never left unpruned
 		// indefinitely.
-		\add_action( 'backupridge_cleanup', [ $this, 'run_enforce_remote_retention' ] );
+		//
+		// Explicit priority 5 (before Scheduler::cleanup_old_backups()/purge_old_failed_jobs(),
+		// registered above at the default priority 10): trusted stems for the remote sweep come
+		// from currently-existing complete job records (#423). Scheduler already deletes a
+		// pruned job's own remote archives inline before removing its record (#409 item 4), but
+		// only for jobs whose `remote_destinations` metadata is populated; a job that predates
+		// that field (or whose inline deletion failed non-fatally) still has a live remote
+		// archive after its local record is gone. Once that record is gone, its stem can never
+		// be trusted again, and any surviving remote archive for it becomes a permanent orphan
+		// that no future retention pass will ever delete. Running this sweep first, while every
+		// completed job record is still present, is the only way to catch that case. Priority is
+		// explicit rather than left to same-priority registration-order ties, per #423.
+		\add_action( 'backupridge_cleanup', [ $this, 'run_enforce_remote_retention' ], 5 );
 
 		if ( wp_doing_ajax() ) {
 			// Initialize global dependencies for AjaxHandler.

@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.29.2
+Stable tag: 1.29.3
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -208,6 +208,16 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.29.3 =
+**Reliability update: more reliable database backups for large sites, plus new remote-storage cleanup tools.**
+
+* Fix: Database backups on hosts with tight per-request time limits could restart the same portion of work indefinitely without completing, when the database was large enough that adding it to the archive didn't fit within a single time slice. The database is now added to the archive in smaller, resumable pieces so backups complete reliably regardless of database size or host speed.
+* Fix: If the database export file became unavailable partway through a backup (for example, a disk cleanup timing issue), the backup could complete without including a database export. This condition is now detected and retried automatically, and the backup fails with a clear message if the file never becomes available again.
+* Compatibility: Restores now support backups whose database was split into multiple pieces (see above); backups made before this update continue to restore exactly as before.
+* Feature: Added a "detected remote orphans" view to find and clean up files left behind in remote storage from interrupted or superseded backups, with per-group delete and dismiss options.
+* Fix: The Advanced license reactivation prompt now appears correctly when a Advanced build has an inactive license.
+* Fix: Remote storage retention cleanup now runs before local job-record cleanup, closing a race that could leave orphaned files in remote storage.
 
 = 1.29.2 =
 **Reliability update: fixes for slow/tightly-limited hosts, backup verification, and remote storage retention.**
