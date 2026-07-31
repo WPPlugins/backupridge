@@ -787,7 +787,7 @@ class BackupEngine {
 				// Update current phase.
 				$this->task_manager->update_job( $job_id, [ 'current_phase' => $phase ] );
 				$this->status->set_phase( $phase );
-				$this->status->log( $job_id, 'info', sprintf( 'Starting phase: %s', $phase ) );
+				$this->status->log_if_changed( $job_id, 'info', 'starting_phase', sprintf( 'Starting phase: %s', $phase ) );
 
 				if ( $this->lock->is_abort_requested( $job_id ) ) {
 					$this->handle_abort( $job );

@@ -152,6 +152,16 @@ class ResumptionManager {
 	private $no_progress_count = 0;
 
 	/**
+	 * Unix timestamp when the current no-progress streak began (0 when not stalled).
+	 * Persisted alongside no_progress_count (#539) so the "elapsed since last activity"
+	 * reported in the per-segment stall warning covers the whole streak, not just the
+	 * current stateless slice (each resumption is a fresh instance/request).
+	 *
+	 * @var int
+	 */
+	private $no_progress_since = 0;
+
+	/**
 	 * Number of consecutive schedule_resumption() calls that hit resume_max_attempts
 	 * (#522). Persisted so the log-hygiene collapse (log the 1st and then every
 	 * AT_LIMIT_LOG_INTERVAL-th occurrence) survives resumptions. Reset to 0 whenever the
@@ -216,6 +226,7 @@ class ResumptionManager {
 		$this->activity_count         = (int) ( $job['activity_count'] ?? 0 );
 		$this->activity_count_at_init = $this->activity_count;
 		$this->no_progress_count      = (int) ( $job['no_progress_count'] ?? 0 );
+		$this->no_progress_since      = (int) ( $job['no_progress_since'] ?? 0 );
 		$this->at_limit_streak        = (int) ( $job['at_limit_streak'] ?? 0 );
 
 		$slice_seconds = (int) ( $settings['resumption_slice_seconds'] ?? 0 );
@@ -354,10 +365,34 @@ class ResumptionManager {
 	private function detect_stall_or_abort( string $job_id ): void {
 		if ( $this->activity_count > $this->activity_count_at_init ) {
 			$this->no_progress_count = 0;
+			$this->no_progress_since = 0;
 			return;
 		}
 
 		++$this->no_progress_count;
+		if ( 0 === $this->no_progress_since ) {
+			$this->no_progress_since = $this->clock->time();
+		}
+
+		// Call out a no-progress segment explicitly (#539) instead of letting it pass
+		// silently: without this, a stall window looks identical to normal resumption
+		// boilerplate right up until the abort below, so a support engineer scrolling
+		// the log cannot tell "stuck" apart from "just slow" until it is too late.
+		// no_progress_since (persisted) anchors elapsed to when the streak began, not
+		// just this stateless slice's own start.
+		if ( null !== $this->job_logger && $this->no_progress_count < self::STALL_RESUMPTION_MAX ) {
+			$elapsed = max( 0, $this->clock->time() - $this->no_progress_since );
+			( $this->job_logger )(
+				$job_id,
+				'warning',
+				\sprintf(
+					/* translators: 1: consecutive resumptions with no forward progress, 2: human-readable duration since the streak began. */
+					\__( 'No forward progress this segment (%1$d consecutive restarts, %2$s elapsed).', 'backupridge' ),
+					$this->no_progress_count,
+					DurationFormatter::format_seconds( $elapsed )
+				)
+			);
+		}
 
 		if ( $this->no_progress_count < self::STALL_RESUMPTION_MAX ) {
 			return;
@@ -712,6 +747,7 @@ class ResumptionManager {
 		$job['resume_interval']   = $this->resume_interval;
 		$job['activity_count']    = $this->activity_count;
 		$job['no_progress_count'] = $this->no_progress_count;
+		$job['no_progress_since'] = $this->no_progress_since;
 		$job['at_limit_streak']   = $this->at_limit_streak;
 		$job['updated_at']        = \time();
 		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );

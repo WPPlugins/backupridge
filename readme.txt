@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.30.0
+Stable tag: 1.30.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -208,6 +208,11 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.30.1 =
+**Backup logs are now quieter on long-running jobs.**
+
+* Changed: Backup logs no longer repeat the same job header and per-resumption boilerplate lines on every WP-Cron/self-call segment; status poll lines now only appear with debug logging enabled, and a stalled segment logs an explicit no-progress warning with restart count and elapsed time.
 
 = 1.30.0 =
 **Auto-detect improvements: one-click recommended settings, a backup health advisor, and archive reliability fixes for large sites on slow hosts.**

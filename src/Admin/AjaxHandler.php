@@ -256,19 +256,19 @@ class AjaxHandler {
 
 		if ( $scheduler && ! \get_transient( $trigger_key ) && $scheduler->trigger_resumption_once( $job ) ) {
 			\set_transient( $trigger_key, '1', 20 );
-			$this->log_manager->log(
-				$job['id'],
-				'info',
-				\__( 'Status poll: triggered resumption attempt (next segment via self-call or cron).', 'backupridge' )
-			);
+			// Polling-transport detail (the browser hitting the status endpoint), not a
+			// backup-job event — kept out of the persisted job log and behind
+			// BACKUPRIDGE_DEBUG instead, since it carries no information the next
+			// segment's own log entry does not already establish (#539).
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( 'Status poll: triggered resumption attempt for job ' . $job['id'] . ' (next segment via self-call or cron).' );
+			}
 		}
 
 		if ( $scheduler && $time_since_update < $past_due_window && $time_since_update > 60 ) {
-			$this->log_manager->log(
-				$job['id'],
-				'info',
-				\__( 'Status poll: running one segment in this request (cron/self-call may be unavailable).', 'backupridge' )
-			);
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( 'Status poll: running one segment in this request for job ' . $job['id'] . ' (cron/self-call may be unavailable).' );
+			}
 			$scheduler->resume_backup( $job['id'], $rc );
 			$updated = $this->task_manager->get_job( $job['id'] );
 			return \is_array( $updated ) ? $updated : $job;

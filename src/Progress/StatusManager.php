@@ -9,6 +9,7 @@
 
 namespace BackupRidge\Progress;
 
+use BackupRidge\Utils\DurationFormatter;
 use BackupRidge\Utils\HostPerformanceProfile;
 use BackupRidge\Utils\OptionPersistence;
 
@@ -223,14 +224,31 @@ class StatusManager {
 		if ( isset( $existing['progress'] ) ) {
 			$this->status['progress'] = (float) $existing['progress'];
 		}
+		// Preserve the "job header already logged" flag and the per-key log dedup state
+		// (#539) across resumptions — each resumption is a fresh request/instance, so
+		// without this the header lines and boilerplate resumption lines would repeat
+		// on every segment instead of only when their content actually changes.
+		if ( isset( $existing['header_logged'] ) ) {
+			$this->status['header_logged'] = (bool) $existing['header_logged'];
+		}
+		if ( isset( $existing['dedup_log_keys'] ) && is_array( $existing['dedup_log_keys'] ) ) {
+			$this->status['dedup_log_keys'] = $existing['dedup_log_keys'];
+		}
+
+		// Job header (plugin/host fingerprint + environment limits): log once per job,
+		// not once per resumption segment (#539) — on a slow host with dozens of
+		// resumptions this was otherwise the single largest source of duplicate lines.
+		if ( empty( $this->status['header_logged'] ) ) {
+			$this->log_manager->log( $this->job_id, 'info', 'Status tracking initialized.' );
+			$this->log_manager->log( $this->job_id, 'info', self::get_plugin_fingerprint_for_log() );
+			$this->log_manager->log(
+				$this->job_id,
+				'info',
+				'Environment: ' . self::get_php_environment_for_log()
+			);
+			$this->status['header_logged'] = true;
+		}
 		$this->persist( true );
-		$this->log_manager->log( $this->job_id, 'info', 'Status tracking initialized.' );
-		$this->log_manager->log( $this->job_id, 'info', self::get_plugin_fingerprint_for_log() );
-		$this->log_manager->log(
-			$this->job_id,
-			'info',
-			'Environment: ' . self::get_php_environment_for_log()
-		);
 	}
 
 	/**
@@ -525,17 +543,7 @@ class StatusManager {
 	 * @return string Formatted duration.
 	 */
 	private static function format_duration_seconds( int $seconds ): string {
-		if ( $seconds < 60 ) {
-			return $seconds . 's';
-		}
-		$minutes = (int) floor( $seconds / 60 );
-		$secs    = $seconds % 60;
-		if ( $minutes < 60 ) {
-			return $minutes . 'm ' . $secs . 's';
-		}
-		$hours = (int) floor( $minutes / 60 );
-		$mins  = $minutes % 60;
-		return $hours . 'h ' . $mins . 'm';
+		return DurationFormatter::format_seconds( $seconds );
 	}
 
 	/**
@@ -547,6 +555,35 @@ class StatusManager {
 	 * @return void
 	 */
 	public function log( string $job_id, string $level, string $message ): void {
+		$this->log_manager->log( $job_id, $level, $message );
+	}
+
+	/**
+	 * Log a message only if it differs from the last message logged under the same key.
+	 *
+	 * Used to collapse per-resumption boilerplate (archive handler selection, resumed
+	 * archive part, cached file scan summary, phase start, progress percentages) that
+	 * would otherwise repeat verbatim on every resumption segment (#539) — a slow host
+	 * with dozens of segments could otherwise print the same line 15+ times. The last
+	 * message per key is persisted on the job status so the dedup survives resumption's
+	 * stateless request boundary.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id  Job ID.
+	 * @param string $level   Log level (info, warning, error, critical).
+	 * @param string $key     Dedup key identifying this line's call site (e.g. 'archive_handler').
+	 * @param string $message Log message.
+	 * @return void
+	 */
+	public function log_if_changed( string $job_id, string $level, string $key, string $message ): void {
+		$dedup = $this->status['dedup_log_keys'] ?? [];
+		if ( \array_key_exists( $key, $dedup ) && $dedup[ $key ] === $message ) {
+			return;
+		}
+		$dedup[ $key ]                     = $message;
+		$this->status['dedup_log_keys']    = $dedup;
+		$this->persist( true );
 		$this->log_manager->log( $job_id, $level, $message );
 	}
 
@@ -814,6 +851,8 @@ class StatusManager {
 			'degradation_detected'       => false,
 			'health_advisory'            => null,
 			'health_advisory_logged'     => false,
+			'header_logged'              => false,
+			'dedup_log_keys'             => [],
 		];
 	}
 

@@ -235,7 +235,7 @@ class FileBackup {
 			// Log archive handler selection and max size setting.
 			$settings    = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
 			$max_size_mb = (int) ( $settings['archive_max_size_mb'] ?? 100 );
-			$this->status->log( $job_id, 'info', sprintf( 'Archive handler: %s, Max size: %d MB (compressed)', get_class( $handler ), $max_size_mb ) );
+			$this->status->log_if_changed( $job_id, 'info', 'archive_handler', sprintf( 'Archive handler: %s, Max size: %d MB (compressed)', get_class( $handler ), $max_size_mb ) );
 
 			// Tighten the part-size ceiling to what this slice's measured close throughput
 			// and time budget can actually finish closing, so a full-part rewrite never
@@ -300,7 +300,7 @@ class FileBackup {
 				}
 				$handler->reopen_for_resumption( $building_path, $part );
 				$actual_part = $handler->get_part_count();
-				$this->status->log( $job_id, 'info', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $actual_part ) );
+				$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $actual_part ) );
 				if ( \function_exists( 'backupridge_debug_log' ) && $actual_part !== $part ) {
 					\backupridge_debug_log( sprintf( 'FileBackup resume: reopened part %d (checkpoint had %d)', $actual_part, $part ) );
 				}
@@ -376,9 +376,10 @@ class FileBackup {
 				$total_file_count += (int) ( $comp_summary['file_count'] ?? count( $comp_summary['files'] ?? [] ) );
 			}
 
-			$this->status->log(
+			$this->status->log_if_changed(
 				$job_id,
 				'info',
+				'loaded_scan_cache',
 				sprintf(
 					'Loaded file scan from cache (%d files across %d components)',
 					$total_file_count,
@@ -678,7 +679,12 @@ class FileBackup {
 				$progress_pct        = $component_total > 0 ? round( ( $component_processed / $component_total ) * 100 ) : 0;
 				if ( 0 === ( $i % max( 1, (int) ceil( $batch_count / 20 ) ) ) || 0 === $component_processed % 500 ) {
 					$label = \ucfirst( \str_replace( '_', ' ', $component ) );
-					$this->status->log( $job_id, 'info', sprintf( '%s: %d/%d files (%d%%)', $label, $component_processed, $component_total, $progress_pct ) );
+					$this->status->log_if_changed(
+						$job_id,
+						'info',
+						'progress_' . $component,
+						sprintf( '%s: %d/%d files (%d%%)', $label, $component_processed, $component_total, $progress_pct )
+					);
 				}
 
 				$total_unflushed_bytes       += $batch_unflushed;
