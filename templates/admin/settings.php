@@ -781,12 +781,16 @@ defined( 'ABSPATH' ) || exit;
 						<label class="backupridge-form-group__label">
 							<?php esc_html_e( 'Host auto-detection:', 'backupridge' ); ?>
 						</label>
+						<button type="button" id="backupridge-apply-recommended-btn" class="backupridge-btn backupridge-btn--primary">
+							<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
+							<span><?php esc_html_e( 'Apply recommended settings', 'backupridge' ); ?></span>
+						</button>
 						<button type="button" id="backupridge-detect-host-btn" class="backupridge-btn backupridge-btn--secondary">
 							<span class="dashicons dashicons-search" aria-hidden="true"></span>
 							<span><?php esc_html_e( 'Auto-detect host capabilities', 'backupridge' ); ?></span>
 						</button>
 						<p class="backupridge-form-group__help">
-							<?php esc_html_e( 'Checks PHP limits, memory, loopback, and extensions. Review the results and save.', 'backupridge' ); ?>
+							<?php esc_html_e( '"Apply recommended settings" detects, computes, and saves in one step. "Auto-detect host capabilities" checks PHP limits, memory, loopback, and extensions, then lets you review the results before saving.', 'backupridge' ); ?>
 						</p>
 						<details class="backupridge-help-details">
 							<summary><?php esc_html_e( 'What the probe checks', 'backupridge' ); ?></summary>
@@ -801,6 +805,7 @@ defined( 'ABSPATH' ) || exit;
 									<span class="dashicons dashicons-no-alt" aria-hidden="true"></span>
 								</button>
 							</div>
+							<div id="backupridge-host-detection-explanation" class="backupridge-host-detection-explanation"></div>
 							<div id="backupridge-host-detection-output"></div>
 						</div>
 					</div>

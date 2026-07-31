@@ -4393,6 +4393,27 @@ a.backupridge-provider-type-card--external-offer .backupridge-pill--tier {
   margin-bottom: 0;
 }
 
+.backupridge-host-detection-explanation {
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-host-detection-explanation__title {
+  margin: 0 0 var(--backupridge-space-xs) 0;
+}
+
+.backupridge-host-detection-explanation__list {
+  margin: 0 0 var(--backupridge-space-sm) var(--backupridge-space-md);
+  padding: 0;
+  list-style: disc;
+  font-size: var(--backupridge-font-body);
+  line-height: 1.5;
+}
+
+.backupridge-health-advisory-notice__measured {
+  font-style: italic;
+  margin: 0.5em 0;
+}
+
 .backupridge-test-results {
   margin-top: var(--backupridge-space-sm);
 }

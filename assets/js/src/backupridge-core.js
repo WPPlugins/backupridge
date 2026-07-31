@@ -101,6 +101,57 @@
     init: function() {
       this.initCommandPalette();
       this.initDashboardShortcutsHelp();
+      this.initApplyRecommendedSettingsNoticeButtons();
+    },
+
+    /**
+     * "Apply recommended settings" button inside server-rendered admin notices
+     * (#521): the post-struggle health-advisory banner and the settings drift
+     * nudge can appear on any BackupRidge admin page, not just Settings, so this
+     * listener lives in core.js (always loaded) rather than backupridge-settings.js
+     * (Settings page only). Delegated so it also catches notices printed after
+     * this script's initial run.
+     */
+    initApplyRecommendedSettingsNoticeButtons: function() {
+      if (BackupridgeAdmin.Core._applyRecommendedNoticeBound) {
+        return;
+      }
+      BackupridgeAdmin.Core._applyRecommendedNoticeBound = true;
+      document.addEventListener('click', function(e) {
+        var btn = e.target.closest ? e.target.closest('.backupridge-apply-recommended-settings-notice-btn') : null;
+        if (!btn || btn.disabled) {
+          return;
+        }
+        e.preventDefault();
+
+        var i18n = (typeof backupridgeAdmin !== 'undefined' && backupridgeAdmin.i18n) ? backupridgeAdmin.i18n : {};
+        var label = btn.querySelector('span') || btn;
+        var originalText = label.textContent;
+        btn.disabled = true;
+        label.textContent = i18n.applyRecommendedButtonWorking || 'Applying…';
+
+        BackupridgeAdmin.Core.ajax('backupridge_apply_recommended_settings', {}, function(response) {
+          if (response.success) {
+            label.textContent = i18n.applyRecommendedApplied || 'Recommended settings applied and saved.';
+            var notice = btn.closest('.notice');
+            if (notice) {
+              notice.classList.add('backupridge-notice-applied');
+            }
+            var toastApi = window.backupridgeAdmin && window.backupridgeAdmin.Toast;
+            if (toastApi && toastApi.show) {
+              toastApi.show('success', (response.data && response.data.message) || i18n.applyRecommendedSuccess || 'Recommended settings applied.');
+            }
+          } else {
+            btn.disabled = false;
+            label.textContent = originalText;
+            var msg = (response.data && response.data.message) || i18n.applyRecommendedFailed || 'Could not apply recommended settings.';
+            var errToastApi = window.backupridgeAdmin && window.backupridgeAdmin.Toast;
+            if (errToastApi && errToastApi.show) {
+              errToastApi.show('error', msg);
+            }
+          }
+        });
+      });
     },
 
     /**

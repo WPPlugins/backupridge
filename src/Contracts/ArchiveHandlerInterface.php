@@ -113,6 +113,21 @@ interface ArchiveHandlerInterface {
 	public function reopen_for_resumption( string $base_path, int $part_number ): void;
 
 	/**
+	 * Tighten (or relax) the part-size ceiling used by the close-then-check split
+	 * decision, for the current slice only.
+	 *
+	 * Callers recompute this once per slice from measured close throughput and the
+	 * slice's own time budget, since the effective cost of a full-part rewrite grows
+	 * with the part and a fixed user-configured ceiling has no way to account for
+	 * that (#518). Not persisted; a fresh handler instance in a later slice starts
+	 * from the constructor's max size again until this is called.
+	 *
+	 * @param int $max_size_bytes New part-size ceiling in bytes (0 = unlimited).
+	 * @return void
+	 */
+	public function set_max_size( int $max_size_bytes ): void;
+
+	/**
 	 * Count entries in a finished archive part, read-only.
 	 *
 	 * Used to verify a finalized archive actually contains what was tracked as added,

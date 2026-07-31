@@ -18,6 +18,7 @@ use BackupRidge\Core\TaskManager;
 use BackupRidge\Progress\LogManager;
 use BackupRidge\Progress\StatusManager;
 use BackupRidge\Retention\RetentionPolicy;
+use BackupRidge\Utils\HostPerformanceProfile;
 use BackupRidge\Utils\LockManager;
 use BackupRidge\Utils\ProgressFingerprint;
 use BackupRidge\Utils\ResumptionManager;
@@ -873,6 +874,13 @@ class Scheduler {
 		}
 
 		$this->task_manager->update_job( $job_id, [ 'resume_interval' => $shrunk ] );
+
+		// Feed the real, host-observed kill window and the negative outcome back into
+		// the cross-job profile so the next backup does not start optimistic and
+		// re-lose the same slice (#520). The shrunk value -- not $current -- is the
+		// actual new estimate of what this host tolerates.
+		HostPerformanceProfile::record_kill_window_sample( (float) $shrunk );
+		HostPerformanceProfile::record_slice_outcome( false );
 
 		$log_manager->log(
 			$job_id,

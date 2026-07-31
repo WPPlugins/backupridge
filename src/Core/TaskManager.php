@@ -9,6 +9,7 @@
 
 namespace BackupRidge\Core;
 
+use BackupRidge\Utils\HostPerformanceProfile;
 use BackupRidge\Utils\OptionPersistence;
 
 /**
@@ -50,6 +51,17 @@ class TaskManager {
 		$settings         = \get_option( 'backupridge_settings', [] );
 		$initial_interval = (int) ( $settings['resume_interval_initial'] ?? 120 );
 		$initial_interval = max( 60, min( 900, $initial_interval ) );
+
+		// A fresh cross-job measurement of this host's real kill window (#520) beats
+		// the configured/default initial interval: it comes from actual watchdog
+		// rescues and slice hand-offs on this exact host, so a new job does not start
+		// optimistic and re-lose the first slice(s) re-learning what a prior job
+		// already discovered. Absent or stale, fall back to the configured value
+		// exactly as before.
+		$measured_kill_window = HostPerformanceProfile::get_fresh_kill_window_seconds();
+		if ( null !== $measured_kill_window ) {
+			$initial_interval = max( 60, min( 900, $measured_kill_window ) );
+		}
 
 		// Token used to authenticate non-logged-in loopback requests to resume a backup.
 		// WordPress nonces are user-specific, so resumptions that run as nopriv (self-call, cron) need a job-scoped token.
@@ -101,6 +113,10 @@ class TaskManager {
 			'archive_secret'       => $archive_secret,
 			'backup_start_time'    => $backup_start_time,
 			'backup_name'          => $display_name,
+			// Stamped so a resumption slice can detect it is running under a different
+			// plugin version than the one that wrote the checkpoints it is about to trust
+			// (#523/#516) and re-validate their structure instead of assuming compatibility.
+			'plugin_version'       => \defined( 'BACKUPRIDGE_VERSION' ) ? (string) \BACKUPRIDGE_VERSION : '',
 		];
 
 		if ( array_key_exists( 'scheduled_for', $data ) ) {

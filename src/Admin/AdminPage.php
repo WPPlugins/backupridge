@@ -29,9 +29,13 @@ class AdminPage {
 		\add_action( 'admin_enqueue_scripts', [ $this, 'enqueue_admin_assets' ] );
 
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_storage_unavailable_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_health_advisory_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_settings_drift_notice' ], 1 );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_update_backup_warning' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_storage_unavailable_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_health_advisory_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_settings_drift_notice' ] );
 
 		\add_filter(
 			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
@@ -190,6 +194,192 @@ class AdminPage {
 			</p>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Show the backup health advisory (#522): a running backup's projected duration is
+	 * unusually long, or its throughput is sustainedly decaying (the epic #516 field-case
+	 * signature). Advisory only — the backup keeps running; this just surfaces it.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_health_advisory_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		$notice = \BackupRidge\Progress\HealthAdvisoryNotifier::get_notice();
+		if ( null === $notice ) {
+			return;
+		}
+		$settings_url = \admin_url( 'admin.php?page=backupridge-settings#backupridge-section-resumption' );
+
+		// Explainability (#521): cite the measured kill window behind the advisory when
+		// one exists. Deliberately reads only the cheap, already-persisted
+		// HostPerformanceProfile summary here (no HostCapabilityDetector::detect() probe
+		// round-trip) since this runs on every backupridge admin page load.
+		$profile  = \BackupRidge\Utils\HostPerformanceProfile::get_summary();
+		$measured = '';
+		if ( ! empty( $profile['kill_window_fresh'] ) && null !== ( $profile['kill_window_seconds'] ?? null ) ) {
+			$measured = \sprintf(
+				/* translators: %d: measured kill window in seconds. */
+				\__( 'Measured kill window on this host: ~%ds, based on real backup runs.', 'backupridge' ),
+				(int) \round( (float) $profile['kill_window_seconds'] )
+			);
+		}
+
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_health_advisory', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_dismiss_health_advisory'
+		);
+		?>
+		<div class="notice notice-warning backupridge-health-advisory-notice">
+			<p>
+				<?php echo \esc_html( $notice['message'] ); ?>
+				<a href="<?php echo \esc_url( $settings_url ); ?>"><?php \esc_html_e( 'Review performance settings', 'backupridge' ); ?></a>
+			</p>
+			<?php if ( '' !== $measured ) : ?>
+			<p class="backupridge-health-advisory-notice__measured"><?php echo \esc_html( $measured ); ?></p>
+			<?php endif; ?>
+			<p>
+				<button type="button" class="button button-primary backupridge-apply-recommended-settings-notice-btn">
+					<?php \esc_html_e( 'Apply recommended settings', 'backupridge' ); ?>
+				</button>
+				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary backupridge-health-advisory-notice__dismiss">
+					<?php \esc_html_e( 'Dismiss', 'backupridge' ); ?>
+				</a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Persist dismissal of the backup health advisory admin notice (#521/#522):
+	 * deletes the HealthAdvisoryNotifier transient so the notice does not keep
+	 * reappearing for a job the user has already acted on. Same GET+nonce+redirect
+	 * pattern as handle_dismiss_storage_unavailable_notice().
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_health_advisory_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_health_advisory'] ) || '1' !== $_GET['backupridge_dismiss_health_advisory'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_health_advisory' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		\delete_transient( \BackupRidge\Progress\HealthAdvisoryNotifier::NOTICE_TRANSIENT );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
+		exit;
+	}
+
+	/**
+	 * Show a dismissible drift nudge in Settings (#521): when this host has a fresh
+	 * measured kill window well under the "fast host" threshold used by
+	 * HostCapabilityDetector::recommend_preset_id(), but the currently saved archive
+	 * part size is large (tuned for a faster host than this one has measured out to
+	 * be), the two have drifted apart. Nudges toward the one-click recommendation
+	 * instead of staying silent until the next backup struggles. Evidence-driven
+	 * only (measured kill window + a large configured part size): never shown on a
+	 * healthy or unmeasured host.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_settings_drift_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge-settings' ) ) {
+			return;
+		}
+		$dismissed_at = (int) \get_user_meta( \get_current_user_id(), 'backupridge_settings_drift_notice_dismissed_at', true );
+		if ( $dismissed_at > 0 && ( \time() - $dismissed_at ) < \DAY_IN_SECONDS ) {
+			return;
+		}
+
+		$profile = \BackupRidge\Utils\HostPerformanceProfile::get_summary();
+		if ( empty( $profile['kill_window_fresh'] ) || null === ( $profile['kill_window_seconds'] ?? null ) ) {
+			return;
+		}
+		$kill_window = (float) $profile['kill_window_seconds'];
+		// Below the "fast host" recommend_preset_id() threshold (200s): reuse that
+		// same boundary so the nudge and the recommendation engine agree on what
+		// counts as a hostile host.
+		if ( $kill_window >= 200.0 ) {
+			return;
+		}
+
+		$settings   = \get_option( 'backupridge_settings', [] );
+		$archive_mb = \is_array( $settings ) && isset( $settings['archive_max_size_mb'] ) ? (int) $settings['archive_max_size_mb'] : 100;
+		// 500 MB is the "slow host" preset ceiling (SettingsManager::get_presets());
+		// a measured-slow host configured well above that is the drift this nudges.
+		if ( $archive_mb <= 500 ) {
+			return;
+		}
+
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_settings_drift', '1', \admin_url( 'admin.php?page=backupridge-settings' ) ),
+			'backupridge_dismiss_settings_drift'
+		);
+		$message     = \sprintf(
+			/* translators: 1: measured kill window in seconds, 2: currently configured archive part size in MB. */
+			\__( "Your host's measured kill window is ~%1\$ds, but backup archive parts are set to %2\$d MB. Recommended settings for this host are available.", 'backupridge' ),
+			(int) \round( $kill_window ),
+			$archive_mb
+		);
+		?>
+		<div class="notice notice-warning backupridge-settings-drift-notice">
+			<p><?php echo \esc_html( $message ); ?></p>
+			<p>
+				<button type="button" class="button button-primary backupridge-apply-recommended-settings-notice-btn">
+					<?php \esc_html_e( 'Apply recommended settings', 'backupridge' ); ?>
+				</button>
+				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
+					<?php \esc_html_e( 'Dismiss for 24 hours', 'backupridge' ); ?>
+				</a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Persist dismissal of the settings-drift admin notice (snooze one day). Same
+	 * pattern as handle_dismiss_storage_unavailable_notice().
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_settings_drift_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_settings_drift'] ) || '1' !== $_GET['backupridge_dismiss_settings_drift'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_settings_drift' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		\update_user_meta( \get_current_user_id(), 'backupridge_settings_drift_notice_dismissed_at', \time() );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-settings' ) );
+		exit;
 	}
 
 	/**
@@ -1363,6 +1553,13 @@ class AdminPage {
 			'hostCapMysqldumpNo'                  => \__( '❌ Not available', 'backupridge' ),
 			'hostCapSuggestedApplied'             => \__( 'Suggested settings applied to form below.', 'backupridge' ),
 			'hostCapValueEmDash'                  => \__( '—', 'backupridge' ),
+			'hostDetectionExplanationTitle'       => \__( 'Why these settings:', 'backupridge' ),
+
+			'applyRecommendedButtonLabel'         => \__( 'Apply recommended settings', 'backupridge' ),
+			'applyRecommendedButtonWorking'       => \__( 'Applying…', 'backupridge' ),
+			'applyRecommendedApplied'             => \__( 'Recommended settings applied and saved.', 'backupridge' ),
+			'applyRecommendedSuccess'             => \__( 'Recommended settings applied.', 'backupridge' ),
+			'applyRecommendedFailed'              => \__( 'Could not apply recommended settings.', 'backupridge' ),
 
 			'byteUnitB'                           => \__( 'B', 'backupridge' ),
 			'byteUnitKb'                          => \__( 'KB', 'backupridge' ),

@@ -185,6 +185,14 @@ class BackupAjaxHandler extends AjaxHandler {
 			'max_resumption_attempts' => (int) ( ( $job['settings_snapshot']['resume_max_attempts'] ?? null ) ?? \get_option( 'backupridge_settings', [] )['resume_max_attempts'] ?? \BackupRidge\Admin\SettingsManager::get_defaults()['resume_max_attempts'] ),
 			'log'                     => $log_entries,
 			'error_message'           => $job['error_message'] ?? $status['error_message'] ?? null,
+			// Backup health advisor (#522): rolling throughput, projected ETA, and
+			// sustained-degradation/advisory flags so the status UI can show an ETA and
+			// surface an early warning next to the progress bar.
+			'rolling_files_per_minute' => (float) ( $status['rolling_files_per_minute'] ?? 0.0 ),
+			'rolling_bytes_per_minute' => (float) ( $status['rolling_bytes_per_minute'] ?? 0.0 ),
+			'rolling_eta_seconds'      => $status['rolling_eta_seconds'] ?? null,
+			'degradation_detected'     => (bool) ( $status['degradation_detected'] ?? false ),
+			'health_advisory'          => $status['health_advisory'] ?? null,
 		];
 		if ( isset( $status['session_items_processed'], $status['session_items_total'] ) ) {
 			$response['session_items_processed'] = (int) $status['session_items_processed'];

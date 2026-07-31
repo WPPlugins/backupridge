@@ -228,6 +228,7 @@ class FileBackup {
 			&& '' !== $archive_path
 			&& \file_exists( $archive_path . '.building' );
 		$handler          = null;
+		$max_size_bytes   = 0;
 		if ( $has_uncompleted_components || $finalize_pending || ( ! empty( $components['database'] ) && ! $this->has_file_components( $components ) ) ) {
 			$handler = $this->archive->get_handler( $archive_format );
 
@@ -235,6 +236,28 @@ class FileBackup {
 			$settings    = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
 			$max_size_mb = (int) ( $settings['archive_max_size_mb'] ?? 100 );
 			$this->status->log( $job_id, 'info', sprintf( 'Archive handler: %s, Max size: %d MB (compressed)', get_class( $handler ), $max_size_mb ) );
+
+			// Tighten the part-size ceiling to what this slice's measured close throughput
+			// and time budget can actually finish closing, so a full-part rewrite never
+			// grows past what a single slice can complete (#518). Recomputed every slice:
+			// a kill window that shrinks mid-job (#402) tightens the cap along with it.
+			$max_size_bytes = ArchiveOperationEstimator::compute_max_part_bytes(
+				(float) $this->resumption->get_resume_interval(),
+				$max_size_mb * 1024 * 1024
+			);
+			$handler->set_max_size( $max_size_bytes );
+			if ( $max_size_bytes < $max_size_mb * 1024 * 1024 ) {
+				$this->status->log(
+					$job_id,
+					'info',
+					sprintf(
+						/* translators: 1: effective max part size, 2: configured max part size */
+						__( 'Part size capped to %1$s this slice (configured max %2$s), based on this host\'s measured close speed and time budget.', 'backupridge' ),
+						size_format( $max_size_bytes, 2 ),
+						size_format( $max_size_mb * 1024 * 1024, 2 )
+					)
+				);
+			}
 
 			// Surface slow pure-PHP fallback so the operator can enable a faster handler (#260).
 			$handler_notice = $this->archive->describe_selected_handler( $handler );
@@ -282,12 +305,13 @@ class FileBackup {
 					\backupridge_debug_log( sprintf( 'FileBackup resume: reopened part %d (checkpoint had %d)', $actual_part, $part ) );
 				}
 
-				// If the reopened part already exceeds the split threshold (e.g. duplicate writes from
-				// lost checkpoints), split immediately so ZipArchive::close() stays bounded.
-				$max_size_bytes_resume = (int) ( $settings['archive_max_size_mb'] ?? 100 ) * 1024 * 1024;
-				if ( $max_size_bytes_resume > 0 ) {
+				// If the reopened part already exceeds the split threshold (e.g. duplicate writes
+				// from lost checkpoints), split immediately so ZipArchive::close() stays bounded.
+				// Uses the same slice-aware $max_size_bytes set on the handler above (#518), not
+				// the raw user setting, so a tightened cap is honored immediately on resumption too.
+				if ( $max_size_bytes > 0 ) {
 					$current_part_size = $handler->get_current_part_disk_size();
-					$split_threshold   = (int) ( $max_size_bytes_resume * 0.95 );
+					$split_threshold   = (int) ( $max_size_bytes * 0.95 );
 					if ( $current_part_size >= $split_threshold ) {
 						$handler->end_batch();
 						$checkpoints[ $archive_part_key ] = $handler->get_part_count();
@@ -299,7 +323,7 @@ class FileBackup {
 								/* translators: 1: formatted current part size, 2: formatted maximum part size */
 								__( 'Resumed archive part reached the split threshold (%1$s of %2$s max); starting a new part.', 'backupridge' ),
 								size_format( $current_part_size, 2 ),
-								size_format( $max_size_bytes_resume, 2 )
+								size_format( $max_size_bytes, 2 )
 							)
 						);
 					}
@@ -397,7 +421,14 @@ class FileBackup {
 			$files                  = $scan_and_filter_result['files'];
 			$this->status->log( $job_id, 'info', sprintf( 'Starting backup of component: %s (root: %s)', $component, $root ) );
 			$this->status->log( $job_id, 'info', sprintf( 'Component %s: Found %d files', $component, count( $files ) ) );
-			$this->log_builtin_exclusions( $job_id, $component, $scan_and_filter_result['excluded_builtin_count'], $scan_and_filter_result['excluded_builtin_bytes'] );
+			$this->log_builtin_exclusions(
+				$job_id,
+				$component,
+				$scan_and_filter_result['excluded_builtin_count'],
+				$scan_and_filter_result['excluded_builtin_bytes'],
+				$scan_and_filter_result['excluded_own_storage_count'],
+				$scan_and_filter_result['excluded_own_storage_bytes']
+			);
 			$this->log_top_subdirectories( $job_id, $component, $root, $files );
 
 			// Pass the component root (4th arg) so listeners can compute in-archive relative
@@ -499,8 +530,9 @@ class FileBackup {
 		// when scan overhead consumes most of the time budget).
 		$made_progress = false;
 
-		$max_size_bytes = (int) ( $settings['archive_max_size_mb'] ?? 100 ) * 1024 * 1024;
-		$stall_fp_arg   = ( '' !== $stall_request_fingerprint ) ? $stall_request_fingerprint : null;
+		// $max_size_bytes here is the slice-aware cap already computed and pushed onto
+		// $handler above (#518), not a fresh read of the raw user setting.
+		$stall_fp_arg = ( '' !== $stall_request_fingerprint ) ? $stall_request_fingerprint : null;
 		// Learned close throughput (seconds/MB), fetched once per call rather than per file
 		// so the budget checks below stay cheap arithmetic (#478).
 		$close_seconds_per_mb = ArchiveOperationEstimator::get_close_seconds_per_mb();
@@ -653,18 +685,39 @@ class FileBackup {
 				$checkpoints[ $batch_cp_key ] = $i + 1;
 				unset( $checkpoints[ $offset_cp_key ] );
 
-				// Flush and persist: tie checkpoint persistence to archive flushes for
-				// data consistency. Triggers: (1) size threshold, (2) 20 s safety net,
-				// (3) the buffered bytes' estimated close time would exceed the remaining
-				// budget — flushing now, while still small, bounds how long a single
-				// end_batch() can run instead of letting it grow until deadline (#478).
-				$now                 = \microtime( true );
-				$time_since_persist  = $now - $last_checkpoint_time;
-				$budget_forces_flush = $total_unflushed_bytes > 0
-					&& $this->resumption->exceeds_budget_for( ArchiveOperationEstimator::estimate_seconds( $total_unflushed_bytes, $close_seconds_per_mb ) );
-				$should_persist      = ( $total_unflushed_bytes >= $flush_threshold )
-					|| ( $total_unflushed_bytes > 0 && $time_since_persist >= 20.0 )
-					|| $budget_forces_flush;
+				// A close is estimated against the part's current on-disk size plus what's
+				// buffered, not the buffer alone — libzip-style close() rewrites the whole
+				// part, so cost is ≈f(part size) regardless of buffer size (#517). When a
+				// close estimated this way would no longer fit the remaining slice budget,
+				// flushing now would not make it any cheaper (shrinking the buffer doesn't
+				// shrink the part being rewritten); it would just perform the same expensive
+				// rewrite sooner and keep going. Hand off instead: close while there is still
+				// time for the close to complete, then stop so the next close (if any) starts
+				// with a fresh slice's full budget, same as the should_resume()/memory-low
+				// hand-offs above.
+				$close_would_exceed_budget = $total_unflushed_bytes > 0
+					&& $this->resumption->exceeds_budget_for(
+						ArchiveOperationEstimator::estimate_seconds( $handler->get_current_part_disk_size() + $total_unflushed_bytes, $close_seconds_per_mb )
+					);
+				if ( $close_would_exceed_budget ) {
+					$handler->close();
+					$total_unflushed_bytes                            = 0;
+					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					$this->record_auto_tune( $cumulative_processed );
+					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
+					$this->status->force_persist();
+					$this->status->log( $job_id, 'info', __( 'Approaching time limit; stopping and scheduling resumption.', 'backupridge' ) );
+					$this->resumption->schedule_resumption( $job_id );
+					return []; // Resuming: archive not complete, paths updated on final run.
+				}
+
+				// Flush and persist: tie checkpoint persistence to archive flushes for data
+				// consistency. Triggers: (1) size threshold, (2) 20 s safety net (#470).
+				$now                = \microtime( true );
+				$time_since_persist = $now - $last_checkpoint_time;
+				$should_persist     = ( $total_unflushed_bytes >= $flush_threshold )
+					|| ( $total_unflushed_bytes > 0 && $time_since_persist >= 20.0 );
 
 				if ( $should_persist ) {
 					// Close (commit to the ZIP central directory) before persisting the
@@ -675,7 +728,7 @@ class FileBackup {
 					// them forever. Closing first means a kill here only costs a redo of this
 					// batch (add_file() overwrite semantics make that idempotent) instead of
 					// silent data loss (#470).
-					$this->end_batch_and_record( $handler, $total_unflushed_bytes );
+					$this->end_batch_and_record( $handler, $total_unflushed_bytes, $job_id );
 					$total_unflushed_bytes = 0;
 					$flush_threshold       = $this->calculate_flush_threshold( $handler, $max_size_bytes );
 
@@ -687,7 +740,7 @@ class FileBackup {
 
 			if ( $total_unflushed_bytes > 0 ) {
 				// Same ordering as above: commit before persisting (#470).
-				$this->end_batch_and_record( $handler, $total_unflushed_bytes );
+				$this->end_batch_and_record( $handler, $total_unflushed_bytes, $job_id );
 				$total_unflushed_bytes                            = 0;
 				$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
 				$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
@@ -766,7 +819,7 @@ class FileBackup {
 				// since-changed throughput estimate (#491).
 				$db_embed_part_size = (int) ( $checkpoints['db_embed_part_size'] ?? 0 );
 				if ( $db_embed_part_size <= 0 ) {
-					$db_embed_part_size = ArchiveOperationEstimator::compute_embed_part_size( $this->resumption->get_remaining_seconds() );
+					$db_embed_part_size                = ArchiveOperationEstimator::compute_embed_part_size( $this->resumption->get_remaining_seconds() );
 					$checkpoints['db_embed_part_size'] = $db_embed_part_size;
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
 				}
@@ -814,10 +867,10 @@ class FileBackup {
 					$checkpoints['files_added_total'] = $files_added_total;
 					$this->status->add_bytes_processed( $chunk_bytes );
 
-					$db_embed_offset                    += $chunk_bytes;
+					$db_embed_offset += $chunk_bytes;
 					++$db_embed_part_index;
-					$checkpoints['db_embed_offset']      = $db_embed_offset;
-					$checkpoints['db_embed_part_index']  = $db_embed_part_index;
+					$checkpoints['db_embed_offset']     = $db_embed_offset;
+					$checkpoints['db_embed_part_index'] = $db_embed_part_index;
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
 					$this->resumption->record_activity();
 
@@ -1114,13 +1167,22 @@ class FileBackup {
 			// components with few but large files (a handful of big media files): with a
 			// count-only gate they bypass every size/split and resumption check, so a
 			// part balloons far past the configured max and should_resume() is never
-			// evaluated while the large files are added (#270). Also flush early when the
-			// estimated close time for what's currently buffered would exceed the
-			// remaining budget — this bounds how large end_batch() (an uninterruptible
-			// operation) can grow as the deadline approaches, instead of only discovering
-			// the risk once should_resume() itself trips with little margin left (#478).
-			$flush_due = ( $bytes_since_flush >= $flush_threshold )
-				|| ( $bytes_since_flush > 0 && $this->resumption->exceeds_budget_for( ArchiveOperationEstimator::estimate_seconds( $bytes_since_flush, $close_seconds_per_mb ) ) );
+			// evaluated while the large files are added (#270).
+			//
+			// A close is estimated against the part's current on-disk size plus what's
+			// buffered, not the buffer alone: libzip-style close() rewrites the whole
+			// part, so its cost is ≈f(part size), essentially independent of how little
+			// is buffered (#517). $close_would_exceed_budget therefore means "a close
+			// attempted right now would not fit the remaining slice" — and flushing
+			// early would not make that close any cheaper, since shrinking the buffer
+			// does not shrink the part being rewritten. So this condition triggers a
+			// hand-off (close while there is still time, then stop this slice) rather
+			// than a flush-and-continue; see the branch below.
+			$close_would_exceed_budget = $bytes_since_flush > 0
+				&& $this->resumption->exceeds_budget_for(
+					ArchiveOperationEstimator::estimate_seconds( $handler->get_current_part_disk_size() + $bytes_since_flush, $close_seconds_per_mb )
+				);
+			$flush_due                 = ( $bytes_since_flush >= $flush_threshold ) || $close_would_exceed_budget;
 			if ( 0 === ( $count % $time_check_interval ) || $flush_due ) {
 				// Refresh the lock heartbeat on this tick, not only once the whole batch
 				// finishes. A batch is only fully accounted for (record_activity() called)
@@ -1144,11 +1206,22 @@ class FileBackup {
 					return [ $count, true, 0, false, $written, $skipped ];
 				}
 
+				if ( $close_would_exceed_budget ) {
+					// A close no longer fits this slice's remaining budget. Hand off now,
+					// while there is still time for the close itself to complete, instead of
+					// forcing a flush that would perform the same expensive full-part rewrite
+					// and continue the slice regardless (#517) — the checkpoint was not yet
+					// advanced past $idx, so resumption restarts from here and closes fresh at
+					// the start of a new slice's full time budget.
+					$handler->close();
+					return [ $count, true, 0, false, $written, $skipped ];
+				}
+
 				if ( $flush_due ) {
 					// Close before persisting the mid-batch checkpoint, same reasoning as the
 					// end-of-batch flush above: a kill during end_batch() must not leave the
 					// checkpoint pointing past entries that were never durably committed (#470).
-					$this->end_batch_and_record( $handler, $bytes_since_flush );
+					$this->end_batch_and_record( $handler, $bytes_since_flush, (string) ( $job['id'] ?? '' ) );
 					if ( null !== $persist_mid_batch_checkpoint ) {
 						$persist_mid_batch_checkpoint( $idx + 1 );
 					}
@@ -1164,16 +1237,37 @@ class FileBackup {
 	 * Commit buffered archive data via end_batch(), timing the call so
 	 * ArchiveOperationEstimator can learn this host's close throughput (#478).
 	 *
+	 * Libzip-style close() rewrites the whole part on disk, not just what was buffered
+	 * since the last flush — real cost is ≈f(part_disk_size), essentially independent
+	 * of how little was buffered. The basis recorded here is therefore the part's
+	 * pre-close on-disk size plus what this close commits, not $bytes alone; recording
+	 * against buffered bytes only was the root cause of the #517 throughput death
+	 * spiral (a big rewrite attributed to a tiny buffer balloons the learned rate,
+	 * which then forces ever-earlier flushes, which balloon it further).
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param ArchiveHandlerInterface $handler Archive handler instance.
 	 * @param int                     $bytes   Buffered (uncompressed) bytes this close is committing.
+	 * @param string                  $job_id  Job ID, for per-close duration logging (benchmark harness, #524).
 	 * @return void
 	 */
-	private function end_batch_and_record( ArchiveHandlerInterface $handler, int $bytes ): void {
-		$started = \microtime( true );
+	private function end_batch_and_record( ArchiveHandlerInterface $handler, int $bytes, string $job_id = '' ): void {
+		$basis_bytes = $handler->get_current_part_disk_size() + $bytes;
+		$started     = \microtime( true );
 		$handler->end_batch();
-		ArchiveOperationEstimator::record_close_duration( $bytes, \microtime( true ) - $started );
+		$duration = \microtime( true ) - $started;
+		ArchiveOperationEstimator::record_close_duration( $basis_bytes, $duration );
+		// Logged unconditionally (cheap, low-frequency) so the extreme-site benchmark
+		// harness (plugin#524 / docker-dev#80) can extract individual close durations
+		// from the job log without needing BACKUPRIDGE_DEBUG or a separate instrumentation path.
+		if ( '' !== $job_id ) {
+			$this->status->log(
+				$job_id,
+				'info',
+				sprintf( 'Archive close: %.3fs (basis %s)', $duration, size_format( $basis_bytes, 2 ) )
+			);
+		}
 	}
 
 	/**
@@ -1440,15 +1534,38 @@ class FileBackup {
 	 * user patterns and the size-limit exclusion are not included — those are choices
 	 * the user already made.
 	 *
+	 * Files excluded because they live in BackupRidge's own backup/temp storage are
+	 * called out in a separate line rather than folded into the generic
+	 * cache/node_modules/other-plugin bucket (#534): a site with a large number here has
+	 * leaked temp files from failed jobs or retained local backups piling up, which reads
+	 * as "go check your local backup retention / failed jobs", not as unexplained data
+	 * loss the way an unqualified 80+ GB "built-in patterns" figure did in the field.
+	 *
 	 * @since 1.0.0
 	 *
-	 * @param string $job_id                 Job ID.
-	 * @param string $component              Component name.
-	 * @param int    $excluded_builtin_count Number of files excluded by built-in patterns.
-	 * @param int    $excluded_builtin_bytes Total size of those excluded files.
+	 * @param string $job_id                     Job ID.
+	 * @param string $component                  Component name.
+	 * @param int    $excluded_builtin_count     Number of files excluded by generic built-in patterns.
+	 * @param int    $excluded_builtin_bytes     Total size of those excluded files.
+	 * @param int    $excluded_own_storage_count Number of files excluded because they live in BackupRidge's own backup/temp storage.
+	 * @param int    $excluded_own_storage_bytes Total size of those excluded files.
 	 * @return void
 	 */
-	private function log_builtin_exclusions( string $job_id, string $component, int $excluded_builtin_count, int $excluded_builtin_bytes ): void {
+	private function log_builtin_exclusions( string $job_id, string $component, int $excluded_builtin_count, int $excluded_builtin_bytes, int $excluded_own_storage_count = 0, int $excluded_own_storage_bytes = 0 ): void {
+		if ( $excluded_own_storage_count > 0 ) {
+			$this->status->log(
+				$job_id,
+				'info',
+				sprintf(
+					/* translators: 1: component name, 2: number of files excluded, 3: human-readable size excluded. */
+					__( 'Component %1$s: excluded %2$s files (%3$s) from BackupRidge\'s own backup/temp storage (prior local backups, or leaked temp files from failed jobs — check local backup retention and recent failed jobs if this is large)', 'backupridge' ),
+					$component,
+					number_format_i18n( $excluded_own_storage_count ),
+					size_format( $excluded_own_storage_bytes, 2 )
+				)
+			);
+		}
+
 		if ( $excluded_builtin_count <= 0 ) {
 			return;
 		}
@@ -1458,9 +1575,9 @@ class FileBackup {
 			'info',
 			sprintf(
 				/* translators: 1: component name, 2: number of files excluded, 3: human-readable size excluded. */
-				__( 'Component %1$s: excluded %2$s files (%3$s) by built-in patterns (cache, node_modules, other backup plugins, uploads-webpc, etc.)', 'backupridge' ),
+				__( 'Component %1$s: excluded %2$d files (%3$s) by built-in patterns (cache, node_modules, other backup plugins, uploads-webpc, etc.)', 'backupridge' ),
 				$component,
-				number_format_i18n( $excluded_builtin_count ),
+				$excluded_builtin_count,
 				size_format( $excluded_builtin_bytes, 2 )
 			)
 		);
@@ -1545,7 +1662,7 @@ class FileBackup {
 	 * @param string                $component            Component name.
 	 * @param string                $root                 Component root directory.
 	 * @param ExclusionManager|null $exclusion_override   Optional. Exclusion rules override for this scan.
-	 * @return array{files: array<int, array{path: string, size: int}>, excluded_builtin_count: int, excluded_builtin_bytes: int} Filtered file list plus built-in-exclusion stats (#404, #474).
+	 * @return array{files: array<int, array{path: string, size: int}>, excluded_builtin_count: int, excluded_builtin_bytes: int, excluded_own_storage_count: int, excluded_own_storage_bytes: int} Filtered file list plus built-in-exclusion stats (#404, #474, #534).
 	 */
 	private function scan_and_filter_component( string $component, string $root, ?ExclusionManager $exclusion_override = null ): array {
 		$scan_result = $this->scanner->scan( $root, $exclusion_override );
@@ -1561,13 +1678,23 @@ class FileBackup {
 			? $scan_result['excluded_builtin_files']
 			: array_values( array_filter( $scan_result['excluded_builtin_files'], $keep ) );
 
+		// Same scoping applies to the own-storage bucket (#534).
+		$excluded_own_storage_files = null === $keep
+			? $scan_result['excluded_own_storage_files']
+			: array_values( array_filter( $scan_result['excluded_own_storage_files'], $keep ) );
+
 		$excluded_builtin_count = count( $excluded_builtin_files );
 		$excluded_builtin_bytes = array_sum( array_column( $excluded_builtin_files, 'size' ) );
 
+		$excluded_own_storage_count = count( $excluded_own_storage_files );
+		$excluded_own_storage_bytes = array_sum( array_column( $excluded_own_storage_files, 'size' ) );
+
 		return [
-			'files'                  => $files,
-			'excluded_builtin_count' => $excluded_builtin_count,
-			'excluded_builtin_bytes' => $excluded_builtin_bytes,
+			'files'                      => $files,
+			'excluded_builtin_count'     => $excluded_builtin_count,
+			'excluded_builtin_bytes'     => $excluded_builtin_bytes,
+			'excluded_own_storage_count' => $excluded_own_storage_count,
+			'excluded_own_storage_bytes' => $excluded_own_storage_bytes,
 		];
 	}
 

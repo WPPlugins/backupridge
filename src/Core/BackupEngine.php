@@ -701,6 +701,13 @@ class BackupEngine {
 			return; // Job not found, exit gracefully.
 		}
 
+		// Job status is already 'running' only when a previous execute() call already made
+		// the pending/failed -> running transition below and this call is therefore a
+		// resumption (self-call or WP-Cron), not the job's first slice (#523).
+		if ( 'running' === ( $job['status'] ?? '' ) ) {
+			$this->maybe_check_version_mismatch( $job );
+		}
+
 		// Step 2: Transition to running.
 		if ( 'pending' === $job['status'] || 'failed' === $job['status'] ) {
 			$this->task_manager->transition_status( $job_id, 'running' );
@@ -894,6 +901,16 @@ class BackupEngine {
 			$job_after = $this->task_manager->get_job( $job_id );
 			if ( is_array( $job_after ) && ! empty( $job_after ) ) {
 				$this->send_failure_notification( $job_after );
+				// A failed job has no further use for its partially-built archive/DB dump —
+				// there is no resumption to preserve it for. Without this, the tmp dir is only
+				// ever swept by the 30-day purge_old_failed_jobs() cron, so a repeatedly
+				// failing site silently accumulates multi-hundred-MB debris under
+				// wp-content/uploads/backupridge/tmp/ until then (#534).
+				try {
+					$this->cleanup_temp_files( $job_after );
+				} catch ( \Throwable $cleanup_error ) {
+					\do_action( 'backupridge_temp_cleanup_error', $cleanup_error->getMessage() );
+				}
 			}
 			$this->lock->clear_abort_flag( $job_id );
 			// Clear the finalize marker so the watchdog does not keep granting grace to a
@@ -902,6 +919,90 @@ class BackupEngine {
 			$this->lock->release( $job_id );
 		} finally {
 			\delete_transient( 'backupridge_current_job_id' );
+		}
+	}
+
+	/**
+	 * Warn and re-validate checkpoint structure when resuming a job under a different
+	 * plugin version than the one that stamped it at creation (#523).
+	 *
+	 * A resumption slice trusts checkpoints, scan caches, archive-part state, and
+	 * estimator options it did not itself write. Most of the time the version that wrote
+	 * them and the version reading them back are the same, but a WP-Cron resumption can
+	 * land after BackupRidge auto-updates mid-job (the field case behind epic #516), so
+	 * this is a defensive check, not a hard stop: it logs prominently and re-validates
+	 * structure rather than aborting the job outright, since most version bumps make no
+	 * incompatible job-state changes at all.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param array<string, mixed> $job Job array (already confirmed to be resuming, not starting).
+	 * @return void
+	 */
+	private function maybe_check_version_mismatch( array $job ): void {
+		$job_id          = (string) ( $job['id'] ?? '' );
+		$stamped_version = isset( $job['plugin_version'] ) ? (string) $job['plugin_version'] : '';
+		$current_version = \defined( 'BACKUPRIDGE_VERSION' ) ? (string) \BACKUPRIDGE_VERSION : '';
+
+		if ( '' === $job_id || '' === $stamped_version || $stamped_version === $current_version ) {
+			return;
+		}
+
+		$this->status->log(
+			$job_id,
+			'warning',
+			\sprintf(
+				/* translators: 1: plugin version the job was created under, 2: plugin version currently running. */
+				\__( 'Resuming under a different BackupRidge version than this job started with (was %1$s, now %2$s). Re-validating checkpoint data before continuing.', 'backupridge' ),
+				$stamped_version,
+				$current_version
+			)
+		);
+
+		$this->validate_checkpoint_structure( $job_id );
+	}
+
+	/**
+	 * Defensive structural check of a job's persisted checkpoint/completed-phase state,
+	 * used after a plugin-version mismatch is detected across a resumption (#523).
+	 *
+	 * This does not attempt to validate every individual checkpoint key written by every
+	 * phase handler (Database, Files, Archive, Storage) — that would require each phase
+	 * to know how to upgrade or discard state written by an arbitrary older/newer version,
+	 * which is out of scope for a defensive guard. It confirms the two structural
+	 * invariants every phase handler already assumes without checking: `completed_phases`
+	 * is a list (used directly by the phase loop to decide what to skip), and the
+	 * checkpoints option is itself an array (every phase handler reads specific keys out
+	 * of it via `$checkpoints[...] ?? ...`, which silently misbehaves rather than erroring
+	 * if the option holds something else). Either failing is reset to a safe empty state
+	 * so the affected phase(s) simply restart rather than run against unreadable data.
+	 *
+	 * @since 1.30.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	private function validate_checkpoint_structure( string $job_id ): void {
+		$reset_needed = false;
+
+		$job = $this->task_manager->get_job( $job_id );
+		if ( \is_array( $job ) && ! \is_array( $job['completed_phases'] ?? [] ) ) {
+			$this->task_manager->update_job( $job_id, [ 'completed_phases' => [] ] );
+			$reset_needed = true;
+		}
+
+		$checkpoints = \get_option( 'backupridge_checkpoints_' . $job_id, [] );
+		if ( ! \is_array( $checkpoints ) ) {
+			\delete_option( 'backupridge_checkpoints_' . $job_id );
+			$reset_needed = true;
+		}
+
+		if ( $reset_needed ) {
+			$this->status->log(
+				$job_id,
+				'warning',
+				\__( 'Checkpoint data did not match the expected structure after the version change; resetting the affected state so the backup can continue safely.', 'backupridge' )
+			);
 		}
 	}
 

@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.29.3
+Stable tag: 1.30.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -208,6 +208,18 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.30.0 =
+**Auto-detect improvements: one-click recommended settings, a backup health advisor, and archive reliability fixes for large sites on slow hosts.**
+
+* Feature: Auto-detect's recommended settings can now be applied with one click from a banner, instead of requiring a manual visit to settings.
+* Feature: A backup health advisor projects estimated completion time and flags degrading throughput while a job is running, surfacing an early advisory instead of only a final result.
+* Feature: The plugin now remembers measured host performance across jobs, so Auto-detect uses previously observed behavior rather than only a fresh probe each time.
+* Fix: Archive part size is now bounded by measured close throughput, so a full-part rewrite always fits within a single resumption slice, closing a feedback loop that could shrink a host's flush buffer over the course of a large backup.
+* Fix: Plugin auto-update is now deferred while a backup job is active, so an update landing mid-job can no longer change the code a later resumption checkpoint reads.
+* Fix: The built-in-exclusion count in the backup log now renders as plain digits on all locales.
+* Fix: Fixed a crash affecting `tar.gz` archives across multi-part flushes.
+* Fix: Failed jobs now clean up their temporary directory at failure time; the log's built-in-exclusion count no longer includes debris left behind by the plugin's own storage exclusions.
 
 = 1.29.3 =
 **Reliability update: more reliable database backups for large sites, plus new remote-storage cleanup tools.**

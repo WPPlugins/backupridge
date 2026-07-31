@@ -41,6 +41,17 @@ class ResumptionManager {
 	private const OPERATION_BUDGET_MARGIN_SECONDS = 10.0;
 
 	/**
+	 * Log the "extended (at max attempts)" line every Nth consecutive occurrence once
+	 * the job has been at resume_max_attempts for a while (#522), instead of every
+	 * single slice. On a large, slowly-progressing job this line can otherwise repeat
+	 * hundreds of times and bury real signal (epic #516 field case: "Resumption #50
+	 * extended" printed hundreds of times once the cap was hit).
+	 *
+	 * @var int
+	 */
+	private const AT_LIMIT_LOG_INTERVAL = 10;
+
+	/**
 	 * Clock instance
 	 *
 	 * @var ClockInterface
@@ -141,6 +152,16 @@ class ResumptionManager {
 	private $no_progress_count = 0;
 
 	/**
+	 * Number of consecutive schedule_resumption() calls that hit resume_max_attempts
+	 * (#522). Persisted so the log-hygiene collapse (log the 1st and then every
+	 * AT_LIMIT_LOG_INTERVAL-th occurrence) survives resumptions. Reset to 0 whenever the
+	 * job is not at the limit (e.g. resume_max_attempts was raised mid-run).
+	 *
+	 * @var int
+	 */
+	private $at_limit_streak = 0;
+
+	/**
 	 * Whether resumption is allowed (false for one-shot exports e.g. pre-restore snapshot).
 	 *
 	 * @var bool
@@ -195,6 +216,7 @@ class ResumptionManager {
 		$this->activity_count         = (int) ( $job['activity_count'] ?? 0 );
 		$this->activity_count_at_init = $this->activity_count;
 		$this->no_progress_count      = (int) ( $job['no_progress_count'] ?? 0 );
+		$this->at_limit_streak        = (int) ( $job['at_limit_streak'] ?? 0 );
 
 		$slice_seconds = (int) ( $settings['resumption_slice_seconds'] ?? 0 );
 		$this->timeout->init( $this->resume_interval, null, $slice_seconds );
@@ -287,6 +309,13 @@ class ResumptionManager {
 		// not consume most of their budget, so those do not inflate the interval.
 		if ( $elapsed >= 0.7 * $this->resume_interval ) {
 			$this->resume_interval = (int) ceil( $elapsed * 1.5 );
+
+			// This slice used most of its budget and still handed off voluntarily --
+			// concrete evidence the host tolerates at least $elapsed seconds. Feed it
+			// into the cross-job profile (#520) alongside watchdog-observed kills
+			// (Scheduler::shrink_resume_interval_after_kill()) so future jobs can start
+			// from what this host has actually been observed to allow.
+			HostPerformanceProfile::record_kill_window_sample( $elapsed );
 		}
 
 		// Step 2: Recent activity → enforce at least resume_interval_min (respects admin setting).
@@ -372,6 +401,11 @@ class ResumptionManager {
 			throw new ResumptionRequiredException( 'Abort requested; resumption not scheduled.' );
 		}
 
+		// Reaching this method at all means the slice ended with a voluntary hand-off,
+		// not a host kill -- the counterpart to Scheduler::shrink_resume_interval_after_kill()
+		// recording a watchdog rescue. Feeds the cross-job slice survival rate (#520).
+		HostPerformanceProfile::record_slice_outcome( true );
+
 		// Abort a job that keeps resuming without making any forward progress (#258).
 		$this->detect_stall_or_abort( $job_id );
 
@@ -379,6 +413,11 @@ class ResumptionManager {
 
 		if ( ! $at_limit ) {
 			++$this->resumption_count;
+			// Left the "at limit" state (e.g. resume_max_attempts raised mid-run); reset
+			// the streak so a later cap-hit logs its "1st occurrence" line again (#522).
+			$this->at_limit_streak = 0;
+		} else {
+			++$this->at_limit_streak;
 		}
 
 		$this->adjust_interval( $min_interval_seconds );
@@ -431,19 +470,37 @@ class ResumptionManager {
 
 		if ( null !== $this->job_logger ) {
 			if ( $at_limit ) {
-				$msg = \sprintf(
-					/* translators: 1: resumption number. Extended at max attempts so backup can continue. */
-					\__( 'Resumption #%1$d extended (at max attempts). Continuing immediately (self-call; WP-Cron fallback if needed).', 'backupridge' ),
-					$this->resumption_count
-				);
+				// Log hygiene (#522): once a large, slowly-progressing job is pinned at
+				// resume_max_attempts, this line would otherwise repeat identically every
+				// slice — the epic #516 field case printed "Resumption #50 extended"
+				// hundreds of times, burying real signal. Log the 1st occurrence, then only
+				// every AT_LIMIT_LOG_INTERVAL-th occurrence, as a periodic summary.
+				$should_log = 1 === $this->at_limit_streak || 0 === ( $this->at_limit_streak % self::AT_LIMIT_LOG_INTERVAL );
+				if ( $should_log ) {
+					if ( 1 === $this->at_limit_streak ) {
+						$msg = \sprintf(
+							/* translators: 1: resumption number. Extended at max attempts so backup can continue. */
+							\__( 'Resumption #%1$d extended (at max attempts). Continuing immediately (self-call; WP-Cron fallback if needed).', 'backupridge' ),
+							$this->resumption_count
+						);
+					} else {
+						$msg = \sprintf(
+							/* translators: 1: resumption number, 2: number of consecutive slices at the limit. Periodic summary replacing a per-slice repeat. */
+							\__( 'Resumption #%1$d still extended (at max attempts) — %2$d consecutive slices so far. Continuing immediately (self-call; WP-Cron fallback if needed).', 'backupridge' ),
+							$this->resumption_count,
+							$this->at_limit_streak
+						);
+					}
+					( $this->job_logger )( $job_id, 'info', $msg );
+				}
 			} else {
 				$msg = \sprintf(
 					/* translators: 1: resumption number. */
 					\__( 'Resumption #%1$d scheduled. Continuing immediately (self-call; WP-Cron fallback if needed).', 'backupridge' ),
 					$this->resumption_count
 				);
+				( $this->job_logger )( $job_id, 'info', $msg );
 			}
-			( $this->job_logger )( $job_id, 'info', $msg );
 		}
 
 		// Step 6: Trigger WP-Cron spawn so the scheduled event fires promptly
@@ -655,6 +712,7 @@ class ResumptionManager {
 		$job['resume_interval']   = $this->resume_interval;
 		$job['activity_count']    = $this->activity_count;
 		$job['no_progress_count'] = $this->no_progress_count;
+		$job['at_limit_streak']   = $this->at_limit_streak;
 		$job['updated_at']        = \time();
 		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
 	}

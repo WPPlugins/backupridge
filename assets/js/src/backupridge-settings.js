@@ -981,6 +981,11 @@
       detectHostBtn.addEventListener('click', this.handleDetectHost.bind(this));
     }
 
+    const applyRecommendedBtn = document.getElementById('backupridge-apply-recommended-btn');
+    if (applyRecommendedBtn) {
+      applyRecommendedBtn.addEventListener('click', this.handleApplyRecommendedSettings.bind(this));
+    }
+
     document.querySelectorAll('.backupridge-info-box__dismiss').forEach(function(btn) {
       btn.addEventListener('click', function() {
         var box = btn.closest('.backupridge-info-box--dismissable');
@@ -2435,12 +2440,69 @@
   };
 
   /**
+   * Build the "Detected Host Capabilities" table markup shared by the review-first
+   * (Auto-detect) and one-click (Apply recommended settings) flows (#521).
+   *
+   * @param {Object} caps Capabilities object from detect_host / apply_recommended_settings.
+   * @return {string} Table HTML.
+   */
+  backupridgeAdmin.Settings.renderHostCapsTable = function(caps) {
+    let html = '<table class="backupridge-host-caps-table"><tbody>';
+    html += this.capRow(settingsTr('hostCapPhpVersion', 'PHP version'), caps.php_version);
+    html += this.capRow(settingsTr('hostCapMaxExecutionTime', 'max_execution_time'), caps.max_execution_time_display ?? (caps.max_execution_time + 's'));
+    html += this.capRow(settingsTr('hostCapSetTimeLimitWorks', 'set_time_limit works'), caps.set_time_limit_works ? settingsTr('hostCapAffirmative', '✅ Yes') : settingsTr('hostCapNegative', '❌ No'));
+    html += this.capRow(settingsTr('hostCapEffectiveWindow', 'Effective execution window'), caps.effective_execution_window + 's');
+    html += this.capRow(settingsTr('hostCapMemoryLimit', 'Memory limit'), caps.memory_limit);
+    html += this.capRow(settingsTr('hostCapSapi', 'SAPI'), caps.sapi);
+    html += this.capRow(
+      settingsTr('hostCapLoopback', 'Loopback (self-call)'),
+      caps.loopback_status === 'ok'
+        ? settingsTr('hostCapOkShort', '✅ OK')
+        : caps.loopback_status === 'reachable'
+          ? settingsTr('hostCapLoopbackReachableDetail', '⚠️ Reachable (non-blocking dispatch may fail)')
+          : settingsTr('hostCapLoopbackFailedShort', '❌ Failed')
+    );
+    html += this.capRow(settingsTr('hostCapWpCronDisabledRow', 'WP-Cron disabled'), caps.wp_cron_disabled ? settingsTr('hostCapWpCronDisabledCell', '⚠️ Yes (DISABLE_WP_CRON)') : settingsTr('hostCapWpCronEnabledCell', 'No'));
+    html += this.capRow(settingsTr('hostCapMysqldump', 'mysqldump'), caps.mysqldump_available ? settingsTr('hostCapMysqldumpYes', '✅ Available') : settingsTr('hostCapMysqldumpNo', '❌ Not available'));
+    if (caps.disk_free_bytes !== null && caps.disk_free_bytes !== undefined) {
+      html += this.capRow(settingsTr('hostCapFreeDisk', 'Free disk space'), this.formatBytes(caps.disk_free_bytes));
+    }
+    const exts = caps.php_extensions || {};
+    const extList = Object.keys(exts).map(function(e) { return (exts[e] ? '✅' : '❌') + ' ' + e; }).join(', ');
+    html += this.capRow(settingsTr('hostCapPhpExtensions', 'PHP extensions'), extList);
+    html += '</tbody></table>';
+    return html;
+  };
+
+  /**
+   * Render the "explain this recommendation" bullet list (#521): the measurements
+   * or probes (e.g. measured kill window, measured archiving rate) that drove the
+   * suggested settings, so the one-click action isn't a black box.
+   *
+   * @param {Array<string>} explanation Explanation lines from the backend.
+   * @return {string} HTML, or '' when there is nothing to explain.
+   */
+  backupridgeAdmin.Settings.renderExplanationList = function(explanation) {
+    if (!Array.isArray(explanation) || explanation.length === 0) {
+      return '';
+    }
+    let html = '<p class="backupridge-host-detection-explanation__title"><strong>' + escapeHtmlCell(settingsTr('hostDetectionExplanationTitle', 'Why these settings:')) + '</strong></p>';
+    html += '<ul class="backupridge-host-detection-explanation__list">';
+    explanation.forEach(function(line) {
+      html += '<li>' + escapeHtmlCell(line) + '</li>';
+    });
+    html += '</ul>';
+    return html;
+  };
+
+  /**
    * Handle "Auto-detect host capabilities" button click.
    */
   backupridgeAdmin.Settings.handleDetectHost = function() {
     const btn = document.getElementById('backupridge-detect-host-btn');
     const resultsEl = document.getElementById('backupridge-host-detection-results');
     const outputEl = document.getElementById('backupridge-host-detection-output');
+    const explanationEl = document.getElementById('backupridge-host-detection-explanation');
     if (!btn || !outputEl) return;
 
     btn.disabled = true;
@@ -2461,31 +2523,9 @@
           const caps = data.data.capabilities || {};
           const suggestions = data.data.suggestions || {};
           const recommendedPreset = data.data.recommended_preset || null;
+          const explanation = data.data.explanation || [];
 
-          let html = '<table class="backupridge-host-caps-table"><tbody>';
-          html += this.capRow(settingsTr('hostCapPhpVersion', 'PHP version'), caps.php_version);
-          html += this.capRow(settingsTr('hostCapMaxExecutionTime', 'max_execution_time'), caps.max_execution_time_display ?? (caps.max_execution_time + 's'));
-          html += this.capRow(settingsTr('hostCapSetTimeLimitWorks', 'set_time_limit works'), caps.set_time_limit_works ? settingsTr('hostCapAffirmative', '✅ Yes') : settingsTr('hostCapNegative', '❌ No'));
-          html += this.capRow(settingsTr('hostCapEffectiveWindow', 'Effective execution window'), caps.effective_execution_window + 's');
-          html += this.capRow(settingsTr('hostCapMemoryLimit', 'Memory limit'), caps.memory_limit);
-          html += this.capRow(settingsTr('hostCapSapi', 'SAPI'), caps.sapi);
-          html += this.capRow(
-            settingsTr('hostCapLoopback', 'Loopback (self-call)'),
-            caps.loopback_status === 'ok'
-              ? settingsTr('hostCapOkShort', '✅ OK')
-              : caps.loopback_status === 'reachable'
-                ? settingsTr('hostCapLoopbackReachableDetail', '⚠️ Reachable (non-blocking dispatch may fail)')
-                : settingsTr('hostCapLoopbackFailedShort', '❌ Failed')
-          );
-          html += this.capRow(settingsTr('hostCapWpCronDisabledRow', 'WP-Cron disabled'), caps.wp_cron_disabled ? settingsTr('hostCapWpCronDisabledCell', '⚠️ Yes (DISABLE_WP_CRON)') : settingsTr('hostCapWpCronEnabledCell', 'No'));
-          html += this.capRow(settingsTr('hostCapMysqldump', 'mysqldump'), caps.mysqldump_available ? settingsTr('hostCapMysqldumpYes', '✅ Available') : settingsTr('hostCapMysqldumpNo', '❌ Not available'));
-          if (caps.disk_free_bytes !== null && caps.disk_free_bytes !== undefined) {
-            html += this.capRow(settingsTr('hostCapFreeDisk', 'Free disk space'), this.formatBytes(caps.disk_free_bytes));
-          }
-          const exts = caps.php_extensions || {};
-          const extList = Object.keys(exts).map(function(e) { return (exts[e] ? '✅' : '❌') + ' ' + e; }).join(', ');
-          html += this.capRow(settingsTr('hostCapPhpExtensions', 'PHP extensions'), extList);
-          html += '</tbody></table>';
+          let html = this.renderHostCapsTable(caps);
 
           if (Object.keys(suggestions).length > 0) {
             html += '<p style="margin-top:0.75em"><strong>' + escapeHtmlCell(settingsTr('hostCapSuggestedApplied', 'Suggested settings applied to form below.')) + '</strong></p>';
@@ -2499,10 +2539,12 @@
           }
 
           outputEl.innerHTML = html;
+          if (explanationEl) explanationEl.innerHTML = this.renderExplanationList(explanation);
           if (resultsEl) resultsEl.style.display = 'block';
         } else {
           const msg = (data.data && data.data.message) ? data.data.message : settingsTr('hostDetectionFailed', 'Detection failed.');
           outputEl.innerHTML = '<div class="backupridge-test-error"><strong>' + escapeHtmlCell(settingsTr('inlineErrorPrefix', 'Error:')) + '</strong> ' + escapeHtmlCell(msg) + '</div>';
+          if (explanationEl) explanationEl.innerHTML = '';
           if (resultsEl) resultsEl.style.display = 'block';
         }
       })
@@ -2510,8 +2552,84 @@
         btn.disabled = false;
         btn.querySelector('span:last-child').textContent = settingsTr('hostDetectButtonLabel', 'Auto-detect host capabilities');
         outputEl.innerHTML = '<div class="backupridge-test-error"><strong>' + escapeHtmlCell(settingsTr('inlineErrorPrefix', 'Error:')) + '</strong> ' + escapeHtmlCell(error.message) + '</div>';
+        if (explanationEl) explanationEl.innerHTML = '';
         if (resultsEl) resultsEl.style.display = 'block';
       });
+  };
+
+  /**
+   * Handle "Apply recommended settings" button click (#521): one-click version of
+   * detect -> review -> save. Runs the same detection as Auto-detect, but the
+   * result is saved immediately instead of only filling the form for manual review.
+   */
+  backupridgeAdmin.Settings.handleApplyRecommendedSettings = function() {
+    const self = this;
+    const btn = document.getElementById('backupridge-apply-recommended-btn');
+    const resultsEl = document.getElementById('backupridge-host-detection-results');
+    const outputEl = document.getElementById('backupridge-host-detection-output');
+    const explanationEl = document.getElementById('backupridge-host-detection-explanation');
+    if (!btn) return;
+
+    this.setButtonLoading(btn, true);
+    var workingLabel = btn.querySelector('span:last-child');
+    if (workingLabel) workingLabel.textContent = settingsTr('applyRecommendedButtonWorking', 'Applying…');
+
+    backupridgeAdmin.Core.ajax('backupridge_apply_recommended_settings', {}, function(response) {
+      self.setButtonLoading(btn, false);
+      if (workingLabel) workingLabel.textContent = settingsTr('applyRecommendedButtonLabel', 'Apply recommended settings');
+
+      if (response.success && response.data) {
+        const caps = response.data.capabilities || {};
+        const recommendedPreset = response.data.recommended_preset || null;
+        const explanation = response.data.explanation || [];
+
+        if (response.data.settings) {
+          window.backupridgeAdmin.settings = response.data.settings;
+          self.populateFormFromSettings();
+        }
+        self.setPerformancePresetValue('auto_detect');
+        self.updatePresetDescription('auto_detect', recommendedPreset);
+        if (response.data.next_run) {
+          window.backupridgeAdmin.scheduleNextRun = response.data.next_run;
+          self.updateNextRunDisplay(response.data.next_run);
+        }
+        if (response.data.cron_trigger_url) {
+          self.applyCronTriggerData(response.data);
+        }
+        backupridgeAdmin.State.settingsDirty = false;
+        var saveBar = document.getElementById('backupridge-settings-save-bar');
+        if (saveBar) saveBar.classList.remove('is-visible');
+        var form = document.getElementById('backupridge-settings-form');
+        if (form && backupridgeAdmin.Forms && typeof backupridgeAdmin.Forms.storeInitialValues === 'function') {
+          backupridgeAdmin.Forms.storeInitialValues(form);
+        }
+        if (typeof self.clearDirtySectionIndicators === 'function') {
+          self.clearDirtySectionIndicators();
+        }
+
+        if (outputEl) {
+          let html = '<p style="margin-top:0"><strong>' + escapeHtmlCell(settingsTr('applyRecommendedApplied', 'Recommended settings applied and saved.')) + '</strong></p>';
+          html += self.renderHostCapsTable(caps);
+          outputEl.innerHTML = html;
+        }
+        if (explanationEl) explanationEl.innerHTML = self.renderExplanationList(explanation);
+        if (resultsEl) resultsEl.style.display = 'block';
+
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('success', response.data.message || settingsTr('applyRecommendedSuccess', 'Recommended settings applied.'));
+        }
+      } else {
+        const msg = (response.data && response.data.message) ? response.data.message : settingsTr('applyRecommendedFailed', 'Could not apply recommended settings.');
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('error', msg);
+        }
+        if (outputEl) {
+          outputEl.innerHTML = '<div class="backupridge-test-error"><strong>' + escapeHtmlCell(settingsTr('inlineErrorPrefix', 'Error:')) + '</strong> ' + escapeHtmlCell(msg) + '</div>';
+        }
+        if (explanationEl) explanationEl.innerHTML = '';
+        if (resultsEl) resultsEl.style.display = 'block';
+      }
+    });
   };
 
   /**

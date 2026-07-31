@@ -20,6 +20,20 @@ use BackupRidge\Contracts\ArchiveHandlerInterface;
 /**
  * TAR.GZ archive handler using PHP PharData class
  *
+ * PHP's Phar extension keeps a global, per-process registry keyed by canonical
+ * file path — both for PharData::__construct() (reusing a path a second time
+ * throws "a phar with that name already exists") and, less obviously, for
+ * PharData::compress()'s output path (the registration it creates there is
+ * NOT invalidated by a later plain filesystem rename() onto that same path,
+ * so a same-process PharData read of that path can silently return stale,
+ * pre-rename content even though the bytes on disk are correct). Because of
+ * this, every path this class ever passes to `new PharData(...)` or
+ * `->compress()` must be a freshly generated, never-before-used temp path —
+ * including the very first part. The stable, externally-visible final path
+ * (part_gz_path()) is only ever written to via rename() and is never itself
+ * opened by this class, so a fresh read of it (by us on a later request, or
+ * by calling code in this same request) always reflects the true file.
+ *
  *
  * @since 1.0.0
  */
@@ -35,18 +49,25 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	private ?\PharData $phar = null;
 
 	/**
-	 * Current archive file path (without .gz extension)
+	 * Current *working* archive file path (without .gz extension).
+	 *
+	 * Always a freshly generated temp path, never the stable final destination —
+	 * see the class-level note on why the final path must never be passed to
+	 * PharData directly.
 	 *
 	 * @var string
 	 */
 	private string $current_path = '';
 
 	/**
-	 * When non-empty, we reopened for append; on close we must replace this .tar.gz with the compressed result.
+	 * Final .tar.gz destination for the part currently in progress (e.g. the
+	 * base path for part 1, or "…partN.tar.gz" for later parts). Always set
+	 * before add_file()/add_string() are called; close_current_part()/close()
+	 * rename the compressed working file onto this path.
 	 *
 	 * @var string
 	 */
-	private string $reopen_gz_path = '';
+	private string $current_final_gz_path = '';
 
 	/**
 	 * Constructor
@@ -65,6 +86,15 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	}
 
 	/**
+	 * Generate a fresh, never-before-used working .tar path for this process.
+	 *
+	 * @return string Temp .tar path.
+	 */
+	private function new_temp_tar_path(): string {
+		return sys_get_temp_dir() . '/backupridge-' . uniqid( '', true ) . '.tar';
+	}
+
+	/**
 	 * Open an archive file for writing
 	 *
 	 * @param string $file_path Path to the archive file (should end with .tar.gz).
@@ -72,19 +102,15 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	 * @throws \RuntimeException If archive cannot be opened.
 	 */
 	public function open( string $file_path ): void {
-		// Remove .gz extension for TAR file.
-		$tar_path = preg_replace( '/\.gz$/', '', $file_path );
-		if ( ! str_ends_with( $tar_path, '.tar' ) ) {
-			$tar_path .= '.tar';
-		}
-
-		$this->base_path    = $file_path; // Store original path with .tar.gz.
-		$this->current_path = $tar_path; // Store TAR path without .gz.
-		$this->part_number  = 1;
+		$this->base_path             = $file_path; // Store original path with .tar.gz.
+		$this->part_number           = 1;
+		$this->current_final_gz_path = $this->part_gz_path( 1 );
+		$this->current_path          = $this->new_temp_tar_path();
 
 		try {
-			// Create TAR archive (will compress to .tar.gz on close).
-			$this->phar = new \PharData( $tar_path );
+			// Create TAR archive in a temp working path (will compress + rename to
+			// current_final_gz_path on close).
+			$this->phar = new \PharData( $this->current_path );
 		} catch ( \Exception $e ) {
 			throw new \RuntimeException(
 				sprintf(
@@ -175,25 +201,19 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	public function close(): void {
 		if ( null !== $this->phar ) {
 			try {
-				// Compress TAR to .tar.gz.
+				// Compress the working TAR (always a temp path -- see class docblock)
+				// to .tar.gz, then move it onto the real final destination.
 				$tar_path = $this->current_path;
 				$gz_path  = $tar_path . '.gz';
 
-				// Only compress if TAR file exists and GZ doesn't exist yet.
 				if ( file_exists( $tar_path ) && ! file_exists( $gz_path ) ) {
 					$this->phar->compress( \Phar::GZ );
-					// Remove uncompressed TAR file.
 					@unlink( $tar_path );
-					// If we reopened for append, move the temp .tar.gz to the original path.
-					if ( '' !== $this->reopen_gz_path ) {
-						$renamed = rename( $gz_path, $this->reopen_gz_path );
-						if ( ! $renamed || ! file_exists( $this->reopen_gz_path ) ) {
-							$this->reopen_gz_path = '';
-							throw new \RuntimeException(
-								\__( 'Failed to move compressed TAR archive to final path.', 'backupridge' )
-							);
-						}
-						$this->reopen_gz_path = '';
+					$renamed = rename( $gz_path, $this->current_final_gz_path );
+					if ( ! $renamed || ! file_exists( $this->current_final_gz_path ) ) {
+						throw new \RuntimeException(
+							\__( 'Failed to move compressed TAR archive to final path.', 'backupridge' )
+						);
 					}
 				}
 
@@ -238,6 +258,28 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	}
 
 	/**
+	 * Canonical final (.tar.gz) path for a given part number.
+	 *
+	 * Derived directly from $base_path, not from pathinfo()'s filename component:
+	 * pathinfo() only strips the last extension, so for a double extension like
+	 * "site.tar.gz" its "filename" is "site.tar" — a naive "strip .tar.gz then
+	 * append .partN.tar.gz" built on that value silently fails to match and
+	 * produces "site.tar.partN.tar.gz" instead of the intended "site.partN.tar.gz".
+	 * All part-path computation in this class goes through this one method so
+	 * every caller agrees on the same on-disk name.
+	 *
+	 * @param int $part Part number (1-based).
+	 * @return string Final .tar.gz path.
+	 */
+	private function part_gz_path( int $part ): string {
+		if ( 1 === $part ) {
+			return $this->base_path;
+		}
+
+		return (string) preg_replace( '/\.tar\.gz$/i', '.part' . $part . '.tar.gz', $this->base_path );
+	}
+
+	/**
 	 * Get paths to all archive parts
 	 *
 	 * @return string[] Array of file paths (with .tar.gz extension).
@@ -245,17 +287,7 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	public function get_all_part_paths(): array {
 		$paths = [];
 		for ( $i = 1; $i <= $this->part_number; $i++ ) {
-			// Get part path using trait method, then adjust for .tar.gz.
-			if ( 1 === $i ) {
-				$part_path = $this->base_path; // Original path with .tar.gz.
-			} else {
-				// For parts > 1, construct path manually to ensure .tar.gz extension.
-				$info     = pathinfo( $this->base_path );
-				$filename = $info['filename'];
-				// Remove .tar.gz if present in filename.
-				$filename  = preg_replace( '/\.tar\.gz$/', '', $filename );
-				$part_path = $info['dirname'] . '/' . $filename . '.part' . $i . '.tar.gz';
-			}
+			$part_path = $this->part_gz_path( $i );
 			if ( file_exists( $part_path ) ) {
 				$paths[] = $part_path;
 			}
@@ -276,11 +308,7 @@ class TarGzHandler implements ArchiveHandlerInterface {
 		}
 
 		// For other parts, construct path with .tar extension (will be compressed to .tar.gz).
-		$info     = pathinfo( $this->base_path );
-		$filename = $info['filename'];
-		// Remove .tar.gz if present.
-		$filename = preg_replace( '/\.tar\.gz$/', '', $filename );
-		return $info['dirname'] . '/' . $filename . '.part' . $part . '.tar';
+		return (string) preg_replace( '/\.gz$/i', '', $this->part_gz_path( $part ) );
 	}
 
 	/**
@@ -290,11 +318,7 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	 * @return string File path.
 	 */
 	protected function get_part_path_for_size_check( int $part ): string {
-		if ( 1 === $part ) {
-			return $this->base_path;
-		}
-
-		return (string) preg_replace( '/\.tar\.gz$/i', '.part' . $part . '.tar.gz', $this->base_path );
+		return $this->part_gz_path( $part );
 	}
 
 	/**
@@ -303,32 +327,73 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	 * For TAR.GZ, we decompress .tar.gz to .tar, then open .tar for append.
 	 * PharData writes to .tar; compresses to .tar.gz on close.
 	 *
+	 * Routes through freshly generated, never-before-used temp paths for both
+	 * the transient decompress-input copy and the working tar we reopen for
+	 * append -- see the class docblock for why. $current_final_gz_path (the
+	 * real, stable destination) is set by open()/open_new_part()/
+	 * reopen_for_resumption() before this runs and is only ever read from via
+	 * copy(), never passed to PharData.
+	 *
+	 * Two independent uniqids are required — not one uniqid with varied
+	 * extensions — because compress() later derives "<tar path>.gz" from the
+	 * working tar's own path; reusing the transient decompress-input copy's
+	 * stem for the working tar would make that derived path collide with the
+	 * copy, even after the copy has been deleted.
+	 *
 	 * @return void
 	 * @throws \RuntimeException If archive cannot be reopened.
 	 */
 	protected function reopen_current_part_for_append(): void {
-		$gz_path  = $this->get_part_path_for_size_check( $this->part_number );
-		$tar_path = preg_replace( '/\.gz$/', '', $gz_path );
+		$final_gz_path = $this->current_final_gz_path;
 
-		// When resuming, work in a unique temp path so Phar never reuses the same alias (avoids "already exists").
-		if ( '' !== $this->reopen_gz_path ) {
-			$uniq     = 'backupridge-' . uniqid( '', true );
-			$temp_gz  = sys_get_temp_dir() . '/' . $uniq . '.tar.gz';
-			$temp_tar = sys_get_temp_dir() . '/' . $uniq . '.tar';
-			copy( $gz_path, $temp_gz );
-			$phar_gz = new \PharData( $temp_gz );
-			$phar_gz->decompress();
-			unset( $phar_gz );
-			@unlink( $temp_gz );
-			$tar_path = $temp_tar;
-		} else {
-			$phar_gz = new \PharData( $gz_path );
-			$phar_gz->decompress();
-			unset( $phar_gz );
+		$copy_stem = sys_get_temp_dir() . '/backupridge-' . uniqid( '', true );
+
+		$temp_copy_gz = $copy_stem . '.tar.gz';
+		// PharData::decompress() derives its output path from the input path, so this
+		// intermediate name is forced -- it is renamed to $temp_work_tar below.
+		$decompressed  = $copy_stem . '.tar';
+		$temp_work_tar = $this->new_temp_tar_path();
+
+		if ( ! copy( $final_gz_path, $temp_copy_gz ) ) {
+			throw new \RuntimeException( \__( 'Failed to copy TAR.GZ part for reopening.', 'backupridge' ) );
 		}
 
-		$this->phar         = new \PharData( $tar_path );
-		$this->current_path = $tar_path;
+		try {
+			$phar_gz = new \PharData( $temp_copy_gz );
+			$phar_gz->decompress();
+			unset( $phar_gz );
+		} catch ( \Exception $e ) {
+			@unlink( $temp_copy_gz );
+			@unlink( $decompressed );
+			throw new \RuntimeException(
+				sprintf(
+					/* translators: %s: Error message */
+					\__( 'Failed to decompress TAR.GZ part for reopening: %s', 'backupridge' ),
+					$e->getMessage()
+				)
+			);
+		}
+
+		@unlink( $temp_copy_gz );
+
+		if ( ! rename( $decompressed, $temp_work_tar ) ) {
+			@unlink( $decompressed );
+			throw new \RuntimeException( \__( 'Failed to prepare TAR part for reopening.', 'backupridge' ) );
+		}
+
+		try {
+			$this->phar = new \PharData( $temp_work_tar );
+		} catch ( \Exception $e ) {
+			@unlink( $temp_work_tar );
+			throw new \RuntimeException(
+				sprintf(
+					/* translators: %s: Error message */
+					\__( 'Failed to reopen TAR part for appending: %s', 'backupridge' ),
+					$e->getMessage()
+				)
+			);
+		}
+		$this->current_path = $temp_work_tar;
 	}
 
 	/**
@@ -347,16 +412,11 @@ class TarGzHandler implements ArchiveHandlerInterface {
 				if ( file_exists( $tar_path ) && ! file_exists( $gz_path ) ) {
 					$this->phar->compress( \Phar::GZ );
 					@unlink( $tar_path );
-					// If we reopened for append, move the temp .tar.gz to the original path.
-					if ( '' !== $this->reopen_gz_path ) {
-						$renamed = rename( $gz_path, $this->reopen_gz_path );
-						if ( ! $renamed || ! file_exists( $this->reopen_gz_path ) ) {
-							$this->reopen_gz_path = '';
-							throw new \RuntimeException(
-								\__( 'Failed to move compressed TAR part to final path.', 'backupridge' )
-							);
-						}
-						$this->reopen_gz_path = '';
+					$renamed = rename( $gz_path, $this->current_final_gz_path );
+					if ( ! $renamed || ! file_exists( $this->current_final_gz_path ) ) {
+						throw new \RuntimeException(
+							\__( 'Failed to move compressed TAR part to final path.', 'backupridge' )
+						);
 					}
 				}
 			} catch ( \Exception $e ) {
@@ -376,14 +436,11 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	 * @throws \RuntimeException If archive cannot be opened.
 	 */
 	protected function open_new_part(): void {
-		// Calculate new part path.
-		$info          = pathinfo( $this->base_path );
-		$new_part_path = $info['dirname'] . '/' . $info['filename'] . '.part' . $this->part_number . '.tar';
-
-		$this->current_path = $new_part_path;
+		$this->current_final_gz_path = $this->part_gz_path( $this->part_number );
+		$this->current_path          = $this->new_temp_tar_path();
 
 		try {
-			$this->phar = new \PharData( $new_part_path );
+			$this->phar = new \PharData( $this->current_path );
 		} catch ( \Exception $e ) {
 			throw new \RuntimeException(
 				sprintf(
@@ -406,9 +463,9 @@ class TarGzHandler implements ArchiveHandlerInterface {
 	 * @throws \RuntimeException If archive cannot be reopened.
 	 */
 	public function reopen_for_resumption( string $base_path, int $part_number ): void {
-		$this->base_path      = $base_path;
-		$this->part_number    = max( 1, $part_number );
-		$this->reopen_gz_path = $this->get_part_path_for_size_check( $this->part_number );
+		$this->base_path             = $base_path;
+		$this->part_number           = max( 1, $part_number );
+		$this->current_final_gz_path = $this->part_gz_path( $this->part_number );
 		$this->reopen_current_part_for_append();
 	}
 

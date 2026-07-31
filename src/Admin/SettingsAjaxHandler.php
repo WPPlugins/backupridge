@@ -40,6 +40,7 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_dismiss_setup_strip', [ $this, 'handle_dismiss_setup_strip' ] );
 		\add_action( 'wp_ajax_backupridge_save_onboarding_step', [ $this, 'handle_save_onboarding_step' ] );
 		\add_action( 'wp_ajax_backupridge_detect_host', [ $this, 'handle_detect_host' ] );
+		\add_action( 'wp_ajax_backupridge_apply_recommended_settings', [ $this, 'handle_apply_recommended_settings' ] );
 		\add_action( 'wp_ajax_backupridge_loopback_test', [ $this, 'handle_loopback_test' ] );
 		\add_action( 'wp_ajax_nopriv_backupridge_loopback_test', [ $this, 'handle_loopback_test' ] );
 	}
@@ -86,10 +87,34 @@ class SettingsAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		$extras = $this->save_schedule_and_get_response_extras( $result['sanitized'] );
+
+		$this->send_success(
+			\array_merge(
+				[
+					'message'  => \__( 'Settings saved successfully.', 'backupridge' ),
+					'settings' => $result['sanitized'],
+				],
+				$extras
+			)
+		);
+	}
+
+	/**
+	 * Save the schedule via WP-Cron and build the next-run / cron-trigger response
+	 * fields shared by handle_save_settings() and handle_apply_recommended_settings()
+	 * (#521), so both paths behave identically after a successful save.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $sanitized Sanitized settings just persisted.
+	 * @return array<string, mixed> Response fields: next_run, cron_trigger_url, cron_trigger_key, cron_trigger_header.
+	 */
+	private function save_schedule_and_get_response_extras( array $sanitized ): array {
 		$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
 		if ( $scheduler ) {
 			try {
-				$scheduler->save_schedule( $result['sanitized'] );
+				$scheduler->save_schedule( $sanitized );
 			} catch ( \Exception $e ) {
 				if ( \function_exists( 'backupridge_debug_log' ) ) {
 					\backupridge_debug_log( 'WBP: Failed to save schedule: ' . $e->getMessage() );
@@ -104,18 +129,12 @@ class SettingsAjaxHandler extends AjaxHandler {
 			$next_run = $scheduler->get_next_run();
 		}
 
-		$cron_trigger_url = \function_exists( 'backupridge_get_cron_trigger_url' ) ? \backupridge_get_cron_trigger_url() : '';
-
-		$this->send_success(
-			[
-				'message'             => \__( 'Settings saved successfully.', 'backupridge' ),
-				'settings'            => $result['sanitized'],
-				'next_run'            => $next_run,
-				'cron_trigger_url'    => $cron_trigger_url,
-				'cron_trigger_key'    => \function_exists( 'backupridge_get_cron_trigger_key' ) ? \backupridge_get_cron_trigger_key() : '',
-				'cron_trigger_header' => \function_exists( 'backupridge_cron_trigger_header' ) ? \backupridge_cron_trigger_header() : 'X-BackupRidge-Cron-Key',
-			]
-		);
+		return [
+			'next_run'            => $next_run,
+			'cron_trigger_url'    => \function_exists( 'backupridge_get_cron_trigger_url' ) ? \backupridge_get_cron_trigger_url() : '',
+			'cron_trigger_key'    => \function_exists( 'backupridge_get_cron_trigger_key' ) ? \backupridge_get_cron_trigger_key() : '',
+			'cron_trigger_header' => \function_exists( 'backupridge_cron_trigger_header' ) ? \backupridge_cron_trigger_header() : 'X-BackupRidge-Cron-Key',
+		];
 	}
 
 	/**
@@ -538,13 +557,86 @@ class SettingsAjaxHandler extends AjaxHandler {
 		$capabilities = $detector->detect();
 		$suggestions  = $detector->suggest_settings( $capabilities );
 		$recommended  = $detector->recommend_preset_id( $capabilities );
+		$explanation  = $detector->explain( $capabilities );
 
 		$this->send_success(
 			[
 				'capabilities'       => $capabilities,
 				'suggestions'        => $suggestions,
 				'recommended_preset' => $recommended,
+				'explanation'        => $explanation,
 			]
+		);
+	}
+
+	/**
+	 * Handle apply_recommended_settings AJAX request (#521).
+	 *
+	 * One-click version of the existing detect -> review -> save flow
+	 * (handle_detect_host() above, reviewed via the settings form, then saved via
+	 * handle_save_settings()): runs the same detect()/suggest_settings() and
+	 * immediately merges the suggestion into the current settings and saves,
+	 * instead of requiring the user to find "Auto-detect host capabilities" in
+	 * Settings, review the raw values, and save manually.
+	 *
+	 * The merge mirrors exactly what the JS review flow does
+	 * (backupridgeAdmin.Settings.applySuggestions(): only the performance-tuning
+	 * keys returned by suggest_settings() are overwritten on top of the existing
+	 * settings, and performance_preset is set to 'auto_detect') so the two paths
+	 * produce identical saved settings for the same detected profile. The
+	 * review-first flow remains available for advanced users who want to inspect
+	 * or tweak values before saving; this is an additional fast path, not a
+	 * replacement.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	public function handle_apply_recommended_settings(): void {
+		\backupridge_verify_ajax_request();
+
+		$detector     = new \BackupRidge\Utils\HostCapabilityDetector();
+		$capabilities = $detector->detect();
+		$suggestions  = $detector->suggest_settings( $capabilities );
+		$recommended  = $detector->recommend_preset_id( $capabilities );
+		$explanation  = $detector->explain( $capabilities );
+
+		$current                        = $this->settings_manager->get_all();
+		$settings                       = \array_merge( $current, $suggestions );
+		$settings['performance_preset'] = 'auto_detect';
+
+		$result = $this->settings_manager->validate( $settings );
+
+		if ( ! $result['valid'] ) {
+			$this->send_error(
+				\__( 'Could not apply recommended settings.', 'backupridge' ),
+				400,
+				$result['errors']
+			);
+			return;
+		}
+
+		try {
+			$this->settings_manager->save( $settings );
+		} catch ( \InvalidArgumentException $e ) {
+			$this->send_error( $e->getMessage(), 400 );
+			return;
+		}
+
+		$extras = $this->save_schedule_and_get_response_extras( $result['sanitized'] );
+
+		$this->send_success(
+			\array_merge(
+				[
+					'message'            => \__( 'Recommended settings applied.', 'backupridge' ),
+					'settings'           => $result['sanitized'],
+					'suggestions'        => $suggestions,
+					'capabilities'       => $capabilities,
+					'recommended_preset' => $recommended,
+					'explanation'        => $explanation,
+				],
+				$extras
+			)
 		);
 	}
 

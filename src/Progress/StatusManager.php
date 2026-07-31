@@ -9,6 +9,7 @@
 
 namespace BackupRidge\Progress;
 
+use BackupRidge\Utils\HostPerformanceProfile;
 use BackupRidge\Utils\OptionPersistence;
 
 /**
@@ -35,6 +36,36 @@ class StatusManager {
 	 * @var float
 	 */
 	private const ETA_BPS_SMOOTHING_ALPHA = 0.2;
+
+	/**
+	 * Minimum wall-clock seconds between two throughput samples (#522). Samples
+	 * closer together than this add noise without adding signal.
+	 *
+	 * @var int
+	 */
+	private const THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS = 30;
+
+	/**
+	 * Number of most recent throughput samples used for the rolling rate/ETA (#522).
+	 *
+	 * @var int
+	 */
+	private const THROUGHPUT_ROLLING_WINDOW = 5;
+
+	/**
+	 * Maximum number of throughput samples retained (older samples are dropped).
+	 *
+	 * @var int
+	 */
+	private const THROUGHPUT_HISTORY_MAX_SAMPLES = 10;
+
+	/**
+	 * Default hours threshold for the "projected duration is too long" advisory,
+	 * filterable via `backupridge_eta_warning_threshold_hours` (#522).
+	 *
+	 * @var float
+	 */
+	private const DEFAULT_ETA_WARNING_THRESHOLD_HOURS = 24.0;
 
 	/**
 	 * Log manager instance
@@ -154,6 +185,30 @@ class StatusManager {
 		if ( isset( $existing['bytes_per_second_smoothed'] ) ) {
 			$this->status['bytes_per_second_smoothed'] = (float) $existing['bytes_per_second_smoothed'];
 		}
+		// Preserve health-advisor state (throughput history, degradation, advisory) across
+		// resumptions (#522) — each resumption is a stateless request, so without this the
+		// rolling window would reset every slice and degradation could never be detected.
+		if ( isset( $existing['throughput_history'] ) && is_array( $existing['throughput_history'] ) ) {
+			$this->status['throughput_history'] = $existing['throughput_history'];
+		}
+		if ( isset( $existing['last_sample_time'] ) ) {
+			$this->status['last_sample_time'] = (int) $existing['last_sample_time'];
+		}
+		if ( isset( $existing['last_sample_items_processed'] ) ) {
+			$this->status['last_sample_items_processed'] = (int) $existing['last_sample_items_processed'];
+		}
+		if ( isset( $existing['last_sample_bytes_processed'] ) ) {
+			$this->status['last_sample_bytes_processed'] = (int) $existing['last_sample_bytes_processed'];
+		}
+		if ( isset( $existing['degradation_detected'] ) ) {
+			$this->status['degradation_detected'] = (bool) $existing['degradation_detected'];
+		}
+		if ( isset( $existing['health_advisory'] ) ) {
+			$this->status['health_advisory'] = $existing['health_advisory'];
+		}
+		if ( isset( $existing['health_advisory_logged'] ) ) {
+			$this->status['health_advisory_logged'] = (bool) $existing['health_advisory_logged'];
+		}
 		// Preserve phase, completed_phases, phase_progress and progress so the dashboard does not show 0% when
 		// the user returns during or right after a resumption (progress would otherwise reset until set_phase runs).
 		if ( ! empty( $existing['phase'] ) && 'init' !== $existing['phase'] ) {
@@ -198,6 +253,20 @@ class StatusManager {
 		$this->status['phase']          = $phase;
 		$this->status['phase_progress'] = 0.0;
 		$this->status['current_item']   = '';
+		// Reset per-phase health-advisor state (#522): items_processed/bytes_processed
+		// mean different things in different phases (e.g. upload overwrites items_* with
+		// byte offsets), so a throughput sample spanning a phase boundary would be
+		// meaningless. A fresh phase starts its own rolling window and its own advisory.
+		$this->status['throughput_history']          = [];
+		$this->status['last_sample_time']            = 0;
+		$this->status['last_sample_items_processed'] = 0;
+		$this->status['last_sample_bytes_processed'] = 0;
+		$this->status['degradation_detected']        = false;
+		$this->status['rolling_files_per_minute']    = 0.0;
+		$this->status['rolling_bytes_per_minute']    = 0.0;
+		$this->status['rolling_eta_seconds']         = null;
+		$this->status['health_advisory']             = null;
+		$this->status['health_advisory_logged']      = false;
 		$this->persist( true );
 		// Note: Phase start logging is handled in BackupEngine to avoid duplicate logs.
 	}
@@ -326,11 +395,34 @@ class StatusManager {
 		}
 		$this->persist( true );
 
+		$this->record_files_per_minute();
+
 		$summary = $this->build_completion_summary_message( $context );
 		if ( '' !== $summary ) {
 			$this->log_manager->log( $this->job_id, 'info', $summary );
 		}
 		$this->log_manager->log( $this->job_id, 'info', 'Backup completed successfully.' );
+	}
+
+	/**
+	 * Feed this run's files/minute archiving rate into the cross-job host performance
+	 * profile (#520), so per-run throughput is not thrown away once the job completes.
+	 *
+	 * @return void
+	 */
+	private function record_files_per_minute(): void {
+		$files = (int) ( $this->status['session_items_total'] ?? $this->status['items_total'] ?? 0 );
+		if ( $files <= 0 ) {
+			return;
+		}
+		$elapsed = (int) ( $this->status['elapsed_time'] ?? 0 );
+		if ( 0 === $elapsed ) {
+			$elapsed = \time() - ( (int) ( $this->status['start_time'] ?? \time() ) );
+		}
+		if ( $elapsed <= 0 ) {
+			return;
+		}
+		HostPerformanceProfile::record_files_per_minute_sample( $files / ( $elapsed / 60 ) );
 	}
 
 	/**
@@ -543,6 +635,120 @@ class StatusManager {
 	}
 
 	/**
+	 * Update rolling throughput, ETA projection, degradation detection and the
+	 * early advisory (#522).
+	 *
+	 * Samples files/min and bytes/min at most once every
+	 * THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS, keeps the last
+	 * THROUGHPUT_HISTORY_MAX_SAMPLES samples, and derives a rolling rate, a
+	 * throughput-based ETA, and a sustained-degradation verdict from them. When
+	 * either the projected ETA exceeds the filterable warning threshold or
+	 * degradation is detected, logs a single plain-language advisory (never
+	 * repeated for the same phase) via the existing log mechanism and fires an
+	 * action hook so other channels (admin notice, email) can react.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return void
+	 */
+	private function update_health_metrics(): void {
+		$now              = \time();
+		$last_sample_time = (int) ( $this->status['last_sample_time'] ?? 0 );
+		$items_processed  = (int) ( $this->status['items_processed'] ?? 0 );
+		$bytes_processed  = (int) ( $this->status['bytes_processed'] ?? 0 );
+
+		if ( $last_sample_time > 0 && ( $now - $last_sample_time ) >= self::THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS ) {
+			$duration    = $now - $last_sample_time;
+			$files_delta = max( 0, $items_processed - (int) ( $this->status['last_sample_items_processed'] ?? 0 ) );
+			$bytes_delta = max( 0, $bytes_processed - (int) ( $this->status['last_sample_bytes_processed'] ?? 0 ) );
+
+			$history   = $this->status['throughput_history'] ?? [];
+			$history[] = [
+				'files_delta'      => $files_delta,
+				'bytes_delta'      => $bytes_delta,
+				'duration_seconds' => (float) $duration,
+				'files_per_minute' => ( $files_delta / $duration ) * 60.0,
+				'bytes_per_minute' => ( $bytes_delta / $duration ) * 60.0,
+				'ts'               => $now,
+			];
+			if ( count( $history ) > self::THROUGHPUT_HISTORY_MAX_SAMPLES ) {
+				$history = array_slice( $history, -self::THROUGHPUT_HISTORY_MAX_SAMPLES );
+			}
+			$this->status['throughput_history']          = $history;
+			$this->status['last_sample_time']            = $now;
+			$this->status['last_sample_items_processed'] = $items_processed;
+			$this->status['last_sample_bytes_processed'] = $bytes_processed;
+		} elseif ( 0 === $last_sample_time ) {
+			// First observation for this phase: establish the baseline only, no sample yet.
+			// Deliberately NOT updated on every call (only here and in the branch above) —
+			// otherwise the checkpoint would keep sliding forward on every persist() and the
+			// delta at the next real sample would always be ~0 regardless of real progress.
+			$this->status['last_sample_time']            = $now;
+			$this->status['last_sample_items_processed'] = $items_processed;
+			$this->status['last_sample_bytes_processed'] = $bytes_processed;
+		}
+
+		$history                                  = $this->status['throughput_history'] ?? [];
+		$rolling                                  = ThroughputProjector::rolling_throughput( $history, self::THROUGHPUT_ROLLING_WINDOW );
+		$this->status['rolling_files_per_minute'] = $rolling['files_per_minute'];
+		$this->status['rolling_bytes_per_minute'] = $rolling['bytes_per_minute'];
+
+		$remaining_bytes                     = max( 0, (int) ( $this->status['bytes_total'] ?? 0 ) - $bytes_processed );
+		$eta_seconds                         = $rolling['bytes_per_minute'] > 0
+			? ThroughputProjector::project_eta_seconds( (float) $remaining_bytes, $rolling['bytes_per_minute'] )
+			: null;
+		$this->status['rolling_eta_seconds'] = $eta_seconds;
+
+		// Files/min is the primary decay signal (matches the field case); fall back to
+		// bytes/min for phases where item counts aren't meaningful (e.g. upload, which
+		// overwrites items_* with byte offsets and so never has a files/min series).
+		$rate_series = array_column( $history, 'files_per_minute' );
+		if ( 0.0 === array_sum( $rate_series ) ) {
+			$rate_series = array_column( $history, 'bytes_per_minute' );
+		}
+		$degraded                             = DegradationDetector::is_degrading( $rate_series );
+		$this->status['degradation_detected'] = $degraded;
+
+		$threshold_hours       = (float) \apply_filters( 'backupridge_eta_warning_threshold_hours', self::DEFAULT_ETA_WARNING_THRESHOLD_HOURS );
+		$eta_exceeds_threshold = null !== $eta_seconds && $eta_seconds > ( $threshold_hours * HOUR_IN_SECONDS );
+
+		if ( ( $degraded || $eta_exceeds_threshold ) && empty( $this->status['health_advisory_logged'] ) ) {
+			$message                                = $this->build_health_advisory_message( $degraded, $eta_exceeds_threshold, $eta_seconds );
+			$this->status['health_advisory']        = $message;
+			$this->status['health_advisory_logged'] = true;
+			$this->log_manager->log( $this->job_id, 'warning', $message );
+			\do_action( 'backupridge_health_advisory_triggered', $this->job_id, $message, $this->status );
+		}
+	}
+
+	/**
+	 * Build the plain-language health advisory message (#522).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param bool     $degraded    Whether sustained throughput degradation was detected.
+	 * @param bool     $eta_exceeds Whether the projected ETA exceeds the warning threshold.
+	 * @param int|null $eta_seconds Projected seconds remaining (for the message), if any.
+	 * @return string Advisory message.
+	 */
+	private function build_health_advisory_message( bool $degraded, bool $eta_exceeds, ?int $eta_seconds ): string {
+		$parts = [];
+		if ( $degraded ) {
+			$parts[] = __( 'Backup throughput is decaying — each save step is taking longer as the archive grows. This is often caused by a growing archive part on a slow-storage host.', 'backupridge' );
+		}
+		if ( $eta_exceeds && null !== $eta_seconds ) {
+			$parts[] = sprintf(
+				/* translators: %s: human-readable projected duration (e.g. "2h 30m"). */
+				__( 'At the current rate this backup is projected to take %s to finish, which is unusually long.', 'backupridge' ),
+				self::format_duration_seconds( $eta_seconds )
+			);
+		}
+		$parts[] = __( 'Review the resumption and performance settings (Settings > Performance & delivery > Auto-detect host capabilities) for a recommended configuration.', 'backupridge' );
+
+		return __( 'Backup health warning: ', 'backupridge' ) . implode( ' ', $parts );
+	}
+
+	/**
 	 * Persist status to database
 	 *
 	 * Throttled to at most once per second (PERF-NF-003).
@@ -559,6 +765,7 @@ class StatusManager {
 			: null;
 		$this->status['elapsed_time']         = \time() - ( $this->status['start_time'] ?? \time() );
 		$this->status['last_updated']         = \time();
+		$this->update_health_metrics();
 
 		// Throttle DB writes to at most once per second (PERF-NF-003).
 		$now = \microtime( true );
@@ -597,6 +804,16 @@ class StatusManager {
 			'elapsed_time'             => 0,
 			'remaining_time'           => null,
 			'estimated_completion'     => null,
+			'throughput_history'         => [],
+			'last_sample_time'           => 0,
+			'last_sample_items_processed' => 0,
+			'last_sample_bytes_processed' => 0,
+			'rolling_files_per_minute'   => 0.0,
+			'rolling_bytes_per_minute'   => 0.0,
+			'rolling_eta_seconds'        => null,
+			'degradation_detected'       => false,
+			'health_advisory'            => null,
+			'health_advisory_logged'     => false,
 		];
 	}
 

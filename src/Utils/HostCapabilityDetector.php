@@ -94,7 +94,85 @@ class HostCapabilityDetector {
 
 		$capabilities['effective_execution_window'] = $this->calculate_effective_window( $capabilities );
 
+		// Cross-job measured host profile (#520): rides along in the capabilities
+		// array so it is automatically included wherever detect() output already
+		// flows, e.g. the Support Bundle (SupportBundle::generate()).
+		$capabilities['measured_host_profile'] = HostPerformanceProfile::get_summary();
+
 		return $capabilities;
+	}
+
+	/**
+	 * Explain, in plain language, which measurements or probes drove the
+	 * recommendation -- shown alongside the suggestion so a one-click "Apply
+	 * recommended settings" action (#521) is trustworthy rather than a black box.
+	 *
+	 * Prefers measured, cross-job data (#520/#522) over same-request probes: a
+	 * measured kill window or archiving rate reflects what the host actually does
+	 * across real backup runs, while a probe only reflects what PHP reports on this
+	 * one request.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $capabilities Detected capabilities from detect().
+	 * @return array<int, string> Human-readable explanation lines.
+	 */
+	public function explain( array $capabilities ): array {
+		$profile = $capabilities['measured_host_profile'] ?? HostPerformanceProfile::get_summary();
+		$lines   = [];
+
+		if ( ! empty( $profile['kill_window_fresh'] ) && null !== ( $profile['kill_window_seconds'] ?? null ) ) {
+			$lines[] = sprintf(
+				/* translators: %d: measured kill window in seconds. */
+				__( 'Measured kill window: ~%ds, based on real backup runs on this host (not just a probe).', 'backupridge' ),
+				(int) round( $profile['kill_window_seconds'] )
+			);
+		} else {
+			$window  = (int) ( $capabilities['effective_execution_window'] ?? 0 );
+			$lines[] = sprintf(
+				/* translators: %d: probed execution window in seconds. */
+				__( 'Estimated execution window: ~%ds, based on this request\'s PHP limits (no measured data yet -- this will improve after your first backups run).', 'backupridge' ),
+				$window
+			);
+		}
+
+		if ( null !== ( $profile['files_per_minute'] ?? null ) ) {
+			$lines[] = sprintf(
+				/* translators: %s: measured files-per-minute archiving rate. */
+				__( 'Measured file archiving rate: ~%s files/min.', 'backupridge' ),
+				number_format_i18n( (float) $profile['files_per_minute'], 1 )
+			);
+		}
+
+		if ( null !== ( $profile['slice_survival_rate'] ?? null ) ) {
+			$lines[] = sprintf(
+				/* translators: %d: percentage of slices that hand off voluntarily rather than being watchdog-rescued. */
+				__( 'Measured slice reliability: %d%% of recent segments finished on their own (the rest were rescued after an apparent host kill).', 'backupridge' ),
+				(int) round( (float) $profile['slice_survival_rate'] * 100 )
+			);
+		}
+
+		if ( ArchiveOperationEstimator::has_measured_close_throughput() ) {
+			$seconds_per_mb = ArchiveOperationEstimator::get_close_seconds_per_mb();
+			if ( $seconds_per_mb > 0.0 ) {
+				$lines[] = sprintf(
+					/* translators: %s: measured archive-part close throughput in MB/s. */
+					__( 'Measured archive close throughput: ~%s MB/s.', 'backupridge' ),
+					number_format_i18n( 1 / $seconds_per_mb, 2 )
+				);
+			}
+		}
+
+		$mem_bytes = (int) ( $capabilities['memory_limit_bytes'] ?? 0 );
+		if ( $mem_bytes > 0 ) {
+			$lines[] = sprintf(
+				/* translators: %s: PHP memory_limit, human-readable. */
+				__( 'PHP memory limit: %s.', 'backupridge' ),
+				size_format( $mem_bytes )
+			);
+		}
+
+		return $lines;
 	}
 
 	/**
@@ -235,12 +313,25 @@ class HostCapabilityDetector {
 	 * accounting for PHP max_execution_time, set_time_limit availability, and
 	 * safety buffers.
 	 *
+	 * A fresh measured kill window (HostPerformanceProfile, #520) takes precedence
+	 * over every probe below: probes only observe what PHP *reports*
+	 * (max_execution_time, whether set_time_limit() appears to succeed), while the
+	 * measured value comes from real backup runs and reflects what the host actually
+	 * *enforces*. This is the field case the profile exists for -- a host advertising
+	 * set_time_limit() success (probe says 270s) that in practice kills PHP after
+	 * ~150s. Once real data exists, it wins regardless of what any probe says.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param array<string, mixed> $capabilities Raw capabilities from probe methods.
 	 * @return int Effective execution window in seconds.
 	 */
 	private function calculate_effective_window( array $capabilities ): int {
+		$measured = HostPerformanceProfile::get_fresh_kill_window_seconds();
+		if ( null !== $measured ) {
+			return $measured;
+		}
+
 		$max_exec  = (int) ( $capabilities['max_execution_time'] ?? 0 );
 		$stl_works = ! empty( $capabilities['set_time_limit_works'] );
 

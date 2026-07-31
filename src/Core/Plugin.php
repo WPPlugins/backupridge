@@ -197,6 +197,11 @@ class Plugin {
 		// Load translations on init priority 0 (WP 6.7+) so no __() calls run too early.
 		\add_action( 'init', [ $this, 'load_textdomain' ], 0 );
 
+		// Defer BackupRidge's own auto-update (and warn on manual update) while a backup
+		// job is active (#523). Registered unconditionally: the auto_update_plugin filter
+		// fires from WP-Cron, not just wp-admin.
+		\BackupRidge\Core\UpdateGuard::register_hooks();
+
 		if ( is_admin() ) {
 			$admin_page = new \BackupRidge\Admin\AdminPage();
 			$admin_page->register_menu();
@@ -364,6 +369,9 @@ class Plugin {
 
 		\BackupRidge\Reporting\SimpleWebhookNotifier::register();
 
+		// Backup health advisor (#522): admin notice + email for the ETA/degradation warning.
+		\BackupRidge\Progress\HealthAdvisoryNotifier::register();
+
 		\BackupRidge\Migration\MigrationRestoreRunner::register();
 
 
@@ -388,6 +396,9 @@ class Plugin {
 		// WP-CLI commands (backupridge run, schedules list, run-due) when system_cron feature enabled.
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {
 			add_action( 'cli_init', [ \BackupRidge\Core\WpCliBackupCommand::class, 'register' ] );
+			// Benchmark harness for the extreme-site fixture (plugin#524 / docker-dev#80,
+			// epic #516). Testing/tooling only; harmless to ship (WP-CLI-only, no admin UI).
+			add_action( 'cli_init', [ \BackupRidge\Core\WpCliBenchmarkCommand::class, 'register' ] );
 		}
 	}
 

@@ -41,6 +41,18 @@ class ExclusionManager {
 	private array $builtin_patterns = [];
 
 	/**
+	 * Subset of $builtin_patterns that match BackupRidge's own backup/temp storage
+	 * directories specifically (the effective local backup base and the legacy
+	 * uploads/backupridge/ location), as opposed to cache/node_modules/other-plugin
+	 * junk. Leaked temp files from failed jobs accumulate here (#534), and a large
+	 * count is not "unexplained data loss" the way generic cache bloat can look —
+	 * it means old job debris needs cleaning up, not that files went missing.
+	 *
+	 * @var string[]
+	 */
+	private array $own_storage_patterns = [];
+
+	/**
 	 * Maximum file size in bytes for exclusion (0 = disabled)
 	 *
 	 * @var int
@@ -65,8 +77,9 @@ class ExclusionManager {
 		$settings               = ! empty( $override_settings ) ? $override_settings : $settings_manager->get_all();
 
 		$this->load_builtin_patterns();
-		$builtin_patterns = $this->patterns;
-		$custom_patterns  = $settings['custom_exclusion_patterns'] ?? [];
+		$builtin_patterns     = $this->patterns;
+		$own_storage_patterns = $this->own_storage_patterns;
+		$custom_patterns      = $settings['custom_exclusion_patterns'] ?? [];
 		// Ensure custom_patterns is an array (default may be empty string).
 		if ( ! is_array( $custom_patterns ) ) {
 			$custom_patterns = [];
@@ -76,7 +89,8 @@ class ExclusionManager {
 		// Re-derive from the filtered list so a filter that removes/replaces a built-in
 		// pattern is reflected here too (never claims a pattern is "built-in" if a filter
 		// took it out of actual enforcement).
-		$this->builtin_patterns = array_values( array_intersect( $builtin_patterns, $this->patterns ) );
+		$this->builtin_patterns     = array_values( array_intersect( $builtin_patterns, $this->patterns ) );
+		$this->own_storage_patterns = array_values( array_intersect( $own_storage_patterns, $this->patterns ) );
 
 		$max_mb                    = (int) ( $settings['exclude_files_larger_than_mb'] ?? 0 );
 		$this->max_file_size_bytes = $max_mb > 0 ? $max_mb * 1024 * 1024 : 0;
@@ -151,6 +165,34 @@ class ExclusionManager {
 	}
 
 	/**
+	 * Check whether a path is excluded specifically because it lives inside BackupRidge's
+	 * own backup/temp storage (the effective local backup base, or the legacy
+	 * uploads/backupridge/ location) — as opposed to generic cache/node_modules/other-plugin
+	 * built-in exclusions.
+	 *
+	 * A large count here means leaked temp files or retained local backups piling up in the
+	 * plugin's own storage, not unexplained data loss the way other built-in exclusions can
+	 * look (#534).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $path Absolute file path.
+	 * @return bool True if an own-storage pattern matches this path.
+	 */
+	public function is_excluded_by_own_storage( string $path ): bool {
+		$path = wp_normalize_path( $path );
+
+		foreach ( $this->own_storage_patterns as $pattern ) {
+			$result = preg_match( $pattern, $path );
+			if ( 1 === $result ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
 	 * Get all exclusion patterns
 	 *
 	 * @return string[] Array of PCRE patterns.
@@ -177,6 +219,10 @@ class ExclusionManager {
 		$uploads_backupridge = ( isset( $upload['basedir'] ) && '' !== $upload['basedir'] )
 			? '#' . preg_quote( wp_normalize_path( $upload['basedir'] . '/backupridge/' ), '#' ) . '#'
 			: null;
+
+		// BackupRidge's own backup/temp storage, as opposed to generic cache/junk (#534)
+		// — re-intersected against $this->patterns after filters run, same as $builtin_patterns.
+		$this->own_storage_patterns = array_values( array_filter( [ $own_backup_pattern, $uploads_backupridge ] ) );
 
 		$this->patterns = array_filter(
 			[

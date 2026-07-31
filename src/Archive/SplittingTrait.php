@@ -53,6 +53,16 @@ trait SplittingTrait {
 	protected int $size_at_last_check = -1;
 
 	/**
+	 * Tighten (or relax) the part-size ceiling for the current slice (#518).
+	 *
+	 * @param int $max_size_bytes New part-size ceiling in bytes (0 = unlimited).
+	 * @return void
+	 */
+	public function set_max_size( int $max_size_bytes ): void {
+		$this->max_size = max( 0, $max_size_bytes );
+	}
+
+	/**
 	 * End-of-batch: close, check compressed size, reopen or open new part
 	 *
 	 * Implements close-then-check splitting. ZipArchive and PclZip buffer until

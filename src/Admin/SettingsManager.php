@@ -38,7 +38,7 @@ class SettingsManager {
 	 *
 	 * @var int
 	 */
-	public const SETTINGS_VERSION = 14;
+	public const SETTINGS_VERSION = 15;
 
 	/**
 	 * Transient key for one-time notice when a legacy absolute backup path is reset.
@@ -510,6 +510,21 @@ class SettingsManager {
 		}
 		unset( $settings['use_custom_tables'] );
 		\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
+	}
+
+	/**
+	 * Migration: reset the learned archive-close throughput (#517).
+	 *
+	 * Pre-fix versions recorded a full-part libzip rewrite's wall time against only
+	 * the buffered bytes since the last flush, so this option can hold a rate many
+	 * times any real host's throughput. Delete it so the corrected part-size-basis
+	 * model (ArchiveOperationEstimator::record_close_duration()) starts clean instead
+	 * of inheriting a poisoned estimate; it re-learns from the next close.
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_15(): void {
+		\delete_option( 'backupridge_archive_close_throughput' );
 	}
 
 	/**

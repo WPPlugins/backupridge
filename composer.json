@@ -3,7 +3,7 @@
     "description": "Reliable WordPress backup plugin with resumable backups and remote storage",
     "type": "wordpress-plugin",
     "license": "GPL-2.0-or-later",
-    "version": "1.29.3",
+    "version": "1.30.0",
     "require": {
         "php": "^8.0",
         "dragonmantank/cron-expression": "^3.3"
