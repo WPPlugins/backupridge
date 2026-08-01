@@ -36,9 +36,61 @@ class ResumptionManager {
 	 * before exceeds_budget_for() reports enough budget remains (#478). Throughput
 	 * estimates are approximate; this absorbs normal run-to-run variance.
 	 *
+	 * Public because ArchiveOperationEstimator must reserve the same margin when
+	 * sizing work that this gate will later admit or refuse — sizing against a
+	 * budget the gate never grants was one ingredient of the #545 livelock (#552).
+	 *
 	 * @var float
 	 */
-	private const OPERATION_BUDGET_MARGIN_SECONDS = 10.0;
+	public const OPERATION_BUDGET_MARGIN_SECONDS = 10.0;
+
+	/**
+	 * Number of trailing voluntary slices in the committed-throughput window (#549).
+	 * The binary stall guard above only sees "any activity at all"; a livelock that
+	 * commits 1–2 files per slice (#545: 460 slices over 8.5 h, a projected 40+ days)
+	 * registers as healthy forever. This window instead averages what each slice
+	 * actually committed and aborts when the rate stays below the floors below.
+	 *
+	 * @var int
+	 */
+	private const RATE_STALL_WINDOW = 10;
+
+	/**
+	 * Files-per-slice floor for the committed-throughput guard (#549). A full window
+	 * averaging below this AND below RATE_STALL_MIN_BYTES_PER_SLICE while meaningful
+	 * work remains is treated as a stall. The floors are deliberately ANDed: a site
+	 * with a handful of huge media files per slice is healthy on bytes alone.
+	 *
+	 * @var int
+	 */
+	private const RATE_STALL_MIN_FILES_PER_SLICE = 10;
+
+	/**
+	 * Bytes-per-slice floor for the committed-throughput guard (#549). 1 MB.
+	 *
+	 * @var int
+	 */
+	private const RATE_STALL_MIN_BYTES_PER_SLICE = 1048576;
+
+	/**
+	 * The throughput guard only arms while more than this fraction of the phase
+	 * remains (#549): the natural tail of the files phase (last files, then the
+	 * finalize/embed work) legitimately commits little per slice.
+	 *
+	 * @var float
+	 */
+	private const RATE_STALL_MIN_REMAINING_FRACTION = 0.05;
+
+	/**
+	 * Hard ceiling on consecutive slices spent at resume_max_attempts (#549). The
+	 * extension path past the attempt cap (#258) is deliberately open-ended for
+	 * healthy-but-huge jobs, but it must not be unbounded: the #545 field job sat at
+	 * the cap for 460+ slices with no escalation. Filterable via
+	 * backupridge_at_limit_streak_max for sites that genuinely need more.
+	 *
+	 * @var int
+	 */
+	private const AT_LIMIT_STREAK_MAX = 200;
 
 	/**
 	 * Log the "extended (at max attempts)" line every Nth consecutive occurrence once
@@ -172,6 +224,39 @@ class ResumptionManager {
 	private $at_limit_streak = 0;
 
 	/**
+	 * Files committed during the current slice, as reported by the phase via
+	 * record_committed_progress() (#549). Slice-local: reset in init_for_job.
+	 *
+	 * @var int
+	 */
+	private $slice_committed_files = 0;
+
+	/**
+	 * Bytes committed during the current slice (#549). Slice-local.
+	 *
+	 * @var int
+	 */
+	private $slice_committed_bytes = 0;
+
+	/**
+	 * Fraction of the current phase's work still remaining (0.0–1.0), reported by
+	 * the phase via set_work_remaining_fraction() (#549). Slice-local; -1.0 means the
+	 * phase reported nothing this slice, which leaves the throughput guard idle
+	 * (database export, upload and finalize do not report).
+	 *
+	 * @var float
+	 */
+	private $work_remaining_fraction = -1.0;
+
+	/**
+	 * Trailing per-slice committed-progress samples (#549), newest last. Persisted to
+	 * the job so the window spans stateless slices, like the binary counters above.
+	 *
+	 * @var array<int, array{files: int, bytes: int}>
+	 */
+	private $rate_stall_window = [];
+
+	/**
 	 * Whether resumption is allowed (false for one-shot exports e.g. pre-restore snapshot).
 	 *
 	 * @var bool
@@ -228,6 +313,21 @@ class ResumptionManager {
 		$this->no_progress_count      = (int) ( $job['no_progress_count'] ?? 0 );
 		$this->no_progress_since      = (int) ( $job['no_progress_since'] ?? 0 );
 		$this->at_limit_streak        = (int) ( $job['at_limit_streak'] ?? 0 );
+
+		// Committed-throughput guard state (#549): the trailing window persists across
+		// slices; the per-slice accumulators and the remaining-work fraction start fresh.
+		$this->slice_committed_files   = 0;
+		$this->slice_committed_bytes   = 0;
+		$this->work_remaining_fraction = -1.0;
+		$this->rate_stall_window       = [];
+		foreach ( (array) ( $job['rate_stall_window'] ?? [] ) as $sample ) {
+			if ( \is_array( $sample ) ) {
+				$this->rate_stall_window[] = [
+					'files' => (int) ( $sample['files'] ?? 0 ),
+					'bytes' => (int) ( $sample['bytes'] ?? 0 ),
+				];
+			}
+		}
 
 		$slice_seconds = (int) ( $settings['resumption_slice_seconds'] ?? 0 );
 		$this->timeout->init( $this->resume_interval, null, $slice_seconds );
@@ -293,6 +393,41 @@ class ResumptionManager {
 		++$this->activity_count;
 		$this->lock->refresh( $this->job_id );
 		$this->timeout->touch();
+	}
+
+	/**
+	 * Record work the current slice has committed, for the throughput guard (#549).
+	 *
+	 * Unlike record_activity(), which is a binary "the slice did something" tick,
+	 * this counts what was actually accomplished. Called per archived/accounted file
+	 * by the files phase; by the time the slice-end guard evaluates these numbers,
+	 * every voluntary hand-off path has durably flushed and checkpointed them (#470,
+	 * #545). A slice killed by the host never reaches the guard, so nothing
+	 * over-counted survives.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $files Files accounted for (archived or skipped past the checkpoint offset).
+	 * @param int $bytes Bytes archived.
+	 * @return void
+	 */
+	public function record_committed_progress( int $files, int $bytes ): void {
+		$this->slice_committed_files += max( 0, $files );
+		$this->slice_committed_bytes += max( 0, $bytes );
+	}
+
+	/**
+	 * Report how much of the current phase's work remains, arming the throughput
+	 * guard for this slice (#549). Phases that never call this (database export,
+	 * upload, finalize) leave the guard idle, so their pacing cannot false-trigger it.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $fraction Fraction of the phase still remaining (0.0–1.0; clamped).
+	 * @return void
+	 */
+	public function set_work_remaining_fraction( float $fraction ): void {
+		$this->work_remaining_fraction = max( 0.0, min( 1.0, $fraction ) );
 	}
 
 	/**
@@ -420,6 +555,99 @@ class ResumptionManager {
 	}
 
 	/**
+	 * Evaluate the committed-throughput window for the slice that just ended and
+	 * abort the job when the trailing rate stays below the floors (#549).
+	 *
+	 * The binary guard above is blind to "effectively stalled": a livelock that
+	 * commits 1–2 files per slice ticks record_activity() and looks healthy forever
+	 * (#545: 460 slices over 8.5 h, ~0.4 MB each — a projected 40+ days). Here each
+	 * voluntary slice contributes what it actually committed; once the window is full
+	 * and averages below both floors while meaningful work remains, the job fails
+	 * with the same loud, actionable UX as the binary stall abort. The decay is
+	 * logged before the abort (the rate-based sibling of the #539 no-progress line).
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 * @throws \RuntimeException When committed throughput stays below the floor for a full window.
+	 */
+	private function detect_throughput_stall_or_abort( string $job_id ): void {
+		if ( $this->work_remaining_fraction < 0.0 ) {
+			return; // Current phase reports no committed-progress data; guard stays idle.
+		}
+
+		$this->rate_stall_window[] = [
+			'files' => $this->slice_committed_files,
+			'bytes' => $this->slice_committed_bytes,
+		];
+		if ( count( $this->rate_stall_window ) > self::RATE_STALL_WINDOW ) {
+			$this->rate_stall_window = array_slice( $this->rate_stall_window, -self::RATE_STALL_WINDOW );
+		}
+
+		if ( $this->work_remaining_fraction <= self::RATE_STALL_MIN_REMAINING_FRACTION ) {
+			return; // Natural tail of the phase; committing little here is expected.
+		}
+
+		$samples   = count( $this->rate_stall_window );
+		$avg_files = array_sum( array_column( $this->rate_stall_window, 'files' ) ) / $samples;
+		$avg_bytes = array_sum( array_column( $this->rate_stall_window, 'bytes' ) ) / $samples;
+
+		if ( $avg_files >= self::RATE_STALL_MIN_FILES_PER_SLICE || $avg_bytes >= self::RATE_STALL_MIN_BYTES_PER_SLICE ) {
+			return; // Healthy on at least one axis (few huge files is fine on bytes alone).
+		}
+
+		$avg_files_str = sprintf( '%.1f', $avg_files );
+		$avg_mb_str    = sprintf( '%.2f', $avg_bytes / 1048576 );
+		$remaining_pct = (int) round( $this->work_remaining_fraction * 100 );
+
+		if ( $samples < self::RATE_STALL_WINDOW ) {
+			if ( null !== $this->job_logger && $samples >= self::RATE_STALL_WINDOW / 2 ) {
+				( $this->job_logger )(
+					$job_id,
+					'warning',
+					\sprintf(
+						/* translators: 1: number of trailing segments, 2: average files per segment, 3: average MB per segment, 4: percent of files remaining. */
+						\__( 'Low forward progress: last %1$d segments averaged %2$s files and %3$s MB committed per segment (%4$d%% of files remaining).', 'backupridge' ),
+						$samples,
+						$avg_files_str,
+						$avg_mb_str,
+						$remaining_pct
+					)
+				);
+			}
+			return;
+		}
+
+		if ( null !== $this->job_logger ) {
+			( $this->job_logger )(
+				$job_id,
+				'error',
+				\sprintf(
+					/* translators: 1: number of trailing segments, 2: average files per segment, 3: average MB per segment, 4: percent of files remaining. */
+					\__( 'Backup stalled: the last %1$d segments averaged only %2$s files and %3$s MB committed per segment with %4$d%% of files remaining; aborting.', 'backupridge' ),
+					$samples,
+					$avg_files_str,
+					$avg_mb_str,
+					$remaining_pct
+				)
+			);
+		}
+
+		// Persist the stalled state before unwinding; the engine marks the job failed.
+		$this->persist_to_job( $job_id );
+
+		// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+		throw new \RuntimeException(
+			\sprintf(
+				'Backup stalled: committed throughput below floor (avg %1$s files / %2$s MB per segment) for %3$d consecutive segments.',
+				$avg_files_str,
+				$avg_mb_str,
+				$samples
+			)
+		);
+		// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+	}
+
+	/**
 	 * Schedule a resumption and terminate
 	 *
 	 *
@@ -430,6 +658,7 @@ class ResumptionManager {
 	 *                                     Default 0.0 (no floor beyond the normal heuristics).
 	 * @return void
 	 * @throws ResumptionRequiredException Always thrown to unwind the call stack.
+	 * @throws \RuntimeException When the job is stalled (binary or throughput guard) or has been at resume_max_attempts for AT_LIMIT_STREAK_MAX consecutive slices (#549).
 	 */
 	public function schedule_resumption( string $job_id, float $min_interval_seconds = 0.0 ): void {
 		if ( $this->lock->is_abort_requested( $job_id ) ) {
@@ -444,6 +673,9 @@ class ResumptionManager {
 		// Abort a job that keeps resuming without making any forward progress (#258).
 		$this->detect_stall_or_abort( $job_id );
 
+		// Abort a job whose committed throughput has decayed to near zero (#549).
+		$this->detect_throughput_stall_or_abort( $job_id );
+
 		$at_limit = $this->resumption_count >= $this->max_attempts;
 
 		if ( ! $at_limit ) {
@@ -453,6 +685,35 @@ class ResumptionManager {
 			$this->at_limit_streak = 0;
 		} else {
 			++$this->at_limit_streak;
+			// Hard ceiling (#549): the past-the-cap extension path (#258) must not be
+			// unbounded — the #545 field job sat here for 460+ consecutive slices.
+			// Raising resume_max_attempts resets the streak (branch above), so the
+			// error is genuinely actionable for sites that need longer.
+			$streak_max = (int) \apply_filters( 'backupridge_at_limit_streak_max', self::AT_LIMIT_STREAK_MAX );
+			if ( $streak_max > 0 && $this->at_limit_streak >= $streak_max ) {
+				if ( null !== $this->job_logger ) {
+					( $this->job_logger )(
+						$job_id,
+						'error',
+						\sprintf(
+							/* translators: 1: consecutive segments at the resume-attempt limit, 2: the configured resume_max_attempts value. */
+							\__( 'Backup aborted: %1$d consecutive segments at the resume attempt limit (%2$d). If this site genuinely needs longer, increase the resume_max_attempts setting.', 'backupridge' ),
+							$this->at_limit_streak,
+							$this->max_attempts
+						)
+					);
+				}
+				$this->persist_to_job( $job_id );
+				// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+				throw new \RuntimeException(
+					\sprintf(
+						'Backup aborted: %1$d consecutive resumptions at resume_max_attempts (%2$d); increase the resume_max_attempts setting if this site needs longer.',
+						$this->at_limit_streak,
+						$this->max_attempts
+					)
+				);
+				// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+			}
 		}
 
 		$this->adjust_interval( $min_interval_seconds );
@@ -521,7 +782,7 @@ class ResumptionManager {
 					} else {
 						$msg = \sprintf(
 							/* translators: 1: resumption number, 2: number of consecutive slices at the limit. Periodic summary replacing a per-slice repeat. */
-							\__( 'Resumption #%1$d still extended (at max attempts) — %2$d consecutive slices so far. Continuing immediately (self-call; WP-Cron fallback if needed).', 'backupridge' ),
+							\__( 'Resumption #%1$d still extended (at max attempts) -- %2$d consecutive slices so far. Continuing immediately (self-call; WP-Cron fallback if needed).', 'backupridge' ),
 							$this->resumption_count,
 							$this->at_limit_streak
 						);
@@ -749,6 +1010,7 @@ class ResumptionManager {
 		$job['no_progress_count'] = $this->no_progress_count;
 		$job['no_progress_since'] = $this->no_progress_since;
 		$job['at_limit_streak']   = $this->at_limit_streak;
+		$job['rate_stall_window'] = $this->rate_stall_window;
 		$job['updated_at']        = \time();
 		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
 	}

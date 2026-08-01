@@ -41,6 +41,26 @@ class HealthAdvisoryNotifier {
 	public const NOTICE_TTL_SECONDS = 21600;
 
 	/**
+	 * Transient key prefix (suffixed with the job ID) marking that an advisory email
+	 * has already been sent for a job, so repeat triggers within the cooldown window
+	 * cannot flood the recipient's inbox (#547). Only the email channel is capped;
+	 * the admin-notice transient keeps updating on every trigger.
+	 *
+	 * @since 1.0.0
+	 * @var string
+	 */
+	public const EMAIL_SENT_TRANSIENT_PREFIX = 'backupridge_health_advisory_sent_';
+
+	/**
+	 * Minimum window between advisory emails for the same job (6 hours, matching
+	 * NOTICE_TTL_SECONDS).
+	 *
+	 * @since 1.0.0
+	 * @var int
+	 */
+	public const EMAIL_COOLDOWN_SECONDS = self::NOTICE_TTL_SECONDS;
+
+	/**
 	 * Register the action listener (call once, e.g. from Plugin::init()).
 	 *
 	 * @since 1.0.0
@@ -54,6 +74,8 @@ class HealthAdvisoryNotifier {
 	/**
 	 * Handle a triggered health advisory: set the admin-notice transient and, for
 	 * unattended scheduled backups, email the site's existing backup-notification
+	 * The email channel is rate-limited to one send per job per EMAIL_COOLDOWN_SECONDS
+	 * so a re-triggering advisory can never flood the inbox (#547).
 	 *
 	 * Webhook delivery is intentionally not wired here: the existing webhook payload
 	 * builder is shaped around a completed job (duration, archive size, status), and
@@ -86,6 +108,11 @@ class HealthAdvisoryNotifier {
 		if ( ! $email_enabled ) {
 			return;
 		}
+
+		if ( false !== \get_transient( self::EMAIL_SENT_TRANSIENT_PREFIX . $job_id ) ) {
+			return;
+		}
+		\set_transient( self::EMAIL_SENT_TRANSIENT_PREFIX . $job_id, \time(), self::EMAIL_COOLDOWN_SECONDS );
 
 		$to      = ! empty( $settings['notification_email'] ) ? $settings['notification_email'] : \get_option( 'admin_email' );
 		$subject = \sprintf(

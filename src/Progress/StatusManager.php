@@ -69,6 +69,23 @@ class StatusManager {
 	private const DEFAULT_ETA_WARNING_THRESHOLD_HOURS = 24.0;
 
 	/**
+	 * Minimum number of throughput samples required before an ETA may be projected
+	 * or the ETA-exceeds-threshold advisory can fire (#548). Below this, a rate is
+	 * effectively single-point data and projections from it are noise, not signal.
+	 *
+	 * @var int
+	 */
+	private const THROUGHPUT_MIN_SAMPLES_FOR_ETA = 3;
+
+	/**
+	 * Minimum total wall-clock seconds the evidence samples must span before an ETA
+	 * may be projected (#548), alongside {@see THROUGHPUT_MIN_SAMPLES_FOR_ETA}.
+	 *
+	 * @var float
+	 */
+	private const THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS = 300.0;
+
+	/**
 	 * Log manager instance
 	 *
 	 * @var LogManager
@@ -268,6 +285,15 @@ class StatusManager {
 	 * @return void
 	 */
 	public function set_phase( string $phase ): void {
+		// Re-entering the phase that is already running (#546): the phase loop calls
+		// set_phase() on every resumption slice, but the per-phase reset below is only
+		// correct for a genuine transition. On re-entry it would erase the advisor
+		// state init_for_job() deliberately preserved across the slice boundary,
+		// re-arming the health advisory (one email per slice) and emptying the
+		// rolling throughput window every slice.
+		if ( ( $this->status['phase'] ?? '' ) === $phase ) {
+			return;
+		}
 		$this->status['phase']          = $phase;
 		$this->status['phase_progress'] = 0.0;
 		$this->status['current_item']   = '';
@@ -581,8 +607,8 @@ class StatusManager {
 		if ( \array_key_exists( $key, $dedup ) && $dedup[ $key ] === $message ) {
 			return;
 		}
-		$dedup[ $key ]                     = $message;
-		$this->status['dedup_log_keys']    = $dedup;
+		$dedup[ $key ]                  = $message;
+		$this->status['dedup_log_keys'] = $dedup;
 		$this->persist( true );
 		$this->log_manager->log( $job_id, $level, $message );
 	}
@@ -678,9 +704,13 @@ class StatusManager {
 	 * Samples files/min and bytes/min at most once every
 	 * THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS, keeps the last
 	 * THROUGHPUT_HISTORY_MAX_SAMPLES samples, and derives a rolling rate, a
-	 * throughput-based ETA, and a sustained-degradation verdict from them. When
-	 * either the projected ETA exceeds the filterable warning threshold or
-	 * degradation is detected, logs a single plain-language advisory (never
+	 * throughput-based ETA, and a sustained-degradation verdict from them. The ETA is
+	 * only published once the evidence window has at least THROUGHPUT_MIN_SAMPLES_FOR_ETA
+	 * samples spanning at least THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS (#548) — below
+	 * that, a rate is effectively single-point data and the projection it implies is
+	 * noise (e.g. a 20-year ETA from one slice that committed 2 files). When either the
+	 * projected ETA exceeds the filterable warning threshold or degradation is
+	 * detected, logs a single plain-language advisory (never
 	 * repeated for the same phase) via the existing log mechanism and fires an
 	 * action hook so other channels (admin notice, email) can react.
 	 *
@@ -730,8 +760,15 @@ class StatusManager {
 		$this->status['rolling_files_per_minute'] = $rolling['files_per_minute'];
 		$this->status['rolling_bytes_per_minute'] = $rolling['bytes_per_minute'];
 
+		$has_eta_evidence = ThroughputProjector::has_sufficient_evidence(
+			$history,
+			self::THROUGHPUT_MIN_SAMPLES_FOR_ETA,
+			self::THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS,
+			self::THROUGHPUT_ROLLING_WINDOW
+		);
+
 		$remaining_bytes                     = max( 0, (int) ( $this->status['bytes_total'] ?? 0 ) - $bytes_processed );
-		$eta_seconds                         = $rolling['bytes_per_minute'] > 0
+		$eta_seconds                         = ( $has_eta_evidence && $rolling['bytes_per_minute'] > 0 )
 			? ThroughputProjector::project_eta_seconds( (float) $remaining_bytes, $rolling['bytes_per_minute'] )
 			: null;
 		$this->status['rolling_eta_seconds'] = $eta_seconds;

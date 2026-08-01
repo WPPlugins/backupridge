@@ -101,6 +101,19 @@ interface ArchiveHandlerInterface {
 	public function end_batch(): void;
 
 	/**
+	 * Force rotation to a new part regardless of the size-based split decision
+	 *
+	 * Closes the current part once and opens the next one. Escape hatch for a part
+	 * whose estimated close no longer fits even a fresh slice's usable time budget:
+	 * reopening it for append would pay a full-part rewrite every slice while
+	 * committing almost nothing, the #545 livelock. Rotating caps that cost at one
+	 * final close and guarantees forward progress on a fresh, small part.
+	 *
+	 * @return void
+	 */
+	public function rotate_part(): void;
+
+	/**
 	 * Reopen the archive for resumption after a timeout or new request
 	 *
 	 * When the backup resumes in a new request, the handler is a fresh instance.

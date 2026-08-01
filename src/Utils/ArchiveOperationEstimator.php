@@ -77,13 +77,28 @@ class ArchiveOperationEstimator {
 	private const MIN_PART_CAP_BYTES = 25 * 1024 * 1024;
 
 	/**
-	 * Fraction of a slice's time budget a single part close is allowed to target,
-	 * leaving headroom for the rest of the slice's work (scanning, checkpoint
-	 * persistence, status updates) that runs in the same window (#518).
+	 * Fraction of a slice's *usable* time budget (see usable_fresh_slice_seconds())
+	 * a single part close is allowed to target, leaving headroom for the rest of the
+	 * slice's work (scanning, appending files, checkpoint persistence, status
+	 * updates) that runs in the same window (#518, #552).
 	 *
 	 * @var float
 	 */
 	private const PART_CAP_BUDGET_FRACTION = 0.5;
+
+	/**
+	 * Fixed allowance (seconds) for per-slice startup overhead — part reopen for
+	 * append, scan-manifest cache load, checkpoint restore — reserved off the top of
+	 * a slice's budget before sizing work against it (#552). The remaining-time
+	 * check that actually gates a close (ResumptionManager::exceeds_budget_for())
+	 * runs after this overhead has already been spent, so a cap that budgets
+	 * against the full slice systematically overshoots what the gate will accept.
+	 * Value from the #545 field log (~11 s observed on a slow shared host), rounded
+	 * up for cushion.
+	 *
+	 * @var float
+	 */
+	private const SLICE_STARTUP_OVERHEAD_SECONDS = 15.0;
 
 	/**
 	 * Floor for a computed database-embed part size. Kept safely above
@@ -183,6 +198,12 @@ class ArchiveOperationEstimator {
 	 * or the derived one) is tighter. Callers recompute this once per slice, so a
 	 * kill window that shrinks mid-job (#402) tightens the cap along with it.
 	 *
+	 * The derivation budgets against the slice's *usable* time — the budget minus
+	 * the per-slice startup overhead and the safety margin the remaining-time gate
+	 * (ResumptionManager::exceeds_budget_for()) adds — not the full slice budget.
+	 * Budgeting against the full slice sized parts whose close could never pass the
+	 * gate that would actually run it, one ingredient of the #545 livelock (#552).
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param float $slice_budget_seconds Current slice's time budget in seconds.
@@ -197,7 +218,7 @@ class ArchiveOperationEstimator {
 			return $user_max_bytes;
 		}
 
-		$usable_seconds = $slice_budget_seconds * self::PART_CAP_BUDGET_FRACTION;
+		$usable_seconds = self::usable_fresh_slice_seconds( $slice_budget_seconds ) * self::PART_CAP_BUDGET_FRACTION;
 		$cap_bytes      = (int) ( ( $usable_seconds / $seconds_per_mb ) * 1024 * 1024 );
 		$cap_bytes      = max( self::MIN_PART_CAP_BYTES, $cap_bytes );
 
@@ -206,6 +227,62 @@ class ArchiveOperationEstimator {
 		}
 
 		return min( $user_max_bytes, $cap_bytes );
+	}
+
+	/**
+	 * Whether closing a part of the given size cannot fit even a *fresh* slice's
+	 * usable budget, under the learned close throughput (#545).
+	 *
+	 * Compute_max_part_bytes() floors its derived cap at MIN_PART_CAP_BYTES, so on a
+	 * host slow enough that even a floor-sized part's close overruns the budget, a
+	 * part can sit below the size-based split threshold while every slice's
+	 * remaining-time check (ResumptionManager::exceeds_budget_for()) still refuses to
+	 * close it — an unbounded reopen/append loop committing almost nothing per slice
+	 * (the #545 livelock). This is the caller's signal to stop reopening such a part
+	 * for append and rotate to a fresh one instead: unlike the remaining-time check,
+	 * it is measured against a whole fresh slice's usable budget — the best case the
+	 * gate can ever offer (full budget minus startup overhead and the gate's safety
+	 * margin, see usable_fresh_slice_seconds()) — so a true here can never be cured
+	 * by waiting for the next slice (#552). Deliberately *not* reduced by
+	 * PART_CAP_BUDGET_FRACTION: rotation asks "can this close ever pass the gate",
+	 * where a close is welcome to spend the entire usable window, whereas the cap
+	 * sizes parts that must share their slice with other work.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int   $part_bytes           Current part size on disk in bytes.
+	 * @param float $slice_budget_seconds A full slice's time budget in seconds.
+	 * @return bool True when the estimated close exceeds the fresh-slice usable budget.
+	 */
+	public static function close_exceeds_fresh_slice_budget( int $part_bytes, float $slice_budget_seconds ): bool {
+		if ( $part_bytes <= 0 || $slice_budget_seconds <= 0.0 ) {
+			return false;
+		}
+		$usable_seconds = self::usable_fresh_slice_seconds( $slice_budget_seconds );
+		return self::estimate_seconds( $part_bytes, self::get_close_seconds_per_mb() ) > $usable_seconds;
+	}
+
+	/**
+	 * The time actually available for work in a fresh slice, as the remaining-time
+	 * gate (ResumptionManager::exceeds_budget_for()) will see it (#552).
+	 *
+	 * A slice's nominal budget is never fully available to an uninterruptible
+	 * operation: per-slice startup overhead (part reopen, scan-cache load) has
+	 * already elapsed by the time any close can be gated, and the gate itself
+	 * requires OPERATION_BUDGET_MARGIN_SECONDS of headroom on top of the estimate.
+	 * Sizing decisions made against this reduced budget are consistent with the
+	 * check that will later admit or refuse the operation; sizing against the full
+	 * budget produced the #545 fixed point where a cap-sized part could never be
+	 * closed under the model that produced the cap.
+	 *
+	 * @param float $slice_budget_seconds A full slice's time budget in seconds.
+	 * @return float Usable seconds, floored at zero.
+	 */
+	private static function usable_fresh_slice_seconds( float $slice_budget_seconds ): float {
+		return max(
+			0.0,
+			$slice_budget_seconds - self::SLICE_STARTUP_OVERHEAD_SECONDS - ResumptionManager::OPERATION_BUDGET_MARGIN_SECONDS
+		);
 	}
 
 	/**

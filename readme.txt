@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.30.1
+Stable tag: 1.31.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -208,6 +208,19 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.31.0 =
+**Reliability fixes for large backups on slow or resource-constrained hosts, plus quieter progress estimates and rate-limited health-advisory emails.**
+
+* Fix: Archive part rotation now recognizes a hand-off close as forward progress, preventing a full-part budget from repeatedly landing on the same size ceiling during long-running backups.
+* Fix: Archive part-size budgeting is now based on usable slice time rather than the full slice, so a full-part rewrite reliably completes within one resumption slice.
+* Fix: Added a throughput-based stall guard that detects near-zero committed progress and forces a restart, complementing the existing time-based stall detection.
+* Fix: The backup-health advisor now keeps its running state when a phase re-enters, instead of resetting its projections.
+* Fix: Estimated time to completion now requires a minimum sample size and is capped for display, preventing implausible multi-hundred-thousand-hour estimates from brief, noisy throughput samples.
+* Fix: A user-requested stop mid-slice no longer logs a stray resumption warning after the stop has already been recorded.
+* Fix: Job log messages now use plain ASCII dashes, avoiding mojibake in downloaded or emailed logs on some mail clients.
+* Changed: Health-advisory emails are now rate-limited per job to avoid repeated notifications for the same ongoing issue.
+* Security: Added automated dependency vulnerability scanning to CI.
 
 = 1.30.1 =
 **Backup logs are now quieter on long-running jobs.**

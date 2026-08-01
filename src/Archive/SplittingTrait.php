@@ -87,6 +87,23 @@ trait SplittingTrait {
 	}
 
 	/**
+	 * Force rotation to a new part regardless of the size-based split decision.
+	 *
+	 * Closes the current part once and opens part N+1 — the #545 escape hatch for a
+	 * part whose estimated close no longer fits even a fresh slice's usable budget,
+	 * where end_batch()'s size check would keep reopening it for append. The
+	 * predictive-split baseline is reset exactly as after a size-based split.
+	 *
+	 * @return void
+	 */
+	public function rotate_part(): void {
+		$this->close_current_part();
+		++$this->part_number;
+		$this->open_new_part();
+		$this->size_at_last_check = -1;
+	}
+
+	/**
 	 * Decide whether the current part should be closed and a new part started.
 	 *
 	 * ZipArchive/PclZip only expose an accurate size at close(), so size can be

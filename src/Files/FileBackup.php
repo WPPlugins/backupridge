@@ -326,6 +326,27 @@ class FileBackup {
 								size_format( $max_size_bytes, 2 )
 							)
 						);
+					} elseif ( ArchiveOperationEstimator::close_exceeds_fresh_slice_budget( $current_part_size, (float) $this->resumption->get_resume_interval() ) ) {
+						// Escape hatch (#545): the part is under the size threshold, yet its
+						// estimated close cannot fit even a whole fresh slice's usable budget
+						// (possible when the derived cap bottoms out at its floor on a very
+						// slow host). Reopening it for append would pay a full-part rewrite
+						// every slice while committing almost nothing — rotate to a new part
+						// instead, capping that cost at one final close. Nothing is buffered
+						// at this point (the part was just reopened), so the rotation's close
+						// is not recorded as a throughput sample.
+						$handler->rotate_part();
+						$checkpoints[ $archive_part_key ] = $handler->get_part_count();
+						$this->persist_checkpoints( $job_id, $checkpoints, true );
+						$this->status->log(
+							$job_id,
+							'info',
+							sprintf(
+								/* translators: %s: formatted current part size */
+								__( 'Closing the resumed archive part (%s) is estimated to exceed a full time slice at this host\'s measured speed; starting a new part.', 'backupridge' ),
+								size_format( $current_part_size, 2 )
+							)
+						);
 					}
 				}
 			}
@@ -594,13 +615,16 @@ class FileBackup {
 				// Stop and reschedule if time limit is approaching.
 				if ( 0 === $start_offset && $made_progress && $this->resumption->should_resume() ) {
 					if ( $total_unflushed_bytes > 0 ) {
-						$handler->close();
+						$this->close_and_record( $handler, $total_unflushed_bytes, $job_id );
 						$total_unflushed_bytes = 0;
 					}
 					$checkpoints[ $batch_cp_key ]                     = $i;
 					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
 					unset( $checkpoints[ $offset_cp_key ] );
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
+						throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
+					}
 					$this->record_auto_tune( $cumulative_processed );
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
@@ -611,13 +635,16 @@ class FileBackup {
 				// Stop and reschedule if memory is low to avoid OOM (next segment starts with fresh process).
 				if ( null !== $this->memory && $this->memory->is_memory_low() && $made_progress ) {
 					if ( $total_unflushed_bytes > 0 ) {
-						$handler->close();
+						$this->close_and_record( $handler, $total_unflushed_bytes, $job_id );
 						$total_unflushed_bytes = 0;
 					}
 					$checkpoints[ $batch_cp_key ]                     = $i;
 					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
 					unset( $checkpoints[ $offset_cp_key ] );
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
+						throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
+					}
 					$this->record_auto_tune( $cumulative_processed );
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
@@ -663,6 +690,9 @@ class FileBackup {
 					$checkpoints[ $offset_cp_key ]                    = $start_offset + $processed;
 					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
+						throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
+					}
 					$this->record_auto_tune( $cumulative_processed );
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
@@ -673,6 +703,11 @@ class FileBackup {
 
 				$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 				$this->resumption->record_activity();
+				if ( $total_file_count > 0 ) {
+					// Batch-granularity arm of the throughput guard (#549), covering slices
+					// whose batches finish without ever hitting the in-batch tick above.
+					$this->resumption->set_work_remaining_fraction( 1.0 - ( ( $base_processed + $cumulative_processed ) / max( 1, $total_file_count ) ) );
+				}
 
 				// Log progress milestones (every 10% or every 500 files).
 				$component_processed = min( ( $i + 1 ) * $batch_size, $component_total );
@@ -706,10 +741,13 @@ class FileBackup {
 						ArchiveOperationEstimator::estimate_seconds( $handler->get_current_part_disk_size() + $total_unflushed_bytes, $close_seconds_per_mb )
 					);
 				if ( $close_would_exceed_budget ) {
-					$handler->close();
+					$this->close_and_record( $handler, $total_unflushed_bytes, $job_id );
 					$total_unflushed_bytes                            = 0;
 					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
+						throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
+					}
 					$this->record_auto_tune( $cumulative_processed );
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
@@ -1149,6 +1187,9 @@ class FileBackup {
 			if ( ! \file_exists( $path ) || ! \is_readable( $path ) ) {
 				++$count;
 				++$skipped;
+				// A skip still advances the checkpoint offset — genuine forward progress
+				// for the throughput guard, just with no bytes archived (#549).
+				$this->resumption->record_committed_progress( 1, 0 );
 				continue;
 			}
 
@@ -1162,8 +1203,13 @@ class FileBackup {
 				$this->status->add_bytes_processed( $file_info['size'] );
 				$bytes_since_flush += $file_info['size'];
 				++$written;
+				// Feed the committed-throughput guard (#549): by the time the slice-end
+				// check reads this, every voluntary hand-off has durably flushed and
+				// checkpointed the file (#470/#545).
+				$this->resumption->record_committed_progress( 1, (int) $file_info['size'] );
 			} else {
 				++$skipped;
+				$this->resumption->record_committed_progress( 1, 0 );
 			}
 			$this->status->set_current_item( basename( $path ) );
 			++$count;
@@ -1202,13 +1248,17 @@ class FileBackup {
 				// Report progress so the UI bar updates during long batches (persist is throttled to 1s).
 				if ( $total_file_count > 0 && $processed_before_batch >= 0 ) {
 					$this->status->update_phase_progress( $processed_before_batch + $count, max( 1, $total_file_count ) );
+					// Arm the throughput guard for this slice (#549): a livelocked slice
+					// still reaches this tick via its flush-due hand-off, so the guard
+					// always knows how much of the phase remains.
+					$this->resumption->set_work_remaining_fraction( 1.0 - ( ( $processed_before_batch + $count ) / max( 1, $total_file_count ) ) );
 				}
 				if ( null !== $abort_check && $abort_check() ) {
 					$handler->close();
 					return [ $count, true, 0, true, $written, $skipped ];
 				}
 				if ( $this->resumption->should_resume() ) {
-					$handler->close();
+					$this->close_and_record( $handler, $bytes_since_flush, (string) ( $job['id'] ?? '' ) );
 					return [ $count, true, 0, false, $written, $skipped ];
 				}
 
@@ -1218,8 +1268,9 @@ class FileBackup {
 					// forcing a flush that would perform the same expensive full-part rewrite
 					// and continue the slice regardless (#517) — the checkpoint was not yet
 					// advanced past $idx, so resumption restarts from here and closes fresh at
-					// the start of a new slice's full time budget.
-					$handler->close();
+					// the start of a new slice's full time budget. The close is timed and
+					// recorded (#545): these are precisely the closes whose cost the estimator
+					$this->close_and_record( $handler, $bytes_since_flush, (string) ( $job['id'] ?? '' ) );
 					return [ $count, true, 0, false, $written, $skipped ];
 				}
 
@@ -1262,7 +1313,52 @@ class FileBackup {
 		$basis_bytes = $handler->get_current_part_disk_size() + $bytes;
 		$started     = \microtime( true );
 		$handler->end_batch();
-		$duration = \microtime( true ) - $started;
+		$this->record_close_sample( $basis_bytes, \microtime( true ) - $started, $job_id );
+	}
+
+	/**
+	 * Close the archive for a slice hand-off, timing the close so the estimator
+	 * keeps learning exactly in the regime where close cost matters most (#545).
+	 *
+	 * The budget/should_resume/memory-low hand-off paths used to call
+	 * $handler->close() bare: on a host where every close overran the budget, no
+	 * sample was ever recorded again, the learned rate froze at a value from earlier
+	 * small closes, and the too-generous part-size cap it produced kept the part
+	 * below the split threshold forever — the #545 livelock.
+	 *
+	 * With nothing buffered the close commits no rewrite, so timing it would
+	 * attribute a near-zero duration to the whole part's size and drag the learned
+	 * rate down; those closes are performed without recording.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param ArchiveHandlerInterface $handler Archive handler instance.
+	 * @param int                     $bytes   Buffered (uncompressed) bytes this close is committing.
+	 * @param string                  $job_id  Job ID, for per-close duration logging (benchmark harness, #524).
+	 * @return void
+	 */
+	private function close_and_record( ArchiveHandlerInterface $handler, int $bytes, string $job_id = '' ): void {
+		if ( $bytes <= 0 ) {
+			$handler->close();
+			return;
+		}
+		$basis_bytes = $handler->get_current_part_disk_size() + $bytes;
+		$started     = \microtime( true );
+		$handler->close();
+		$this->record_close_sample( $basis_bytes, \microtime( true ) - $started, $job_id );
+	}
+
+	/**
+	 * Record a timed archive close with ArchiveOperationEstimator and the job log.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int    $basis_bytes Disk-size basis of the close (pre-close part size plus committed bytes).
+	 * @param float  $duration    Wall-clock seconds the close took.
+	 * @param string $job_id      Job ID; empty string skips the log line.
+	 * @return void
+	 */
+	private function record_close_sample( int $basis_bytes, float $duration, string $job_id ): void {
 		ArchiveOperationEstimator::record_close_duration( $basis_bytes, $duration );
 		// Logged unconditionally (cheap, low-frequency) so the extreme-site benchmark
 		// harness (plugin#524 / docker-dev#80) can extract individual close durations
@@ -1376,6 +1472,31 @@ class FileBackup {
 		}
 
 		return (int) apply_filters( 'backupridge_file_flush_threshold', $threshold );
+	}
+
+	/**
+	 * Check for a user abort right after a hand-off checkpoint is persisted, before the
+	 * "stopping and scheduling resumption" log/call.
+	 *
+	 * The abort flag can flip true between the loop-top abort_check() and a later
+	 * should_resume()/memory-low/budget hand-off in the same iteration. Without this
+	 * check the slice would log "stopping and scheduling resumption" and call
+	 * schedule_resumption(), which silently no-ops on an aborted job (#550) — leaving a
+	 * misleading final log line, and (via the update_phase_progress()/force_persist()
+	 * calls that normally follow) still eligible to fire a health advisory after the
+	 * stop was already recorded.
+	 *
+	 * @param string        $job_id      Job ID.
+	 * @param callable|null $abort_check Optional abort-check callback.
+	 * @return bool True if abort was requested (caller must throw BackupAbortedException).
+	 */
+	private function abort_requested_after_handoff_checkpoint( string $job_id, ?callable $abort_check ): bool {
+		if ( null === $abort_check || ! $abort_check() ) {
+			return false;
+		}
+		$this->status->force_persist();
+		$this->status->log( $job_id, 'info', __( 'Abort requested; not scheduling resumption.', 'backupridge' ) );
+		return true;
 	}
 
 	/**
@@ -1564,7 +1685,7 @@ class FileBackup {
 				'info',
 				sprintf(
 					/* translators: 1: component name, 2: number of files excluded, 3: human-readable size excluded. */
-					__( 'Component %1$s: excluded %2$s files (%3$s) from BackupRidge\'s own backup/temp storage (prior local backups, or leaked temp files from failed jobs — check local backup retention and recent failed jobs if this is large)', 'backupridge' ),
+					__( 'Component %1$s: excluded %2$s files (%3$s) from BackupRidge\'s own backup/temp storage (prior local backups, or leaked temp files from failed jobs -- check local backup retention and recent failed jobs if this is large)', 'backupridge' ),
 					$component,
 					number_format_i18n( $excluded_own_storage_count ),
 					size_format( $excluded_own_storage_bytes, 2 )

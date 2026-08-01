@@ -82,4 +82,38 @@ class ThroughputProjector {
 		$minutes_remaining = $remaining_units / $units_per_minute;
 		return (int) ceil( $minutes_remaining * 60.0 );
 	}
+
+	/**
+	 * Whether a sample window carries enough evidence to project an ETA from (#548).
+	 *
+	 * A rate built from very few samples, or from samples spanning only a short
+	 * wall-clock window, can swing by orders of magnitude between calls (e.g. one
+	 * slice that committed 2 files vs. the next that committed 40). Requiring a
+	 * minimum sample count *and* a minimum total duration before publishing an ETA
+	 * keeps projections from being derived off effectively single-point data.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, array{duration_seconds?: float}> $samples             Chronological throughput samples.
+	 * @param int                                         $min_samples         Minimum number of samples required.
+	 * @param float                                       $min_duration_seconds Minimum total duration (seconds) the samples must span.
+	 * @param int                                         $window              Number of most recent samples to consider (0 or negative = all), matching {@see rolling_throughput()}.
+	 * @return bool
+	 */
+	public static function has_sufficient_evidence( array $samples, int $min_samples, float $min_duration_seconds, int $window = 0 ): bool {
+		if ( $window > 0 && count( $samples ) > $window ) {
+			$samples = array_slice( $samples, -$window );
+		}
+
+		if ( count( $samples ) < $min_samples ) {
+			return false;
+		}
+
+		$duration_total = 0.0;
+		foreach ( $samples as $sample ) {
+			$duration_total += (float) ( $sample['duration_seconds'] ?? 0 );
+		}
+
+		return $duration_total >= $min_duration_seconds;
+	}
 }
