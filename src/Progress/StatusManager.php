@@ -69,6 +69,28 @@ class StatusManager {
 	private const DEFAULT_ETA_WARNING_THRESHOLD_HOURS = 24.0;
 
 	/**
+	 * Minimum interval between re-emitting the health advisory once it has already
+	 * fired for the current phase (#581). Before this, the advisory logged exactly
+	 * once per phase and then never updated: a 2026-08-02 field review found the
+	 * "projected to take 114h" warning fired once mid-crawl and never re-evaluated in
+	 * the following 7 hours, even as the projection materially changed -- an operator
+	 * reading the log has no way to tell whether an intervention helped.
+	 *
+	 * @var int
+	 */
+	private const HEALTH_ADVISORY_RELOG_INTERVAL_SECONDS = 30 * MINUTE_IN_SECONDS;
+
+	/**
+	 * Fractional change in the projected ETA that forces a re-log even before
+	 * HEALTH_ADVISORY_RELOG_INTERVAL_SECONDS has elapsed (#581) -- a halving or
+	 * doubling of the projection is worth surfacing immediately in either direction,
+	 * not just decay (an operator's fix visibly working is as newsworthy as a stall).
+	 *
+	 * @var float
+	 */
+	private const HEALTH_ADVISORY_RELOG_ETA_CHANGE_FRACTION = 0.5;
+
+	/**
 	 * Minimum number of throughput samples required before an ETA may be projected
 	 * or the ETA-exceeds-threshold advisory can fire (#548). Below this, a rate is
 	 * effectively single-point data and projections from it are noise, not signal.
@@ -227,6 +249,14 @@ class StatusManager {
 		if ( isset( $existing['health_advisory_logged'] ) ) {
 			$this->status['health_advisory_logged'] = (bool) $existing['health_advisory_logged'];
 		}
+		if ( isset( $existing['health_advisory_last_logged_at'] ) ) {
+			$this->status['health_advisory_last_logged_at'] = (int) $existing['health_advisory_last_logged_at'];
+		}
+		if ( array_key_exists( 'health_advisory_last_eta_seconds', $existing ) ) {
+			$this->status['health_advisory_last_eta_seconds'] = null === $existing['health_advisory_last_eta_seconds']
+				? null
+				: (int) $existing['health_advisory_last_eta_seconds'];
+		}
 		// Preserve phase, completed_phases, phase_progress and progress so the dashboard does not show 0% when
 		// the user returns during or right after a resumption (progress would otherwise reset until set_phase runs).
 		if ( ! empty( $existing['phase'] ) && 'init' !== $existing['phase'] ) {
@@ -301,16 +331,18 @@ class StatusManager {
 		// mean different things in different phases (e.g. upload overwrites items_* with
 		// byte offsets), so a throughput sample spanning a phase boundary would be
 		// meaningless. A fresh phase starts its own rolling window and its own advisory.
-		$this->status['throughput_history']          = [];
-		$this->status['last_sample_time']            = 0;
-		$this->status['last_sample_items_processed'] = 0;
-		$this->status['last_sample_bytes_processed'] = 0;
-		$this->status['degradation_detected']        = false;
-		$this->status['rolling_files_per_minute']    = 0.0;
-		$this->status['rolling_bytes_per_minute']    = 0.0;
-		$this->status['rolling_eta_seconds']         = null;
-		$this->status['health_advisory']             = null;
-		$this->status['health_advisory_logged']      = false;
+		$this->status['throughput_history']               = [];
+		$this->status['last_sample_time']                 = 0;
+		$this->status['last_sample_items_processed']      = 0;
+		$this->status['last_sample_bytes_processed']      = 0;
+		$this->status['degradation_detected']             = false;
+		$this->status['rolling_files_per_minute']         = 0.0;
+		$this->status['rolling_bytes_per_minute']         = 0.0;
+		$this->status['rolling_eta_seconds']              = null;
+		$this->status['health_advisory']                  = null;
+		$this->status['health_advisory_logged']           = false;
+		$this->status['health_advisory_last_logged_at']   = 0;
+		$this->status['health_advisory_last_eta_seconds'] = null;
 		$this->persist( true );
 		// Note: Phase start logging is handled in BackupEngine to avoid duplicate logs.
 	}
@@ -786,13 +818,51 @@ class StatusManager {
 		$threshold_hours       = (float) \apply_filters( 'backupridge_eta_warning_threshold_hours', self::DEFAULT_ETA_WARNING_THRESHOLD_HOURS );
 		$eta_exceeds_threshold = null !== $eta_seconds && $eta_seconds > ( $threshold_hours * HOUR_IN_SECONDS );
 
-		if ( ( $degraded || $eta_exceeds_threshold ) && empty( $this->status['health_advisory_logged'] ) ) {
-			$message                                = $this->build_health_advisory_message( $degraded, $eta_exceeds_threshold, $eta_seconds );
-			$this->status['health_advisory']        = $message;
-			$this->status['health_advisory_logged'] = true;
+		if ( ( $degraded || $eta_exceeds_threshold ) && $this->should_log_health_advisory( $eta_seconds ) ) {
+			$message                                        = $this->build_health_advisory_message( $degraded, $eta_exceeds_threshold, $eta_seconds );
+			$this->status['health_advisory']                = $message;
+			$this->status['health_advisory_logged']         = true;
+			$this->status['health_advisory_last_logged_at'] = \time();
+			$this->status['health_advisory_last_eta_seconds'] = $eta_seconds;
 			$this->log_manager->log( $this->job_id, 'warning', $message );
 			\do_action( 'backupridge_health_advisory_triggered', $this->job_id, $message, $this->status );
 		}
+	}
+
+	/**
+	 * Whether the health advisory should (re-)log this persist (#581).
+	 *
+	 * True the first time it trips for this phase. After that, true again once
+	 * HEALTH_ADVISORY_RELOG_INTERVAL_SECONDS has elapsed since the last log, or the
+	 * projected ETA has moved by at least HEALTH_ADVISORY_RELOG_ETA_CHANGE_FRACTION
+	 * since then -- so a log reader can tell whether a long-running advisory is still
+	 * accurate, not just that it fired once and went stale.
+	 *
+	 * @param int|null $eta_seconds Current projected ETA in seconds, if any.
+	 * @return bool True when the advisory should log now.
+	 */
+	private function should_log_health_advisory( ?int $eta_seconds ): bool {
+		if ( empty( $this->status['health_advisory_logged'] ) ) {
+			return true;
+		}
+
+		// A positive last_logged_at is required, not just "elapsed since 0": a job whose
+		// advisory was logged before this field existed (or synthetic/legacy state)
+		// must not read as instantly overdue and force an immediate re-log.
+		$last_logged_at = (int) ( $this->status['health_advisory_last_logged_at'] ?? 0 );
+		if ( $last_logged_at > 0 && \time() - $last_logged_at >= self::HEALTH_ADVISORY_RELOG_INTERVAL_SECONDS ) {
+			return true;
+		}
+
+		$last_eta = $this->status['health_advisory_last_eta_seconds'] ?? null;
+		if ( null !== $eta_seconds && null !== $last_eta && $last_eta > 0 ) {
+			$change_fraction = abs( $eta_seconds - $last_eta ) / $last_eta;
+			if ( $change_fraction >= self::HEALTH_ADVISORY_RELOG_ETA_CHANGE_FRACTION ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -888,6 +958,8 @@ class StatusManager {
 			'degradation_detected'       => false,
 			'health_advisory'            => null,
 			'health_advisory_logged'     => false,
+			'health_advisory_last_logged_at'   => 0,
+			'health_advisory_last_eta_seconds' => null,
 			'header_logged'              => false,
 			'dedup_log_keys'             => [],
 		];

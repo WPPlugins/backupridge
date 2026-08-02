@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.31.0
+Stable tag: 1.32.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -208,6 +208,18 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.32.0 =
+**A new backup intensity setting to pace backups on shared hosting, IO-aware auto-detect, and further reliability fixes for large backups on slow-IO hosts.**
+
+* Added: A "backup intensity" setting (Unrestricted / Light / Moderate / Aggressive) paces file and upload batches, yielding IO/CPU to live site traffic during a backup.
+* Added: Auto-detect now measures disk write/read throughput and uses it to recommend a more conservative preset on slow-IO hosts.
+* Added: The measured disk I/O tier and throughput are now recorded in the backup manifest and support bundle.
+* Fix: The database embed now rotates onto a new archive part first when the part left open by the files phase is already large, instead of embedding into it directly.
+* Fix: The resumption attempt-streak ceiling now only counts slices with no forward progress, instead of every slice once the attempt cap is reached.
+* Fix: The committed-throughput stall guard now also monitors the database-embed finalize step.
+* Fix: Archive part rotation now also considers marginal throughput, not only part size.
+* Fix: Several log and status accuracy improvements from a field review of a slow-host backup.
 
 = 1.31.0 =
 **Reliability fixes for large backups on slow or resource-constrained hosts, plus quieter progress estimates and rate-limited health-advisory emails.**

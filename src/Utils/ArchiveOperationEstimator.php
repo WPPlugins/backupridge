@@ -87,6 +87,24 @@ class ArchiveOperationEstimator {
 	private const PART_CAP_BUDGET_FRACTION = 0.5;
 
 	/**
+	 * Fraction of a fresh slice's usable time budget beyond which a resumed part's
+	 * close cost is treated as marginal-throughput collapse, not just "large" (#580).
+	 *
+	 * Compute_max_part_bytes() sizes new parts so one close targets
+	 * PART_CAP_BUDGET_FRACTION (50%) of the usable budget, and close_exceeds_fresh_slice_budget()
+	 * only escalates once a close cannot fit *any* slice at all (100%+). Between those
+	 * two, a part can spend a slow host's whole resumption cycle rewriting a part that
+	 * is barely growing: the field log behind this fix showed ~10 consecutive slices
+	 * moving a part from 217.7 to 223.3 MB (~5.6 MB gained) while ~19 of those slices'
+	 * ~21 minutes were spent inside the close alone. Rotating once the close alone
+	 * would already consume more than this fraction bounds that waste to one final
+	 * close per part, well before the size-based cap or the fresh-slice extreme fires.
+	 *
+	 * @var float
+	 */
+	private const MARGINAL_SPLIT_BUDGET_FRACTION = 0.3;
+
+	/**
 	 * Fixed allowance (seconds) for per-slice startup overhead — part reopen for
 	 * append, scan-manifest cache load, checkpoint restore — reserved off the top of
 	 * a slice's budget before sizing work against it (#552). The remaining-time
@@ -263,6 +281,37 @@ class ArchiveOperationEstimator {
 	}
 
 	/**
+	 * Whether reopening a part of the given size for append is estimated to spend more
+	 * than MARGINAL_SPLIT_BUDGET_FRACTION of a fresh slice's usable budget on the close
+	 * alone (#580).
+	 *
+	 * A strictly earlier-firing sibling of close_exceeds_fresh_slice_budget(): that
+	 * check only catches a part so large its close can never fit *any* slice (the
+	 * #545 livelock extreme). Well before that point, a part can already be a bad
+	 * trade — most of every slice paying for the close, comparatively little of it
+	 * left for the file(s) that close is nominally buying room for. This is the
+	 * caller's signal to rotate on that basis alone, not just size or the fresh-slice
+	 * extreme.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int   $part_bytes           Current part size on disk in bytes.
+	 * @param float $slice_budget_seconds A full slice's time budget in seconds.
+	 * @return bool True when the estimated close alone exceeds the marginal fraction
+	 *              of the fresh-slice usable budget.
+	 */
+	public static function close_cost_exceeds_marginal_fraction( int $part_bytes, float $slice_budget_seconds ): bool {
+		if ( $part_bytes <= 0 || $slice_budget_seconds <= 0.0 ) {
+			return false;
+		}
+		$usable_seconds = self::usable_fresh_slice_seconds( $slice_budget_seconds );
+		if ( $usable_seconds <= 0.0 ) {
+			return false;
+		}
+		return self::estimate_seconds( $part_bytes, self::get_close_seconds_per_mb() ) > self::MARGINAL_SPLIT_BUDGET_FRACTION * $usable_seconds;
+	}
+
+	/**
 	 * The time actually available for work in a fresh slice, as the remaining-time
 	 * gate (ResumptionManager::exceeds_budget_for()) will see it (#552).
 	 *
@@ -346,9 +395,19 @@ class ArchiveOperationEstimator {
 	/**
 	 * Record an observed database-embed duration to refine future estimates.
 	 *
+	 * End_batch() rewrites the whole current archive part, the same as a plain close
+	 * (see record_close_duration()), so $bytes must be that part's rewrite basis --
+	 * its pre-close on-disk size plus the chunk this call is committing -- not the
+	 * chunk's bytes alone. Billing only the chunk understates cost once a part has
+	 * accumulated prior chunks (or was already large when the embed began), which was
+	 * the root cause of the #577 crawl: a small chunk's genuinely large rewrite got
+	 * attributed to just that chunk's size, driving the learned rate toward the
+	 * MAX_SECONDS_PER_MB ceiling and collapsing compute_embed_part_size() to its floor.
+	 *
 	 * @since 1.0.0
 	 *
-	 * @param int   $bytes   Database file size in bytes.
+	 * @param int   $bytes   Basis bytes for this embed: the part's on-disk size that
+	 *                       got rewritten (pre-close part size plus the chunk committed).
 	 * @param float $seconds Wall-clock seconds the add_file()+end_batch() pair took.
 	 * @return void
 	 */

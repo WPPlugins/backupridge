@@ -857,6 +857,20 @@ defined( 'ABSPATH' ) || exit;
 						</details>
 					</div>
 					<div class="backupridge-form-group">
+						<label for="backupridge-backup-intensity" class="backupridge-form-group__label">
+							<?php esc_html_e( 'Backup intensity:', 'backupridge' ); ?>
+						</label>
+						<select id="backupridge-backup-intensity" name="backup_intensity" class="backupridge-input">
+							<option value="unrestricted"><?php esc_html_e( 'Unrestricted (default)', 'backupridge' ); ?></option>
+							<option value="light"><?php esc_html_e( 'Light pacing', 'backupridge' ); ?></option>
+							<option value="moderate"><?php esc_html_e( 'Moderate pacing', 'backupridge' ); ?></option>
+							<option value="aggressive"><?php esc_html_e( 'Aggressive pacing', 'backupridge' ); ?></option>
+						</select>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Adds a small pause between file writes and upload chunks to yield IO/CPU to live site traffic during a backup. Unrestricted = no pause. Applied automatically when the IO-constrained preset is used.', 'backupridge' ); ?>
+						</p>
+					</div>
+					<div class="backupridge-form-group">
 						<label for="backupridge-resumption-slice-seconds" class="backupridge-form-group__label">
 							<?php esc_html_e( 'Max run time per request (time-slice):', 'backupridge' ); ?>
 						</label>

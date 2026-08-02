@@ -55,6 +55,7 @@ class HostEnvironmentSnapshot {
 			'wordpress' => self::capture_wordpress(),
 			'database'  => self::capture_database(),
 			'server'    => self::capture_server(),
+			'io'        => self::capture_io(),
 		];
 	}
 
@@ -153,6 +154,46 @@ class HostEnvironmentSnapshot {
 		return [
 			'software' => $software,
 			'os'       => PHP_OS_FAMILY . ' ' . php_uname( 'r' ),
+		];
+	}
+
+	/**
+	 * Capture the last measured disk I/O tier, if any (#449/#591).
+	 *
+	 * Reads the cached result of the bounded write+read microbenchmark that
+	 * `HostCapabilityDetector::test_disk_io()` runs on the manual "Auto-detect"
+	 * AJAX action -- never re-probes here, since `capture()` runs during a backup
+	 * and the probe must never run during a backup. If the host has never run
+	 * Auto-detect, all values are null.
+	 *
+	 * Visible-to-user only (backup manifest inside the user's own archive, and a
+	 * support bundle the admin downloads on demand) -- not telemetry, no outbound
+	 * network call.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<string, mixed> io_tier, disk_write_mbps, disk_read_mbps, measured_at
+	 *                               (string|null, float|null, float|null, string|null).
+	 */
+	private static function capture_io(): array {
+		$cached = HostCapabilityDetector::get_cached_io_probe();
+
+		if ( null === $cached ) {
+			return [
+				'io_tier'         => null,
+				'disk_write_mbps' => null,
+				'disk_read_mbps'  => null,
+				'measured_at'     => null,
+			];
+		}
+
+		return [
+			'io_tier'         => $cached['io_tier'] ?? null,
+			'disk_write_mbps' => $cached['disk_write_mbps'] ?? null,
+			'disk_read_mbps'  => $cached['disk_read_mbps'] ?? null,
+			'measured_at'     => isset( $cached['measured_at'] )
+				? \gmdate( 'Y-m-d\TH:i:s\Z', (int) $cached['measured_at'] )
+				: null,
 		];
 	}
 

@@ -653,6 +653,10 @@
       el = document.getElementById('backupridge-file-batch-size');
       if (el) el.value = String(s.file_batch_size);
     }
+    if (s.backup_intensity !== undefined) {
+      el = document.getElementById('backupridge-backup-intensity');
+      if (el) el.value = s.backup_intensity || 'unrestricted';
+    }
     if (s.resumption_slice_seconds !== undefined) {
       el = document.getElementById('backupridge-resumption-slice-seconds');
       if (el) el.value = String(s.resumption_slice_seconds);
@@ -732,6 +736,7 @@
     db_chunk_size: 'backupridge-db-chunk-size',
     db_insert_buffer_kb: 'backupridge-db-insert-buffer',
     file_batch_size: 'backupridge-file-batch-size',
+    backup_intensity: 'backupridge-backup-intensity',
     resumption_slice_seconds: 'backupridge-resumption-slice-seconds',
     resume_interval_initial: 'backupridge-resume-interval-initial',
     resume_interval_min: 'backupridge-resume-interval-min',
@@ -2670,6 +2675,7 @@
       resume_interval_max: 'backupridge-resume-interval-max',
       resumption_slice_seconds: 'backupridge-resumption-slice-seconds',
       file_batch_size: 'backupridge-file-batch-size',
+      backup_intensity: 'backupridge-backup-intensity',
       resume_max_attempts: 'backupridge-resume-max-attempts',
       db_chunk_size: 'backupridge-db-chunk-size',
       db_insert_buffer_kb: 'backupridge-db-insert-buffer',

@@ -12,6 +12,7 @@ namespace BackupRidge\Storage;
 
 use BackupRidge\Contracts\MultipartUploadInterface;
 use BackupRidge\Utils\BackupAbortedException;
+use BackupRidge\Utils\BackupThrottle;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Progress\StatusManager;
@@ -95,6 +96,9 @@ class ChunkedUploader {
 		$chunk_size  = $this->get_chunk_size( $settings, $provider );
 		$max_retries = (int) ( $settings['upload_max_retries'] ?? 3 );
 		$retry_delay = (int) ( $settings['upload_retry_delay'] ?? 5 );
+		// Cooperative throttle (#449/#589): a small pause after each uploaded chunk yields
+		// IO/CPU to live site traffic. 'unrestricted' (default) pauses 0.
+		$backup_intensity = (string) ( $settings['backup_intensity'] ?? 'unrestricted' );
 
 		// Step 1: Determine file size.
 		if ( ! \file_exists( $local_file ) ) {
@@ -218,6 +222,8 @@ class ChunkedUploader {
 
 			// Step 5f: Record activity.
 			$this->resumption->record_activity();
+
+			BackupThrottle::maybe_pause( $backup_intensity );
 		}
 
 		fclose( $handle );

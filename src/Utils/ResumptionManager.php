@@ -242,7 +242,8 @@ class ResumptionManager {
 	 * Fraction of the current phase's work still remaining (0.0–1.0), reported by
 	 * the phase via set_work_remaining_fraction() (#549). Slice-local; -1.0 means the
 	 * phase reported nothing this slice, which leaves the throughput guard idle
-	 * (database export, upload and finalize do not report).
+	 * (database export and upload do not report; the database-embed step of finalize
+	 * does, as of #579).
 	 *
 	 * @var float
 	 */
@@ -684,22 +685,44 @@ class ResumptionManager {
 			// the streak so a later cap-hit logs its "1st occurrence" line again (#522).
 			$this->at_limit_streak = 0;
 		} else {
-			++$this->at_limit_streak;
+			// #578: a slice that committed real, measurable work must not count toward
+			// the ceiling below, even while pinned at resume_max_attempts. The ceiling
+			// exists to catch a genuine livelock (#545: 460 consecutive slices at
+			// ~0.4 MB each), not a healthy job that is simply long — the field job
+			// behind this fix completed uploads, wp_content_other, wp_core and 10
+			// archive parts across exactly this state, and was killed while finishing.
+			// Reuses the throughput guard's own floors (#549) so "productive" means the
+			// same thing here as it does there. A slice the current phase never reports
+			// (database export, upload, or the finalize/embed step before #579) leaves
+			// slice_committed_files/bytes at zero and still counts toward the streak —
+			// the safe default when nothing proves the slice did anything.
+			$slice_was_productive = $this->slice_committed_files >= self::RATE_STALL_MIN_FILES_PER_SLICE
+				|| $this->slice_committed_bytes >= self::RATE_STALL_MIN_BYTES_PER_SLICE;
+
+			if ( $slice_was_productive ) {
+				$this->at_limit_streak = 0;
+			} else {
+				++$this->at_limit_streak;
+			}
+
 			// Hard ceiling (#549): the past-the-cap extension path (#258) must not be
 			// unbounded — the #545 field job sat here for 460+ consecutive slices.
 			// Raising resume_max_attempts resets the streak (branch above), so the
 			// error is genuinely actionable for sites that need longer.
 			$streak_max = (int) \apply_filters( 'backupridge_at_limit_streak_max', self::AT_LIMIT_STREAK_MAX );
 			if ( $streak_max > 0 && $this->at_limit_streak >= $streak_max ) {
+				$committed_mb_str = \sprintf( '%.2f', $this->slice_committed_bytes / 1048576 );
 				if ( null !== $this->job_logger ) {
 					( $this->job_logger )(
 						$job_id,
 						'error',
 						\sprintf(
-							/* translators: 1: consecutive segments at the resume-attempt limit, 2: the configured resume_max_attempts value. */
-							\__( 'Backup aborted: %1$d consecutive segments at the resume attempt limit (%2$d). If this site genuinely needs longer, increase the resume_max_attempts setting.', 'backupridge' ),
+							/* translators: 1: consecutive segments at the resume-attempt limit, 2: the configured resume_max_attempts value, 3: files committed in the last segment, 4: MB committed in the last segment. */
+							\__( 'Backup aborted: %1$d consecutive unproductive segments at the resume attempt limit (%2$d) -- last segment committed %3$d files / %4$s MB. If this site genuinely needs longer, increase the resume_max_attempts setting.', 'backupridge' ),
 							$this->at_limit_streak,
-							$this->max_attempts
+							$this->max_attempts,
+							$this->slice_committed_files,
+							$committed_mb_str
 						)
 					);
 				}
@@ -707,7 +730,7 @@ class ResumptionManager {
 				// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
 				throw new \RuntimeException(
 					\sprintf(
-						'Backup aborted: %1$d consecutive resumptions at resume_max_attempts (%2$d); increase the resume_max_attempts setting if this site needs longer.',
+						'Backup aborted: %1$d consecutive unproductive resumptions at resume_max_attempts (%2$d); increase the resume_max_attempts setting if this site needs longer.',
 						$this->at_limit_streak,
 						$this->max_attempts
 					)

@@ -46,6 +46,7 @@ class SupportBundle {
 		'resume_interval_max',
 		'resume_max_attempts',
 		'file_batch_size',
+		'backup_intensity',
 		'resumption_slice_seconds',
 		'overlap_detection_window',
 		'stale_job_threshold',

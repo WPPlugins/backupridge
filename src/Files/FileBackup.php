@@ -18,6 +18,7 @@ use BackupRidge\Archive\ArchiveManager;
 use BackupRidge\Contracts\ArchiveHandlerInterface;
 use BackupRidge\Files\ExclusionManager;
 use BackupRidge\Utils\ArchiveOperationEstimator;
+use BackupRidge\Utils\BackupThrottle;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Utils\MemoryManager;
@@ -326,15 +327,17 @@ class FileBackup {
 								size_format( $max_size_bytes, 2 )
 							)
 						);
-					} elseif ( ArchiveOperationEstimator::close_exceeds_fresh_slice_budget( $current_part_size, (float) $this->resumption->get_resume_interval() ) ) {
-						// Escape hatch (#545): the part is under the size threshold, yet its
-						// estimated close cannot fit even a whole fresh slice's usable budget
-						// (possible when the derived cap bottoms out at its floor on a very
-						// slow host). Reopening it for append would pay a full-part rewrite
-						// every slice while committing almost nothing — rotate to a new part
-						// instead, capping that cost at one final close. Nothing is buffered
-						// at this point (the part was just reopened), so the rotation's close
-						// is not recorded as a throughput sample.
+					} elseif ( ArchiveOperationEstimator::close_cost_exceeds_marginal_fraction( $current_part_size, (float) $this->resumption->get_resume_interval() ) ) {
+						// Marginal-throughput escape hatch (#580), a strictly earlier-firing
+						// sibling of the #545 fresh-slice-budget extreme below: the part is
+						// under the size threshold and its close could still technically fit a
+						// slice, but the close alone would already eat most of that slice's
+						// usable budget for comparatively little data gained — the field log's
+						// "10 slices, 21 minutes, 5.6 MB gained" pattern. Reopening for append
+						// would keep paying a near-full-slice rewrite every time; rotate to a
+						// new part instead, capping that cost at one final close. Nothing is
+						// buffered at this point (the part was just reopened), so the
+						// rotation's close is not recorded as a throughput sample.
 						$handler->rotate_part();
 						$checkpoints[ $archive_part_key ] = $handler->get_part_count();
 						$this->persist_checkpoints( $job_id, $checkpoints, true );
@@ -343,7 +346,7 @@ class FileBackup {
 							'info',
 							sprintf(
 								/* translators: %s: formatted current part size */
-								__( 'Closing the resumed archive part (%s) is estimated to exceed a full time slice at this host\'s measured speed; starting a new part.', 'backupridge' ),
+								__( 'Closing the resumed archive part (%s) would consume most of this slice\'s time budget for comparatively little data; starting a new part to keep throughput up.', 'backupridge' ),
 								size_format( $current_part_size, 2 )
 							)
 						);
@@ -468,6 +471,14 @@ class FileBackup {
 			];
 			$total_file_count             += count( $files );
 			$needs_manifest_save           = true;
+
+			// Scanning a component is forward progress -- it walks the filesystem and can
+			// itself consume most of a slice on a large component -- but nothing here
+			// called record_activity() before, so a slice that only scanned (handing off
+			// via should_resume() below before ever reaching the archive loop) looked
+			// identical to a stalled slice to detect_stall_or_abort(), producing a false
+			// "No forward progress" warning right after a genuine "Found N files" line (#581).
+			$this->resumption->record_activity();
 
 			// During scan only the total count is updated; processed stays 0 until files are actually processed.
 			$this->status->update_phase_progress( 0, $total_file_count );
@@ -863,8 +874,31 @@ class FileBackup {
 				// since-changed throughput estimate (#491).
 				$db_embed_part_size = (int) ( $checkpoints['db_embed_part_size'] ?? 0 );
 				if ( $db_embed_part_size <= 0 ) {
-					$db_embed_part_size                = ArchiveOperationEstimator::compute_embed_part_size( $this->resumption->get_remaining_seconds() );
+					$db_embed_part_size = ArchiveOperationEstimator::compute_embed_part_size( $this->resumption->get_remaining_seconds() );
+
+					// Rotate off whatever part the files phase left open before the embed
+					// starts writing to it. embed_database_chunk()'s end_batch() rewrites
+					// the *entire current part* on every chunk, so appending straight into
+					// a large files-phase part billed every chunk's close to that part's
+					// full size for the rest of the embed -- the #577 silent crawl. Skipped
+					// when the current part is already no bigger than a single embed chunk,
+					// since rotating then would only add a redundant close to the common
+					// case of a small or database-only job.
+					if ( $handler->get_current_part_disk_size() > $db_embed_part_size ) {
+						$handler->rotate_part();
+						$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					}
+
 					$checkpoints['db_embed_part_size'] = $db_embed_part_size;
+					$this->status->log(
+						$job_id,
+						'info',
+						sprintf(
+							/* translators: %s: formatted database size */
+							__( 'Finalizing archive: embedding database (%s)', 'backupridge' ),
+							size_format( $db_size, 2 )
+						)
+					);
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
 				}
 
@@ -917,6 +951,32 @@ class FileBackup {
 					$checkpoints['db_embed_part_index'] = $db_embed_part_index;
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
 					$this->resumption->record_activity();
+
+					// Arm the committed-throughput guard (#549) for the embed tail (#579):
+					// record_activity() alone only proves the slice did *something*, which is
+					// exactly what let a 2-4 MB/slice crawl (#577) look permanently healthy to
+					// the binary guard while the blunt at_limit_streak ceiling (#578) was the
+					// only thing left to (wrongly) kill it. Reporting bytes committed and the
+					// database's own remaining fraction lets detect_throughput_stall_or_abort()
+					// tell a genuinely crawling embed from a healthy one in the tail, the same
+					// way it already does for the file-batch loop.
+					$this->resumption->record_committed_progress( 0, $chunk_bytes );
+					$this->resumption->set_work_remaining_fraction( ( $db_size - $db_embed_offset ) / $db_size );
+
+					// Heartbeat for the finalize step (#577): without this, a slow embed
+					// produces no log output at all between "Finalizing archive" above and
+					// either the next resumption or the job's completion, indistinguishable
+					// from a stall.
+					$this->status->log(
+						$job_id,
+						'info',
+						sprintf(
+							/* translators: 1: bytes of the database embedded so far, 2: total database size */
+							__( 'Embedding database: %1$s / %2$s', 'backupridge' ),
+							size_format( $db_embed_offset, 2 ),
+							size_format( $db_size, 2 )
+						)
+					);
 
 					if ( $this->resumption->should_resume() ) {
 						$this->resumption->schedule_resumption( $job_id );
@@ -1167,6 +1227,10 @@ class FileBackup {
 		$settings     = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
 		$skip_ext_str = $settings['skip_compression_extensions'] ?? 'jpg,jpeg,png,gif,zip,rar,7z,tar,gz,bz2';
 		$skip_exts    = array_map( 'trim', explode( ',', strtolower( $skip_ext_str ) ) );
+		// Cooperative throttle (#449/#589): a small pause after each written file yields
+		// IO/CPU to live site traffic. 'unrestricted' (default) pauses 0 -- no behavior
+		// change unless the user (or the io_constrained preset) opts into pacing.
+		$backup_intensity = (string) ( $settings['backup_intensity'] ?? 'unrestricted' );
 
 		$time_check_interval = (int) apply_filters( 'backupridge_file_batch_interval', 50 );
 		$time_check_interval = max( 1, min( 500, $time_check_interval ) );
@@ -1207,6 +1271,7 @@ class FileBackup {
 				// check reads this, every voluntary hand-off has durably flushed and
 				// checkpointed the file (#470/#545).
 				$this->resumption->record_committed_progress( 1, (int) $file_info['size'] );
+				BackupThrottle::maybe_pause( $backup_intensity );
 			} else {
 				++$skipped;
 				$this->resumption->record_committed_progress( 1, 0 );
@@ -1417,10 +1482,18 @@ class FileBackup {
 		$part_temp_path = $temp_dir . '/' . $base_name . '_database.sql.part' . $part_suffix . '.tmp';
 		\file_put_contents( $part_temp_path, $chunk );
 
+		// Basis is the rewrite cost end_batch() actually pays: the part's pre-close
+		// on-disk size plus what this chunk commits, not the chunk alone. end_batch()
+		// rewrites the whole current part regardless of how little was just added, so
+		// billing only the chunk's bytes against its duration understated the true
+		// per-MB cost by up to two orders of magnitude once a part grew large -- the
+		// #577 misattribution that collapsed compute_embed_part_size() to its floor.
+		$basis_bytes = $handler->get_current_part_disk_size() + \strlen( $chunk );
+
 		$embed_started = \microtime( true );
 		$written       = $handler->add_file( $part_temp_path, $part_name, true );
 		$handler->end_batch();
-		ArchiveOperationEstimator::record_embed_duration( \strlen( $chunk ), \microtime( true ) - $embed_started );
+		ArchiveOperationEstimator::record_embed_duration( $basis_bytes, \microtime( true ) - $embed_started );
 
 		if ( \file_exists( $part_temp_path ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Scratch part file cleanup.

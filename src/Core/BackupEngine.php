@@ -1113,7 +1113,24 @@ class BackupEngine {
 		$base_name   = $this->get_backup_name( $job );
 		$output_file = $temp_dir . '/' . $base_name . '_database.sql';
 
-		$this->status->log( $job['id'], 'info', 'Starting database export...' );
+		// The export itself has no partial-progress checkpoint, so a request that
+		// re-enters this phase after a prior attempt was killed mid-export (a
+		// resumption) restarts the whole dump from byte 0 -- identically to a genuinely
+		// fresh start. Before this, both logged the same "Starting database export..."
+		// line, so a log reader could not tell "first attempt" from "an earlier attempt
+		// was killed and this one is starting over" (#581).
+		$resumption_count = (int) ( $job['resumption_count'] ?? 0 );
+		$this->status->log(
+			$job['id'],
+			'info',
+			$resumption_count > 0
+				? sprintf(
+					/* translators: %d: resumption number. */
+					__( 'Starting database export (restarting from the beginning after resumption #%d; the export does not resume incrementally)...', 'backupridge' ),
+					$resumption_count
+				)
+				: __( 'Starting database export...', 'backupridge' )
+		);
 		$abort_check = function () use ( $job ): bool {
 			return $this->lock->is_abort_requested( $job['id'] );
 		};

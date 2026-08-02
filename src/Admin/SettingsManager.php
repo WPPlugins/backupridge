@@ -109,6 +109,10 @@ class SettingsManager {
 			'resume_interval_max'     => 900,
 			'resume_max_attempts'     => 50,
 			'file_batch_size'         => 200,
+			// Inter-operation pacing between file writes and upload chunks (#449/#589):
+			// 'unrestricted' (no pause), 'light', 'moderate', 'aggressive'. Yields IO/CPU to
+			// live site traffic during a backup; see Utils\BackupThrottle.
+			'backup_intensity'        => 'unrestricted',
 			// Max seconds per request before hand-off (self-call); keeps each request under host limit.
 			'resumption_slice_seconds' => 45,
 
@@ -705,6 +709,7 @@ class SettingsManager {
 			'db_chunk_size'            => $defaults['db_chunk_size'],
 			'db_insert_buffer_kb'      => $defaults['db_insert_buffer_kb'],
 			'file_batch_size'          => $defaults['file_batch_size'],
+			'backup_intensity'         => $defaults['backup_intensity'],
 			'resumption_slice_seconds' => $defaults['resumption_slice_seconds'],
 			'resume_interval_initial'  => $defaults['resume_interval_initial'],
 			'resume_interval_min'      => $defaults['resume_interval_min'],
@@ -723,6 +728,7 @@ class SettingsManager {
 					'db_chunk_size'            => 5000,
 					'db_insert_buffer_kb'      => 32,
 					'file_batch_size'          => 100,
+					'backup_intensity'         => 'unrestricted',
 					'resumption_slice_seconds' => 90,
 					'resume_interval_initial'  => 90,
 					'resume_interval_min'      => 60,
@@ -740,6 +746,7 @@ class SettingsManager {
 					'db_chunk_size'            => 2000,
 					'db_insert_buffer_kb'      => 16,
 					'file_batch_size'          => 150,
+					'backup_intensity'         => 'unrestricted',
 					'resumption_slice_seconds' => 180,
 					'resume_interval_initial'  => 180,
 					'resume_interval_min'      => 180,
@@ -757,6 +764,8 @@ class SettingsManager {
 					'db_chunk_size'            => 2000,
 					'db_insert_buffer_kb'      => 16,
 					'file_batch_size'          => 250,
+					// More pacing by default on measured/selected IO-constrained hosts (#449/#589).
+					'backup_intensity'         => 'moderate',
 					'resumption_slice_seconds' => 240,
 					'resume_interval_initial'  => 240,
 					'resume_interval_min'      => 240,
@@ -774,6 +783,7 @@ class SettingsManager {
 					'db_chunk_size'            => $defaults['db_chunk_size'],
 					'db_insert_buffer_kb'      => $defaults['db_insert_buffer_kb'],
 					'file_batch_size'          => $defaults['file_batch_size'],
+					'backup_intensity'         => $defaults['backup_intensity'],
 					'resumption_slice_seconds' => 90,
 					'resume_interval_initial'  => 180,
 					'resume_interval_min'      => 120,
@@ -796,6 +806,7 @@ class SettingsManager {
 					'db_chunk_size'            => 25000,
 					'db_insert_buffer_kb'      => 128,
 					'file_batch_size'          => 500,
+					'backup_intensity'         => 'unrestricted',
 					'resumption_slice_seconds' => 0,
 					'resume_interval_initial'  => 120,
 					'resume_interval_min'      => 60,
@@ -1215,6 +1226,15 @@ class SettingsManager {
 		// Validate file_batch_size (1-100000).
 		if ( isset( $validated['file_batch_size'] ) ) {
 			$validated['file_batch_size'] = min( 100000, max( 1, (int) $validated['file_batch_size'] ) );
+		}
+
+		// Validate backup_intensity (#449/#589): unknown values fall back to unrestricted
+		// (no pacing) rather than erroring, since a stale/unrecognized value must never
+		// silently throttle a backup.
+		if ( isset( $input['backup_intensity'] ) ) {
+			$valid_intensities             = [ 'unrestricted', 'light', 'moderate', 'aggressive' ];
+			$intensity                     = \sanitize_text_field( (string) $input['backup_intensity'] );
+			$validated['backup_intensity'] = \in_array( $intensity, $valid_intensities, true ) ? $intensity : 'unrestricted';
 		}
 
 		// Validate max_concurrent_backups (1-3).
