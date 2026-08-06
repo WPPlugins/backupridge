@@ -1883,12 +1883,18 @@
       const titleEsc = domEscapeAttr(nameRaw);
       const note = job.note ? '<div class="backupridge-backup-note">' + domEscapeHtml(job.note) + '</div>' : '';
       var failureNote = '';
-      if (job.upload_failures && typeof job.upload_failures === 'object' && Object.keys(job.upload_failures).length > 0) {
+      var hasUploadFailures = !!(job.upload_failures && typeof job.upload_failures === 'object' && Object.keys(job.upload_failures).length > 0);
+      if (hasUploadFailures) {
         var failLines = Object.keys(job.upload_failures).map(function(pid) {
           return domEscapeHtml(pid) + ': ' + domEscapeHtml(job.upload_failures[pid]);
         });
         failureNote = '<div class="backupridge-backup-note backupridge-backup-note--warning">' + domEscapeHtml(t('upload_partial_failure', 'Upload failures:')) + ' ' + failLines.join('; ') + '</div>';
       }
+      // The retry pushes the parts that are already on disk, so it is only offered while they
+      // are still there and the job is in a state the server will accept (#600).
+      var canRetryOffsite = hasUploadFailures &&
+        job.archive_count > 0 &&
+        (job.status === 'complete_with_warnings' || job.status === 'failed');
 
       const compLabels = {
         database: t('backupComponentDatabase', 'Database'),
@@ -1950,14 +1956,26 @@
         }
         // Restore button (complete backups with archives only)
         actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-restore" data-action="restore" aria-label="' + t('restore', 'Restore') + '" title="' + t('restore', 'Restore') + '"><span class="dashicons dashicons-update"></span></button>';
+        if (backupridgeAdmin.commerce && backupridgeAdmin.commerce.features && backupridgeAdmin.commerce.features.verification) {
+          actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-verify" data-action="verify" aria-label="' + t('verifyBackup', 'Verify backup') + '" title="' + t('verifyBackup', 'Verify backup') + '"><span class="dashicons dashicons-shield"></span></button>';
+        }
       }
-      
-      // Continue and Retry (failed/aborted)
-      if (job.status === 'failed' || job.status === 'aborted') {
+
+      // Retry (failed/aborted). Continue resumes the same job from its checkpoint, which only a
+      // failed job still has: stopping a backup is terminal and clears its working files (#637).
+      if (job.status === 'failed') {
         actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-continue" data-action="continue" aria-label="' + t('continue', 'Continue') + '" title="' + t('continueCheckpoint', 'Continue from checkpoint') + '"><span class="dashicons dashicons-controls-play"></span></button>';
+      }
+      if (job.status === 'failed' || job.status === 'aborted') {
         actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-retry" data-action="retry" aria-label="' + t('retry', 'Retry') + '" title="' + t('retryNewBackup', 'Retry (new backup)') + '"><span class="dashicons dashicons-update"></span></button>';
       }
-      
+
+      // Retry offsite upload (#600): the parts are still on disk and only the transfer failed,
+      // so offer a second attempt at the destination rather than a whole new backup.
+      if (canRetryOffsite) {
+        actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-retry-upload" data-action="retry-upload" aria-label="' + t('retryOffsiteUpload', 'Retry offsite upload') + '" title="' + t('retryOffsiteUpload', 'Retry offsite upload') + '"><span class="dashicons dashicons-cloud-upload"></span></button>';
+      }
+
       // Stop (running) or Cancel (queued) button
       if (job.status === 'running') {
         actionsHtml += '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-action-stop" data-action="stop" aria-label="' + t('cancel', 'Cancel') + '" title="' + t('cancel', 'Cancel') + '"><span class="dashicons dashicons-no"></span></button>';
@@ -2047,14 +2065,26 @@
         html += '<button type="button" class="backupridge-dropdown__item backupridge-action-download" data-action="download" aria-label="' + t('download', 'Download') + '"><span class="dashicons dashicons-download"></span> ' + t('download', 'Download') + '</button>';
       }
       html += '<button type="button" class="backupridge-dropdown__item backupridge-action-restore" data-action="restore" aria-label="' + t('restore', 'Restore') + '"><span class="dashicons dashicons-update"></span> ' + t('restore', 'Restore') + '</button>';
+      if (backupridgeAdmin.commerce && backupridgeAdmin.commerce.features && backupridgeAdmin.commerce.features.verification) {
+        html += '<button type="button" class="backupridge-dropdown__item backupridge-action-verify" data-action="verify" aria-label="' + t('verifyBackup', 'Verify backup') + '"><span class="dashicons dashicons-shield"></span> ' + t('verify', 'Verify') + '</button>';
+      }
     }
-    
-    // Continue and Retry (if failed/aborted)
-    if (job.status === 'failed' || job.status === 'aborted') {
+
+    // Retry (if failed/aborted); Continue only for failed, on the same reasoning as the
+    // desktop buttons (#637).
+    if (job.status === 'failed') {
       html += '<button type="button" class="backupridge-dropdown__item backupridge-action-continue" data-action="continue" aria-label="' + t('continue', 'Continue') + '"><span class="dashicons dashicons-controls-play"></span> ' + t('continue', 'Continue') + '</button>';
+    }
+    if (job.status === 'failed' || job.status === 'aborted') {
       html += '<button type="button" class="backupridge-dropdown__item backupridge-action-retry" data-action="retry" aria-label="' + t('retry', 'Retry') + '"><span class="dashicons dashicons-update"></span> ' + t('retryNewBackup', 'Retry (new backup)') + '</button>';
     }
-    
+
+    // Retry offsite upload (#600), on the same conditions as the desktop button.
+    if (job.upload_failures && typeof job.upload_failures === 'object' && Object.keys(job.upload_failures).length > 0 &&
+        job.archive_count > 0 && (job.status === 'complete_with_warnings' || job.status === 'failed')) {
+      html += '<button type="button" class="backupridge-dropdown__item backupridge-action-retry-upload" data-action="retry-upload" aria-label="' + t('retryOffsiteUpload', 'Retry offsite upload') + '"><span class="dashicons dashicons-cloud-upload"></span> ' + t('retryOffsiteUpload', 'Retry offsite upload') + '</button>';
+    }
+
     // Stop (if running) or Cancel (if queued)
     if (job.status === 'running') {
       html += '<button type="button" class="backupridge-dropdown__item backupridge-action-stop" data-action="stop" aria-label="' + t('stop', 'Stop') + '"><span class="dashicons dashicons-controls-pause"></span> ' + t('stop', 'Stop') + '</button>';
@@ -2177,6 +2207,14 @@
           dropdown.classList.remove('is-open');
         }
         return;
+      } else if (action === 'retry-upload' && row && row.dataset.jobId) {
+        backupridgeAdmin.Dashboard.handleRetryOffsiteUpload(row.dataset.jobId, dropdownItem);
+        const dropdown = dropdownItem.closest('.backupridge-dropdown');
+        if (dropdown) {
+          backupridgeAdmin.Dashboard.clearHistoryDropdownPosition(dropdown);
+          dropdown.classList.remove('is-open');
+        }
+        return;
       } else if (action === 'download-part' && row && row.dataset.jobId) {
         const jobId = row.dataset.jobId;
         const part = parseInt(dropdownItem.dataset.part || '0', 10);
@@ -2189,14 +2227,23 @@
         }
         return;
       }
+
+      // Any other dropdown item (view-log, continue, retry, stop, pin/unpin, delete)
+      // has no special-case handling here: close the dropdown and fall through to
+      // the shared button[data-action] dispatch below instead of a second table.
+      const dropdown = dropdownItem.closest('.backupridge-dropdown');
+      if (dropdown) {
+        backupridgeAdmin.Dashboard.clearHistoryDropdownPosition(dropdown);
+        dropdown.classList.remove('is-open');
+      }
     }
 
     // Check if clicked on dropdown trigger (handle clicks on button or icon inside)
-    const clickedDropdown = e.target.closest('.backupridge-dropdown');
+    const clickedDropdown = !dropdownItem && e.target.closest('.backupridge-dropdown');
     if (clickedDropdown) {
       const dropdownTrigger = e.target.closest('.backupridge-dropdown__trigger');
       const dropdownMenu = e.target.closest('.backupridge-dropdown__menu');
-      
+
       // If clicking the trigger button, toggle dropdown
       if (dropdownTrigger) {
         const isOpening = !clickedDropdown.classList.contains('is-open');
@@ -2208,19 +2255,19 @@
         }
         return;
       }
-      
+
       // If clicking inside the menu but not on an item, do nothing (let menu stay open)
       if (dropdownMenu) {
         return;
       }
     }
 
-    // Check for regular action buttons
-    const btn = e.target.closest('button[data-action]');
+    // Check for regular action buttons (also handles dropdown items falling through above)
+    const btn = dropdownItem || e.target.closest('button[data-action]');
     if (!btn) {
       return;
     }
-    
+
     const row = btn.closest('tr');
     if (!row || !row.dataset.jobId) return;
 
@@ -2275,6 +2322,8 @@
           if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', res.data && res.data.message || t('retry_failed', 'Retry failed'));
         }
       }, { timeout: 120000 });
+    } else if (action === 'retry-upload') {
+      backupridgeAdmin.Dashboard.handleRetryOffsiteUpload(jobId, btn);
     } else if (action === 'stop') {
       btn.disabled = true;
       backupridgeAdmin.Core.ajax('backupridge_stop_backup', { job_id: jobId }, function(res) {
@@ -2288,7 +2337,81 @@
       });
     } else if (action === 'download') {
       backupridgeAdmin.Dashboard.downloadBackupPart(jobId, 0);
+    } else if (action === 'verify') {
+      backupridgeAdmin.Dashboard.handleVerifyBackup(jobId, btn);
     }
+  };
+
+  /**
+   * Push an existing backup to the destinations whose upload failed (#600).
+   *
+   * The server re-enters the job's upload phase rather than transferring inline, so this
+   * returns as soon as the job is running again and the normal progress panel takes over.
+   *
+   * @param {string} jobId Job ID.
+   * @param {Element} [btn] Triggering button (disabled while the request is in flight).
+   */
+  backupridgeAdmin.Dashboard.handleRetryOffsiteUpload = function(jobId, btn) {
+    if (btn) { btn.disabled = true; }
+    backupridgeAdmin.Core.ajax('backupridge_retry_offsite_upload', { job_id: jobId }, function(res) {
+      if (res.success && res.data && res.data.job_id) {
+        backupridgeAdmin.State.currentJobId = res.data.job_id;
+        if (res.data.status === 'queued') {
+          backupridgeAdmin.Dashboard.loadBackupList(backupridgeAdmin.Dashboard.pagination.page);
+          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('info', toastQueuedMessage(res.data.queue_position));
+        } else {
+          backupridgeAdmin.Dashboard.hideBackupForm();
+          backupridgeAdmin.Dashboard.showActiveBackupPanel();
+          backupridgeAdmin.Dashboard.setStartingState();
+          backupridgeAdmin.Dashboard.startPolling();
+          if (backupridgeAdmin.Toast) {
+            backupridgeAdmin.Toast.show('info', (res.data && res.data.message) || t('retryOffsiteUploadStarted', 'Offsite upload restarted'));
+          }
+        }
+      } else {
+        if (btn) { btn.disabled = false; }
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('error', (res.data && res.data.message) || t('retryOffsiteUploadFailed', 'Could not restart the offsite upload.'));
+        }
+      }
+    }, { timeout: 120000 });
+  };
+
+  /**
+   * Verify a completed backup's archive checksums against the checksums stored at finalize time
+   * timeout than most row actions.
+   *
+   * A partial result (some archive parts covered, some not) is reported the same way as a
+   * mismatch -- as a failure, not a pass -- so `res.data.ok` is the only thing that decides the
+   * toast type; `complete` and `unverified` are surfaced for detail but never override it (#624,
+   * #647).
+   *
+   * @param {string} jobId Job ID.
+   * @param {Element} [btn] Triggering button (disabled while the request is in flight).
+   */
+  backupridgeAdmin.Dashboard.handleVerifyBackup = function(jobId, btn) {
+    if (btn) { btn.disabled = true; }
+    if (backupridgeAdmin.Toast) {
+      backupridgeAdmin.Toast.show('info', t('verifying', 'Verifying…'), 3000);
+    }
+    backupridgeAdmin.Core.ajax('backupridge_verify_backup', { job_id: jobId }, function(res) {
+      if (btn) { btn.disabled = false; }
+      if (res.success && res.data) {
+        if (res.data.ok) {
+          if (backupridgeAdmin.Toast) {
+            backupridgeAdmin.Toast.show('success', t('verifySuccess', 'Backup verified: archive parts intact.'));
+          }
+        } else {
+          var errors = Array.isArray(res.data.errors) ? res.data.errors : [];
+          var detail = errors.length > 0 ? errors.join(' | ') : t('verifyRequestFailed', 'Could not verify this backup.');
+          if (backupridgeAdmin.Toast) {
+            backupridgeAdmin.Toast.show('error', detail, 0);
+          }
+        }
+      } else if (backupridgeAdmin.Toast) {
+        backupridgeAdmin.Toast.show('error', (res.data && res.data.message) || t('verifyRequestFailed', 'Could not verify this backup.'));
+      }
+    }, { timeout: 120000 });
   };
 
   /**
@@ -3720,6 +3843,27 @@
   };
 
   /**
+   * Build the completion message for a backup that finished with upload failures (#597),
+   * naming the destinations that did not receive the archive.
+   *
+   * @param {Object|undefined} uploadFailures Map of provider id => error message.
+   * @return {string}
+   */
+  backupridgeAdmin.Dashboard.formatUploadFailureNotice = function(uploadFailures) {
+    var base = t('backup_complete_warnings_notice', 'Backup completed, but not every destination received it. Check the job log before relying on this backup.');
+    if (!uploadFailures || typeof uploadFailures !== 'object') {
+      return base;
+    }
+    var names = Object.keys(uploadFailures);
+    if (names.length === 0) {
+      return base;
+    }
+    // Keys are already destination labels resolved server-side, not raw provider ids.
+    var failedLabel = t('backup_complete_warnings_failed_prefix', 'Failed destinations:');
+    return base + ' ' + failedLabel + ' ' + names.join(', ') + '.';
+  };
+
+  /**
    * Handle backup completion
    */
   backupridgeAdmin.Dashboard.handleBackupComplete = function(status) {
@@ -3810,9 +3954,20 @@
       });
     }
 
+    // A job whose upload failed for at least one destination is still a success (the
+    // archive exists), but must not be reported as a clean one — the copy the user
+    // relies on may never have left the server (#597).
+    const hasWarnings = isSuccess && status.status === 'complete_with_warnings';
+
     // Update card title for prominent confirmation (not just toast)
     if (cardTitle) {
-      cardTitle.textContent = isSuccess ? t('backup_complete_title', 'Backup Complete') : t('backup_failed_title', 'Backup Failed');
+      if (!isSuccess) {
+        cardTitle.textContent = t('backup_failed_title', 'Backup Failed');
+      } else if (hasWarnings) {
+        cardTitle.textContent = t('backup_complete_warnings_title', 'Backup Complete with Warnings');
+      } else {
+        cardTitle.textContent = t('backup_complete_title', 'Backup Complete');
+      }
       cardTitle.classList.remove('backupridge-card__title--error');
       if (!isSuccess) {
         cardTitle.classList.add('backupridge-card__title--error');
@@ -3823,10 +3978,15 @@
     const noticeContainer = document.getElementById('backupridge-completion-notice');
     if (noticeContainer) {
       if (isSuccess) {
-        noticeContainer.className = 'backupridge-notice backupridge-notice--success is-visible';
+        noticeContainer.className = hasWarnings
+          ? 'backupridge-notice backupridge-notice--warning is-visible'
+          : 'backupridge-notice backupridge-notice--success is-visible';
         noticeContainer.setAttribute('role', 'alert');
-        const msg = 'Backup completed successfully. You can dismiss this panel or check Backup History below.';
-        noticeContainer.innerHTML = '<span class="backupridge-notice__icon dashicons dashicons-yes-alt" aria-hidden="true"></span><p class="backupridge-notice__message"></p>';
+        const msg = hasWarnings
+          ? backupridgeAdmin.Dashboard.formatUploadFailureNotice(status.upload_failures)
+          : 'Backup completed successfully. You can dismiss this panel or check Backup History below.';
+        const icon = hasWarnings ? 'dashicons-warning' : 'dashicons-yes-alt';
+        noticeContainer.innerHTML = '<span class="backupridge-notice__icon dashicons ' + icon + '" aria-hidden="true"></span><p class="backupridge-notice__message"></p>';
         noticeContainer.querySelector('.backupridge-notice__message').textContent = msg;
         noticeContainer.style.display = 'flex';
       } else {
@@ -3841,6 +4001,12 @@
     if (!isSuccess) {
       if (failedAlert) {
         failedAlert.style.display = 'block';
+      }
+      // A stopped backup lands here too, but it cannot be continued — the server refuses the
+      // resume and its working files are already gone, so only Retry applies (#637).
+      const alertContinueBtn = document.getElementById('backupridge-continue-backup-btn');
+      if (alertContinueBtn) {
+        alertContinueBtn.style.display = status.status === 'aborted' ? 'none' : '';
       }
       if (failedMessage) {
         failedMessage.textContent = status.error_message || 'Unknown error occurred during backup.';
@@ -3927,10 +4093,19 @@
 
     // Show toast as well (longer duration for completion)
     if (backupridgeAdmin.Toast) {
-      const message = isSuccess
-        ? 'Backup completed successfully'
-        : 'Backup failed: ' + (status.error_message || 'Unknown error');
-      backupridgeAdmin.Toast.show(isSuccess ? 'success' : 'error', message, 10000);
+      let message;
+      let tone;
+      if (!isSuccess) {
+        message = 'Backup failed: ' + (status.error_message || 'Unknown error');
+        tone = 'error';
+      } else if (hasWarnings) {
+        message = backupridgeAdmin.Dashboard.formatUploadFailureNotice(status.upload_failures);
+        tone = 'warning';
+      } else {
+        message = 'Backup completed successfully';
+        tone = 'success';
+      }
+      backupridgeAdmin.Toast.show(tone, message, 10000);
     }
 
     // Refresh backup history table so the row shows completed/failed status without manual refresh.

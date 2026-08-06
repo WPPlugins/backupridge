@@ -66,7 +66,7 @@ class ShutdownHandler {
 			$job           = $task_manager->get_job( $job_id );
 			$current_phase = is_array( $job ) ? (string) ( $job['current_phase'] ?? '' ) : '';
 			$message       = 'upload' === $current_phase
-				? \__( 'Backup ran out of memory during upload. Try reducing the maximum archive size (Settings → Archive) so each part fits within the PHP memory limit.', 'backupridge' )
+				? \__( 'Backup ran out of memory during upload. Try reducing the maximum archive size (Settings > Archive) so each part fits within the PHP memory limit.', 'backupridge' )
 				: \__( 'Backup ran out of memory. Try reducing the file batch size in Settings (Resumption & Reliability) or excluding large files.', 'backupridge' );
 			$task_manager->transition_status( $job_id, 'failed', $message );
 			$lock->clear_abort_flag( $job_id );

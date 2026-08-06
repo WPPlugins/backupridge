@@ -29,6 +29,29 @@ class ArchiveOperationEstimator {
 	private const CLOSE_OPTION_KEY = 'backupridge_archive_close_throughput';
 
 	/**
+	 * Option key for the count of accepted close-duration samples ever recorded on
+	 * this host, used by has_stable_close_estimate() to gate a mid-job cap recompute
+	 * (#665). Deliberately host-lifetime, not per-job: a host that already has a
+	 * stable estimate from prior jobs should not need to re-earn it, and a fresh host
+	 * that crosses the threshold partway through its first job is exactly the case
+	 * this exists to catch.
+	 *
+	 * @var string
+	 */
+	private const CLOSE_SAMPLE_COUNT_OPTION_KEY = 'backupridge_archive_close_sample_count';
+
+	/**
+	 * Number of accepted close samples after which the learned rate is trusted enough
+	 * to act on mid-job rather than only at the start of the next job. Chosen from
+	 * field logs: two-decimal stability in the blended rate by sample ~20, reached
+	 * within the first ~2 minutes of a 4.5-hour run via the many small early closes
+	 * (#665).
+	 *
+	 * @var int
+	 */
+	private const MID_JOB_STABILITY_SAMPLE_COUNT = 20;
+
+	/**
 	 * Option key for the learned database-embed throughput (seconds per MB).
 	 *
 	 * Tracked separately from close throughput: a database embed spans add_file()
@@ -75,6 +98,68 @@ class ArchiveOperationEstimator {
 	 * @var int
 	 */
 	private const MIN_PART_CAP_BYTES = 25 * 1024 * 1024;
+
+	/**
+	 * Option key for the per-part upload time regression (#689): running least-squares
+	 * sums for fitting per-part upload wall time W against part size S (in MB), whose
+	 * intercept is the per-part *fixed* overhead c_p — multipart init/finalize,
+	 * per-file HTTP round-trips, finalize verification — the quantity that actually
+	 * trades off against close work when choosing a part size (see
+	 * throughput_target_bytes()). Stored as an array of exponentially-forgotten sums
+	 * plus a raw sample counter and the raw min/max sample size for the spread gate.
+	 *
+	 * @var string
+	 */
+	private const PART_UPLOAD_FIT_OPTION_KEY = 'backupridge_part_upload_fit';
+
+	/**
+	 * Option key for the learned average flush increment B (bytes buffered per close),
+	 * the third measured input to the #689 part-size objective. Closes happen per
+	 * flush increment, so a part of size P sees ~P/B closes; B is what makes total
+	 * close work ≈ k·T·P/(2B) comparable against the per-part fixed cost c_p·T/P.
+	 *
+	 * @var string
+	 */
+	private const FLUSH_INCREMENT_OPTION_KEY = 'backupridge_archive_flush_increment';
+
+	/**
+	 * Minimum accepted per-part upload samples before the fitted intercept is trusted
+	 * as a real per-part overhead rather than noise (#689). Evidence-gated on the same
+	 * principle as has_measured_close_throughput(): until then the throughput
+	 * objective keeps today's floor-collapse behavior.
+	 *
+	 * @var int
+	 */
+	private const PART_OVERHEAD_MIN_SAMPLES = 5;
+
+	/**
+	 * Minimum ratio between the largest and smallest part size seen by the upload fit
+	 * before its intercept is trusted (#689). An intercept extrapolated from
+	 * near-identical part sizes is numerically unstable — the regression cannot
+	 * separate fixed cost from byte-proportional cost without size spread.
+	 *
+	 * @var float
+	 */
+	private const PART_OVERHEAD_MIN_SIZE_SPREAD = 1.5;
+
+	/**
+	 * Exponential forgetting factor applied to the upload-fit sums before each new
+	 * sample, so the fit tracks current host/destination conditions instead of
+	 * averaging over its whole lifetime (the sums would otherwise grow unboundedly
+	 *
+	 * @var float
+	 */
+	private const PART_OVERHEAD_DECAY = 0.98;
+
+	/**
+	 * Sanity ceiling for the fitted per-part fixed overhead, seconds. Same containment
+	 * role as MAX_SECONDS_PER_MB: a mis-attributed slow sample (e.g. a part whose
+	 * upload spanned a stall) must not persist an overhead that would push the derived
+	 * part size to absurd values.
+	 *
+	 * @var float
+	 */
+	private const MAX_PART_OVERHEAD_SECONDS = 120.0;
 
 	/**
 	 * Fraction of a slice's *usable* time budget (see usable_fresh_slice_seconds())
@@ -178,6 +263,27 @@ class ArchiveOperationEstimator {
 	}
 
 	/**
+	 * Number of accepted close-duration samples ever recorded on this host.
+	 *
+	 * @since 1.0.0
+	 * @return int Sample count.
+	 */
+	public static function get_close_sample_count(): int {
+		return (int) \get_option( self::CLOSE_SAMPLE_COUNT_OPTION_KEY, 0 );
+	}
+
+	/**
+	 * Whether enough close samples have been recorded for the learned rate to be
+	 * trusted mid-job, not just at the start of the next job (#665).
+	 *
+	 * @since 1.0.0
+	 * @return bool True once MID_JOB_STABILITY_SAMPLE_COUNT samples have been recorded.
+	 */
+	public static function has_stable_close_estimate(): bool {
+		return self::get_close_sample_count() >= self::MID_JOB_STABILITY_SAMPLE_COUNT;
+	}
+
+	/**
 	 * Get the learned seconds-per-MB for a database embed (add_file + end_batch).
 	 *
 	 * @since 1.0.0
@@ -208,13 +314,10 @@ class ArchiveOperationEstimator {
 	 * (SplittingTrait::end_batch()) within a safe fraction of the current slice's
 	 * time budget, given this host's measured close throughput (#518).
 	 *
-	 * A full-part rewrite's cost is ≈f(part_disk_size) (#517), so a static
-	 * user-configured max part size has no way to account for a slow host or a short
-	 * kill window: a part that fits the byte ceiling can still take longer to close
-	 * than a slice allows. This derives a dynamic ceiling from measured throughput
-	 * and the slice's own budget instead, and returns whichever ceiling (the user's
-	 * or the derived one) is tighter. Callers recompute this once per slice, so a
-	 * kill window that shrinks mid-job (#402) tightens the cap along with it.
+	 * This answers "can one close ever fit inside a fresh slice's usable budget?" —
+	 * a safety question. It is the tighter of two independent objectives combined by
+	 * compute_max_part_bytes(); see that method for the throughput objective it is
+	 * paired with (#664).
 	 *
 	 * The derivation budgets against the slice's *usable* time — the budget minus
 	 * the per-slice startup overhead and the safety margin the remaining-time gate
@@ -225,26 +328,219 @@ class ArchiveOperationEstimator {
 	 * @since 1.0.0
 	 *
 	 * @param float $slice_budget_seconds Current slice's time budget in seconds.
+	 * @return int Safety-derived part-size ceiling in bytes, or 0 when no meaningful
+	 *             budget exists to derive one from.
+	 */
+	public static function compute_safety_cap_bytes( float $slice_budget_seconds ): int {
+		$seconds_per_mb = self::get_close_seconds_per_mb();
+		if ( $slice_budget_seconds <= 0.0 || $seconds_per_mb <= 0.0 ) {
+			return 0;
+		}
+
+		$usable_seconds = self::usable_fresh_slice_seconds( $slice_budget_seconds ) * self::PART_CAP_BUDGET_FRACTION;
+		$cap_bytes      = (int) ( ( $usable_seconds / $seconds_per_mb ) * 1024 * 1024 );
+		return max( self::MIN_PART_CAP_BYTES, $cap_bytes );
+	}
+
+	/**
+	 * Compute the part-size ceiling that minimises total close work for the job,
+	 * while still respecting the safety ceiling above (#664, #689).
+	 *
+	 * A full-part rewrite's cost is ≈f(part_disk_size) (#517): closing a part that
+	 * has grown to size P by appending in increments of B costs ≈k·P²/(2B) summed
+	 * over that part's life, so across T/P parts total close work ≈k·T·P/(2B) —
+	 * strictly *increasing* in P. What trades off against it is the *per-part* fixed
+	 * cost c_p (multipart init/finalize, per-part HTTP round-trips, finalize
+	 * verification), which scales with part count: c_p·T/P, strictly *decreasing*
+	 * in P. Minimising the sum gives the closed-form optimum P* = √(2·B·c_p/k)
+	 * (#689) — larger parts on fast disks (small k), collapsing toward the floor on
+	 * slow ones. Until c_p has real samples (see record_part_upload_duration()) the
+	 * objective keeps #664's interim behavior: smaller is always better under the
+	 * no-fixed-cost model, so it targets MIN_PART_CAP_BYTES, the smallest part size
+	 * the plugin allows. The #692 field-scale sweep confirmed that floor empirically
+	 * for local destinations, where c_p ≈ 0.
+	 *
+	 * This is gated on having a *real* recorded close-duration sample
+	 * (has_measured_close_throughput()), not the conservative uncalibrated default:
+	 * the objective exists to let measured evidence override a stale setting (the
+	 * same principle SettingsManager::calculate_effective_window() already applies
+	 * to the kill window), and an untimed host has no such evidence yet — it keeps
+	 * running on the safety cap alone, as before.
+	 *
+	 * Unlike compute_safety_cap_bytes(), the result here is allowed to sit below
+	 * $user_max_bytes: a user's configured max is honoured only when it is already
+	 * tighter than what measured throughput recommends. Callers must not persist
+	 * this value back into settings — it is an effective override, not a new
+	 * default; disclose it instead (#668).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $slice_budget_seconds Current slice's time budget in seconds.
 	 * @param int   $user_max_bytes       User-configured max part size in bytes; 0 means the
 	 *                                    user requested no size-based ceiling, in which case
 	 *                                    the derived cap alone applies.
 	 * @return int Effective part-size ceiling in bytes.
 	 */
 	public static function compute_max_part_bytes( float $slice_budget_seconds, int $user_max_bytes ): int {
-		$seconds_per_mb = self::get_close_seconds_per_mb();
-		if ( $slice_budget_seconds <= 0.0 || $seconds_per_mb <= 0.0 ) {
+		$safety_cap = self::compute_safety_cap_bytes( $slice_budget_seconds );
+		if ( $safety_cap <= 0 ) {
 			return $user_max_bytes;
 		}
 
-		$usable_seconds = self::usable_fresh_slice_seconds( $slice_budget_seconds ) * self::PART_CAP_BUDGET_FRACTION;
-		$cap_bytes      = (int) ( ( $usable_seconds / $seconds_per_mb ) * 1024 * 1024 );
-		$cap_bytes      = max( self::MIN_PART_CAP_BYTES, $cap_bytes );
+		$cap_bytes = min( $safety_cap, self::throughput_target_bytes() );
 
 		if ( $user_max_bytes <= 0 ) {
 			return $cap_bytes;
 		}
 
 		return min( $user_max_bytes, $cap_bytes );
+	}
+
+	/**
+	 * The throughput-optimal part size, per the model described on
+	 * compute_max_part_bytes(). Returns PHP_INT_MAX (i.e. "no opinion") until a real
+	 * close has been timed on this host, so an unmeasured host is governed by the
+	 * safety cap alone.
+	 *
+	 * With measured close throughput but no trusted per-part overhead yet, this is
+	 * #664's floor (under c_p = 0 smaller is always better). Once c_p and the flush
+	 * increment B are both measured it is P* = √(2·B·c_p/k), floored at
+	 * MIN_PART_CAP_BYTES (#689). Note this widens the effective cap relative to the
+	 * interim floor, but never beyond compute_safety_cap_bytes() or the user's
+	 * configured max — compute_max_part_bytes() still takes the min of all three, so
+	 * the safety question and the throughput question stay separate (#664's
+	 * structure, deliberately unchanged).
+	 *
+	 * @return int Throughput-optimal part size in bytes, or PHP_INT_MAX if unmeasured.
+	 */
+	public static function throughput_target_bytes(): int {
+		if ( ! self::has_measured_close_throughput() ) {
+			return PHP_INT_MAX;
+		}
+
+		$part_overhead   = self::get_part_fixed_overhead_seconds();
+		$increment_bytes = self::get_average_flush_increment_bytes();
+		$seconds_per_mb  = self::get_close_seconds_per_mb();
+		if ( $part_overhead <= 0.0 || $increment_bytes <= 0 || $seconds_per_mb <= 0.0 ) {
+			return self::MIN_PART_CAP_BYTES;
+		}
+
+		$seconds_per_byte = $seconds_per_mb / ( 1024 * 1024 );
+		$optimum_bytes    = (int) sqrt( ( 2.0 * $increment_bytes * $part_overhead ) / $seconds_per_byte );
+
+		return max( self::MIN_PART_CAP_BYTES, $optimum_bytes );
+	}
+
+	/**
+	 * Record one completed per-part upload (part size + wall-clock seconds) to refine
+	 * the per-part fixed-overhead estimate (#689).
+	 *
+	 * Feeds a least-squares fit of upload time against part size whose intercept is
+	 * the per-part fixed cost c_p. Only real uploads may be recorded — never probes —
+	 * preserving #610's probe-vs-measured trust boundary the same way
+	 * record_close_duration() does for close throughput. Multi-destination jobs pool
+	 * their samples: the pooled intercept approximates one destination's fixed cost,
+	 * which *under*-counts the true per-part cost of a fan-out job — the conservative
+	 * direction (a smaller c_p keeps the derived cap closer to the floor). A part
+	 * whose upload resumed across slices records only the resumed remainder's time;
+	 * the fit tolerates that as noise (many samples, decay, non-negative clamp)
+	 * rather than trying to reconstruct the split.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int   $bytes   Uploaded part size in bytes.
+	 * @param float $seconds Wall-clock seconds the part's upload took.
+	 * @return void
+	 */
+	public static function record_part_upload_duration( int $bytes, float $seconds ): void {
+		if ( $bytes < self::MIN_SAMPLE_BYTES || $seconds <= 0.0 ) {
+			return;
+		}
+
+		$size_mb = $bytes / ( 1024 * 1024 );
+
+		$fit = \get_option( self::PART_UPLOAD_FIT_OPTION_KEY, [] );
+		$fit = \is_array( $fit ) ? $fit : [];
+		$fit = \array_merge(
+			[
+				'n'      => 0.0,
+				'sum_s'  => 0.0,
+				'sum_w'  => 0.0,
+				'sum_ss' => 0.0,
+				'sum_sw' => 0.0,
+				'count'  => 0,
+				'min_s'  => 0.0,
+				'max_s'  => 0.0,
+			],
+			$fit
+		);
+
+		foreach ( [ 'n', 'sum_s', 'sum_w', 'sum_ss', 'sum_sw' ] as $key ) {
+			$fit[ $key ] = (float) $fit[ $key ] * self::PART_OVERHEAD_DECAY;
+		}
+
+		$fit['n']      += 1.0;
+		$fit['sum_s']  += $size_mb;
+		$fit['sum_w']  += $seconds;
+		$fit['sum_ss'] += $size_mb * $size_mb;
+		$fit['sum_sw'] += $size_mb * $seconds;
+		$fit['count']   = (int) $fit['count'] + 1;
+		$fit['min_s']   = ( (float) $fit['min_s'] > 0.0 ) ? min( (float) $fit['min_s'], $size_mb ) : $size_mb;
+		$fit['max_s']   = max( (float) $fit['max_s'], $size_mb );
+
+		\update_option( self::PART_UPLOAD_FIT_OPTION_KEY, $fit, false );
+	}
+
+	/**
+	 * The fitted per-part fixed upload overhead c_p in seconds, or 0.0 when there is
+	 * no trustworthy estimate yet (#689).
+	 *
+	 * Untrustworthy means: fewer than PART_OVERHEAD_MIN_SAMPLES accepted samples, or
+	 * insufficient part-size spread for the regression to separate fixed from
+	 * byte-proportional cost, or a degenerate/negative fit. Returning 0.0 makes
+	 * throughput_target_bytes() keep the pre-#689 floor behavior — evidence-gated
+	 * widening, never widening by default.
+	 *
+	 * @since 1.0.0
+	 * @return float Per-part fixed overhead in seconds, or 0.0 when unmeasured.
+	 */
+	public static function get_part_fixed_overhead_seconds(): float {
+		$fit = \get_option( self::PART_UPLOAD_FIT_OPTION_KEY, [] );
+		if ( ! \is_array( $fit ) || (int) ( $fit['count'] ?? 0 ) < self::PART_OVERHEAD_MIN_SAMPLES ) {
+			return 0.0;
+		}
+
+		$min_s = (float) ( $fit['min_s'] ?? 0.0 );
+		$max_s = (float) ( $fit['max_s'] ?? 0.0 );
+		if ( $min_s <= 0.0 || $max_s / $min_s < self::PART_OVERHEAD_MIN_SIZE_SPREAD ) {
+			return 0.0;
+		}
+
+		$n      = (float) ( $fit['n'] ?? 0.0 );
+		$sum_s  = (float) ( $fit['sum_s'] ?? 0.0 );
+		$sum_w  = (float) ( $fit['sum_w'] ?? 0.0 );
+		$sum_ss = (float) ( $fit['sum_ss'] ?? 0.0 );
+		$sum_sw = (float) ( $fit['sum_sw'] ?? 0.0 );
+
+		$denominator = ( $n * $sum_ss ) - ( $sum_s * $sum_s );
+		if ( $denominator <= 1e-9 ) {
+			return 0.0;
+		}
+
+		$intercept = ( ( $sum_w * $sum_ss ) - ( $sum_s * $sum_sw ) ) / $denominator;
+
+		return (float) max( 0.0, min( self::MAX_PART_OVERHEAD_SECONDS, $intercept ) );
+	}
+
+	/**
+	 * The learned average flush increment B in bytes (bytes buffered per close), or 0
+	 * when no close has reported its increment yet (#689).
+	 *
+	 * @since 1.0.0
+	 * @return int Average flush increment in bytes.
+	 */
+	public static function get_average_flush_increment_bytes(): int {
+		return (int) (float) \get_option( self::FLUSH_INCREMENT_OPTION_KEY, 0.0 );
 	}
 
 	/**
@@ -383,13 +679,34 @@ class ArchiveOperationEstimator {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param int   $bytes   Basis bytes for this close: the part's on-disk size that got
-	 *                       rewritten (pre-close part size plus buffered bytes committed).
-	 * @param float $seconds Wall-clock seconds the close took.
-	 * @return void
+	 * @param int   $bytes           Basis bytes for this close: the part's on-disk size that got
+	 *                               rewritten (pre-close part size plus buffered bytes committed).
+	 * @param float $seconds         Wall-clock seconds the close took.
+	 * @param int   $increment_bytes Optional. The buffered bytes this close committed (the flush
+	 *                               increment B), fed to the #689 part-size objective's average.
+	 *                               0 (default) records no increment sample — e.g. a rotation
+	 *                               close with nothing buffered.
+	 * @return bool True when the sample was accepted (met MIN_SAMPLE_BYTES and had a
+	 *              positive duration) and the learned rate updated; false otherwise, so
+	 *              a caller can avoid feeding a rejected sample to a descriptive copy of
+	 *              this rate elsewhere (e.g. HostPerformanceProfile, #665).
 	 */
-	public static function record_close_duration( int $bytes, float $seconds ): void {
-		self::record_duration( self::CLOSE_OPTION_KEY, $bytes, $seconds );
+	public static function record_close_duration( int $bytes, float $seconds, int $increment_bytes = 0 ): bool {
+		if ( ! self::record_duration( self::CLOSE_OPTION_KEY, $bytes, $seconds ) ) {
+			return false;
+		}
+		\update_option( self::CLOSE_SAMPLE_COUNT_OPTION_KEY, self::get_close_sample_count() + 1, false );
+
+		if ( $increment_bytes > 0 ) {
+			// Same 60/40 latest-favoring blend as the throughput rates, so B tracks how
+			// the flush cadence actually behaves on this host (size-tiered thresholds
+			// plus the 20 s safety net) rather than any one job's configuration (#689).
+			$existing  = (float) \get_option( self::FLUSH_INCREMENT_OPTION_KEY, 0.0 );
+			$blended   = ( $existing > 0.0 ) ? ( $existing * 0.6 + $increment_bytes * 0.4 ) : (float) $increment_bytes;
+			\update_option( self::FLUSH_INCREMENT_OPTION_KEY, $blended, false );
+		}
+
+		return true;
 	}
 
 	/**
@@ -435,16 +752,17 @@ class ArchiveOperationEstimator {
 	 * @param string $option_key Option key to update.
 	 * @param int    $bytes      Bytes the observed operation acted on.
 	 * @param float  $seconds    Wall-clock seconds the operation took.
-	 * @return void
+	 * @return bool True when the sample was accepted and the rate updated.
 	 */
-	private static function record_duration( string $option_key, int $bytes, float $seconds ): void {
+	private static function record_duration( string $option_key, int $bytes, float $seconds ): bool {
 		if ( $bytes < self::MIN_SAMPLE_BYTES || $seconds <= 0.0 ) {
-			return;
+			return false;
 		}
 		$observed = $seconds / ( $bytes / ( 1024 * 1024 ) );
 		$existing = (float) \get_option( $option_key, 0.0 );
 		$updated  = ( $existing > 0.0 ) ? ( $existing * 0.6 + $observed * 0.4 ) : $observed;
 		$updated  = min( $updated, self::MAX_SECONDS_PER_MB );
 		\update_option( $option_key, $updated, false );
+		return true;
 	}
 }

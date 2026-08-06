@@ -47,13 +47,18 @@ class SupportAjaxHandler extends AjaxHandler {
 
 		$download = ! empty( $_POST['download'] ?? $_GET['download'] ?? '' );
 
-		$settings          = $this->settings_manager->get_all();
-		$scheduler         = \BackupRidge\Core\Plugin::get_scheduler();
-		$cron_diagnostics  = $scheduler ? $scheduler->test_cron() : [];
-		$host_snapshot     = HostEnvironmentSnapshot::capture();
+		$settings         = $this->settings_manager->get_all();
+		$scheduler        = \BackupRidge\Core\Plugin::get_scheduler();
+		$cron_diagnostics = $scheduler ? $scheduler->test_cron() : [];
+		// Detect first, then snapshot: detect() runs the disk I/O probe and persists
+		// its result, so a snapshot taken before it reported a null io block beside a
+		// fully measured Host Capabilities block (#612). Passing the result in also
+		// covers the case where the probe ran but its cache write did not land.
 		$host_capabilities = ( new HostCapabilityDetector() )->detect();
+		$host_snapshot     = HostEnvironmentSnapshot::capture( $host_capabilities );
+		$effective_limits  = $this->get_latest_completed_effective_limits();
 
-		$bundle = SupportBundle::generate( $settings, $host_snapshot, $host_capabilities, $cron_diagnostics );
+		$bundle = SupportBundle::generate( $settings, $host_snapshot, $host_capabilities, $cron_diagnostics, $effective_limits );
 
 		if ( $download ) {
 			$filename    = 'backupridge-support-bundle-' . \gmdate( 'Y-m-d-His' ) . '.txt';
@@ -77,5 +82,33 @@ class SupportAjaxHandler extends AjaxHandler {
 		}
 
 		$this->send_success( [ 'bundle' => $bundle ] );
+	}
+
+	/**
+	 * Read the `effective_limits` recorded on the most recently completed job's manifest.
+	 *
+	 * Unlike host_environment/host_capabilities (host-level, always safe to recompute live),
+	 * effective_limits is per-job: it reflects the memory/IO conditions a specific backup ran
+	 * under, so it cannot be recomputed outside a running job. The bundle shows the last
+	 * completed job's recording instead (#640).
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return array<string, mixed> Effective limits keyed by knob name, or empty if no
+	 *                               completed job has one recorded.
+	 */
+	private function get_latest_completed_effective_limits(): array {
+		$jobs = $this->task_manager->list_jobs( 1, 20 )['jobs'] ?? [];
+		foreach ( $jobs as $job ) {
+			$status = $job['status'] ?? '';
+			if ( ! in_array( $status, [ 'complete', 'complete_with_warnings' ], true ) ) {
+				continue;
+			}
+			$limits = $job['manifest']['effective_limits'] ?? null;
+			if ( is_array( $limits ) ) {
+				return $limits;
+			}
+		}
+		return [];
 	}
 }

@@ -19,6 +19,7 @@ defined( 'ABSPATH' ) || exit;
 		</h1>
 		<?php backupridge_render_header_cta(); ?>
 	</header>
+	<hr class="wp-header-end">
 	<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/tab-navigation.php'; ?>
 
 	<!-- Inline Notices -->
@@ -1047,6 +1048,29 @@ defined( 'ABSPATH' ) || exit;
 					</div>
 
 					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-parallel-uploads">
+							<input type="checkbox" id="backupridge-parallel-uploads" name="parallel_uploads" class="backupridge-toggle__input">
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Upload to destinations in parallel', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'With several remote destinations, upload to them at the same time instead of one after another, so the upload takes about as long as the slowest destination rather than all of them added together. Requires working loopback requests; if the parallel workers cannot start, the backup uploads sequentially instead.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
+						<label for="backupridge-parallel-upload-max" class="backupridge-form-group__label">
+							<?php esc_html_e( 'Parallel destinations:', 'backupridge' ); ?>
+						</label>
+						<input type="number" id="backupridge-parallel-upload-max" name="parallel_upload_max" class="backupridge-input backupridge-input--narrow" min="2" max="6" value="2">
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Maximum destinations uploading at the same time. Each one is a separate background request using its own memory, so raise this only on hosts with headroom.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
 						<label class="backupridge-toggle" for="backupridge-upload-delete-local">
 							<input type="checkbox" id="backupridge-upload-delete-local" name="upload_delete_local" class="backupridge-toggle__input">
 							<span class="backupridge-toggle__track" aria-hidden="true">
@@ -1055,7 +1079,7 @@ defined( 'ABSPATH' ) || exit;
 							<span class="backupridge-toggle__label"><?php esc_html_e( 'Delete local after upload', 'backupridge' ); ?></span>
 						</label>
 						<p class="backupridge-form-group__help backupridge-form-group__help--warning">
-							<?php esc_html_e( 'Enable only if you have reliable remote storage.', 'backupridge' ); ?>
+							<?php esc_html_e( 'Removes the local archive once every remote destination has confirmed the upload. The local copy is kept if any destination fails, or if local storage is itself one of the destinations. Enable only if you have reliable remote storage.', 'backupridge' ); ?>
 						</p>
 					</div>
 				</div>

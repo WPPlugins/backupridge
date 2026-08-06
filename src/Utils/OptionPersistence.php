@@ -28,6 +28,29 @@ class OptionPersistence {
 	const MAX_DELAY_MS = 2000;
 
 	/**
+	 * Read an option, bypassing the request-local object cache.
+	 *
+	 * For options another PHP process writes while this one is still running (job records,
+	 * parallel upload worker records): without a persistent object cache, get_option() pins the
+	 * first value it saw — including a cached "does not exist" in `notoptions` — for the life of
+	 * the process, so a long-running reader never sees the other process's write (#297, #686).
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $option        Option name.
+	 * @param mixed  $default_value Optional. Value returned when the option is not set. Default false.
+	 * @return mixed Option value, or `$default_value` when unset.
+	 */
+	public static function read_fresh( string $option, $default_value = false ) {
+		if ( \function_exists( 'wp_cache_delete' ) ) {
+			\wp_cache_delete( $option, 'options' );
+			\wp_cache_delete( 'notoptions', 'options' );
+		}
+
+		return \get_option( $option, $default_value );
+	}
+
+	/**
 	 * Persist an option with retry on failure
 	 *
 	 * Calls update_option (or the provided writer); on true, returns. On false, verifies

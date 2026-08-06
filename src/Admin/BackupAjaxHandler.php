@@ -42,8 +42,96 @@ class BackupAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_stop_backup', [ $this, 'handle_stop_backup' ] );
 		\add_action( 'wp_ajax_backupridge_retry_backup', [ $this, 'handle_retry_backup' ] );
 		\add_action( 'wp_ajax_backupridge_continue_backup', [ $this, 'handle_continue_backup' ] );
+		\add_action( 'wp_ajax_backupridge_retry_offsite_upload', [ $this, 'handle_retry_offsite_upload' ] );
 		\add_action( 'wp_ajax_backupridge_resume_backup', [ $this, 'handle_resume_backup' ] );
 		\add_action( 'wp_ajax_nopriv_backupridge_resume_backup', [ $this, 'handle_resume_backup' ] );
+		\add_action( 'wp_ajax_' . \BackupRidge\Storage\ParallelUploadCoordinator::WORKER_ACTION, [ $this, 'handle_upload_worker' ] );
+		\add_action( 'wp_ajax_nopriv_' . \BackupRidge\Storage\ParallelUploadCoordinator::WORKER_ACTION, [ $this, 'handle_upload_worker' ] );
+	}
+
+	/**
+	 * Read the parameters of a token-authorised nopriv self-call.
+	 *
+	 * Shared by the two self-call endpoints (resumption and the #272 upload worker). Both are
+	 * dispatched by the plugin itself, not by a logged-in user, so they carry the job's resume
+	 * token instead of a nonce — see {@see self::is_resume_request_authorized()}, which every
+	 * caller must run before acting on anything returned here.
+	 *
+	 * Reading each superglobal exactly once (rather than field by field in each handler) keeps
+	 * this pattern to two reviewer-visible "no nonce" findings for the whole class instead of one
+	 * per field per handler.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return array{job_id: string, resumption: int, destination: string, nonce: string, token: string} Sanitised parameters.
+	 */
+	private function read_self_call_request(): array {
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Token-authorised self-call; is_resume_request_authorized() validates before any action.
+		$post = (array) \wp_unslash( $_POST );
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Token-authorised self-call; is_resume_request_authorized() validates before any action.
+		$get = (array) \wp_unslash( $_GET );
+
+		// POST wins over GET, matching how these endpoints have always read their parameters.
+		$params = \array_merge( $get, $post );
+
+		return [
+			'job_id'      => \sanitize_text_field( (string) ( $params['job_id'] ?? '' ) ),
+			'resumption'  => \absint( $params['resumption'] ?? 0 ),
+			'destination' => \sanitize_text_field( (string) ( $params['destination'] ?? '' ) ),
+			'nonce'       => \sanitize_text_field( (string) ( $params['security'] ?? '' ) ),
+			'token'       => \sanitize_text_field( (string) ( $params['token'] ?? '' ) ),
+		];
+	}
+
+	/**
+	 * Handle a parallel upload worker request (#272).
+	 *
+	 * Authorised exactly like a resumption self-call — the job's resume token — and, like it,
+	 * responds and closes the connection before doing any work so the dispatching request is not
+	 * held open. One destination per request; the worker itself decides whether it may run.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function handle_upload_worker(): void {
+		$request     = $this->read_self_call_request();
+		$job_id      = $request['job_id'];
+		$destination = $request['destination'];
+
+		if ( '' === $job_id || '' === $destination ) {
+			\status_header( 400 );
+			exit;
+		}
+
+		if ( ! $this->is_resume_request_authorized( $job_id, $request['nonce'], $request['token'] ) ) {
+			\status_header( 403 );
+			exit;
+		}
+
+		\ignore_user_abort( true );
+		if ( \function_exists( 'set_time_limit' ) ) {
+			// phpcs:ignore WordPress.PHP.IniSet.Risky -- Intentional: the worker runs in this process after the response is flushed.
+			@\set_time_limit( 0 );
+		}
+		if ( ! \headers_sent() ) {
+			\status_header( 200 );
+			\header( 'Content-Type: text/plain' );
+			\header( 'Content-Length: 0' );
+		}
+
+		$ob_level_before = \ob_get_level();
+		while ( \ob_get_level() > $ob_level_before ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Buffer may be uncleanable in test/CLI env.
+			if ( ! @\ob_end_clean() ) {
+				break;
+			}
+		}
+
+		echo '';
+		$this->close_connection();
+
+		\BackupRidge\Storage\UploadWorker::create()?->run( $job_id, $destination );
 	}
 
 	/**
@@ -209,6 +297,17 @@ class BackupAjaxHandler extends AjaxHandler {
 		}
 		if ( null !== $archive_count ) {
 			$response['archive_count'] = $archive_count;
+		}
+		// Failed upload destinations (#597), so a complete_with_warnings run can say which
+		// destination missed out instead of reporting a clean success. Keyed by label, not
+		// provider id — a UUID tells the site owner nothing.
+		$upload_failures = $job['upload_failures'] ?? $status['upload_failures'] ?? [];
+		if ( \is_array( $upload_failures ) && ! empty( $upload_failures ) ) {
+			$providers                   = $job['settings_snapshot']['storage_providers'] ?? [];
+			$response['upload_failures'] = \BackupRidge\Storage\StorageManager::describe_upload_failures(
+				$upload_failures,
+				\is_array( $providers ) ? $providers : []
+			);
 		}
 
 		$this->send_success( $response );
@@ -408,7 +507,7 @@ class BackupAjaxHandler extends AjaxHandler {
 	/**
 	 * Handle continue_backup AJAX request.
 	 *
-	 * Resumes the same failed/aborted job from its last checkpoint (no new job).
+	 * Resumes the same failed job from its last checkpoint (no new job).
 	 *
 	 * @since 1.0.0
 	 *
@@ -429,9 +528,14 @@ class BackupAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		// Continue resumes the same job from its checkpoint, so it needs the working files that
+		// checkpoint points at. An abort is terminal — TaskManager::VALID_TRANSITIONS has no exit
+		// from 'aborted', and handle_abort() deletes the job's temp directory on the way out
+		// (#605) — so there is nothing left to continue from. Retry, which starts a fresh job, is
+		// the path for a stopped backup (#637).
 		$status = $job['status'] ?? '';
-		if ( 'failed' !== $status && 'aborted' !== $status ) {
-			$this->send_error( \__( 'Only failed or aborted backups can be continued.', 'backupridge' ), 400 );
+		if ( 'failed' !== $status ) {
+			$this->send_error( \__( 'Only failed backups can be continued; use Retry to start a new backup.', 'backupridge' ), 400 );
 			return;
 		}
 
@@ -445,7 +549,9 @@ class BackupAjaxHandler extends AjaxHandler {
 			$active = $this->job_queue_manager->get_active_job_count();
 			$max    = $this->job_queue_manager->get_max_concurrent();
 			if ( $active >= $max ) {
-				$this->task_manager->transition_status( $job_id, 'queued' );
+				if ( ! $this->transition_status_or_conflict( $job_id, 'queued' ) ) {
+					return;
+				}
 				$this->task_manager->update_job( $job_id, [ 'queued_at' => \time() ] );
 				$position = $this->job_queue_manager->get_queue_position( $job_id );
 				$this->send_success( [ 'job_id' => $job_id, 'status' => 'queued', 'queue_position' => $position ] );
@@ -453,12 +559,145 @@ class BackupAjaxHandler extends AjaxHandler {
 			}
 		}
 
-		$this->task_manager->transition_status( $job_id, 'running' );
+		if ( ! $this->transition_status_or_conflict( $job_id, 'running' ) ) {
+			return;
+		}
 
 		$resumption_count = (int) ( $job['resumption_count'] ?? 0 );
 		\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $resumption_count ] );
 
 		\wp_send_json_success( [ 'job_id' => $job_id ] );
+	}
+
+	/**
+	 * Handle retry_offsite_upload AJAX request (#600).
+	 *
+	 * Pushes an existing backup to the destinations that failed, without re-running the backup.
+	 * The archive parts are already on disk, complete and verified; the only thing that failed
+	 * was the transfer, and before this the only way to get a second attempt was to spend
+	 * another several hours rebuilding the same archive.
+	 *
+	 * Rather than uploading inline -- which would hand a multi-gigabyte transfer to a single
+	 * admin-ajax request and its execution limit -- this re-enters the job's own upload phase
+	 * through the resumption machinery: the upload and finalize phases are un-completed, the
+	 * destinations that already succeeded are seeded as done so they are skipped rather than
+	 * re-sent, and the job is handed back to the scheduler.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function handle_retry_offsite_upload(): void {
+		\backupridge_verify_ajax_request();
+
+		$job_id = \sanitize_text_field( \wp_unslash( $_POST['job_id'] ?? '' ) );
+		if ( empty( $job_id ) ) {
+			$this->send_error( \__( 'Missing job_id parameter.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$job = $this->task_manager->get_job( $job_id );
+		if ( ! $job ) {
+			$this->send_error( \__( 'Job not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$status = (string) ( $job['status'] ?? '' );
+		if ( ! \in_array( $status, [ 'complete_with_warnings', 'failed' ], true ) ) {
+			$this->send_error( \__( 'This backup has no failed destination to retry.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$failures = $job['upload_failures'] ?? [];
+		if ( ! \is_array( $failures ) || empty( $failures ) ) {
+			$this->send_error( \__( 'This backup has no failed destination to retry.', 'backupridge' ), 400 );
+			return;
+		}
+
+		// The whole point of this path is that the parts are still on disk. Without every one of
+		// them the upload phase would produce a partial set at the destination, which is worse
+		// than no copy at all because it looks like one.
+		$archives = \array_values( \array_filter( (array) ( $job['archives'] ?? [] ), 'is_string' ) );
+		if ( empty( $archives ) ) {
+			$this->send_error( \__( 'The local archive parts for this backup are no longer available.', 'backupridge' ), 409 );
+			return;
+		}
+		foreach ( $archives as $archive_path ) {
+			if ( ! \file_exists( $archive_path ) ) {
+				$this->send_error( \__( 'The local archive parts for this backup are no longer available.', 'backupridge' ), 409 );
+				return;
+			}
+		}
+
+		if ( null !== $this->job_queue_manager ) {
+			$active = $this->job_queue_manager->get_active_job_count();
+			$max    = $this->job_queue_manager->get_max_concurrent();
+			if ( $active >= $max ) {
+				if ( ! $this->transition_status_or_conflict( $job_id, 'queued' ) ) {
+					return;
+				}
+				$this->task_manager->update_job( $job_id, [ 'queued_at' => \time() ] );
+				$this->send_success(
+					[
+						'job_id'         => $job_id,
+						'status'         => 'queued',
+						'queue_position' => $this->job_queue_manager->get_queue_position( $job_id ),
+					]
+				);
+				return;
+			}
+		}
+
+		// Seed the destinations that already landed as complete so upload_all()'s "already
+		// done" early-exit skips them and only the failed ones are transferred again. Every
+		// other upload_state key (in-flight multipart checkpoints, terminal failed_* markers,
+		// the rounds_* retry budget) is dropped so this run starts from a clean slate.
+		$seed_state = [];
+		foreach ( \array_keys( (array) ( $job['remote_archives'] ?? [] ) ) as $done_provider ) {
+			if ( \is_string( $done_provider ) && ! isset( $failures[ $done_provider ] ) ) {
+				$seed_state[ 'completed_' . $done_provider ] = $archives;
+			}
+		}
+		if ( empty( $seed_state ) ) {
+			\delete_option( 'backupridge_upload_state_' . $job_id );
+		} else {
+			\update_option( 'backupridge_upload_state_' . $job_id, $seed_state, false );
+		}
+
+		// Un-complete upload and finalize so execute() runs them again. Everything before
+		// them stays done: the archive is built and is not rebuilt.
+		$completed_phases = \array_values(
+			\array_filter(
+				(array) ( $job['completed_phases'] ?? [] ),
+				static function ( $phase ): bool {
+					return ! \in_array( $phase, [ 'upload', 'finalize' ], true );
+				}
+			)
+		);
+		$this->task_manager->update_job(
+			$job_id,
+			[
+				'completed_phases' => $completed_phases,
+				'upload_failures'  => [],
+				'current_phase'    => 'upload',
+			]
+		);
+
+		if ( ! $this->transition_status_or_conflict( $job_id, 'running' ) ) {
+			return;
+		}
+
+		$resumption_count = (int) ( $job['resumption_count'] ?? 0 );
+		\wp_schedule_single_event( \time(), 'backupridge_backup_resume', [ $job_id, $resumption_count ] );
+
+		$this->send_success(
+			[
+				'job_id'       => $job_id,
+				'status'       => 'running',
+				'destinations' => \array_keys( $failures ),
+				'message'      => \__( 'Offsite upload restarted for the destinations that failed.', 'backupridge' ),
+			]
+		);
 	}
 
 	/**
@@ -571,17 +810,16 @@ class BackupAjaxHandler extends AjaxHandler {
 	 * @return void
 	 */
 	public function handle_resume_backup(): void {
-		$job_id     = \sanitize_text_field( \wp_unslash( $_POST['job_id'] ?? $_GET['job_id'] ?? '' ) );
-		$resumption = \absint( $_POST['resumption'] ?? $_GET['resumption'] ?? 0 );
-		$nonce      = \sanitize_text_field( \wp_unslash( $_POST['security'] ?? $_GET['security'] ?? '' ) );
-		$token      = \sanitize_text_field( \wp_unslash( $_POST['token'] ?? $_GET['token'] ?? '' ) );
+		$request    = $this->read_self_call_request();
+		$job_id     = $request['job_id'];
+		$resumption = $request['resumption'];
 
 		if ( empty( $job_id ) ) {
 			\status_header( 400 );
 			exit;
 		}
 
-		if ( ! $this->is_resume_request_authorized( $job_id, $nonce, $token ) ) {
+		if ( ! $this->is_resume_request_authorized( $job_id, $request['nonce'], $request['token'] ) ) {
 			\status_header( 403 );
 			exit;
 		}

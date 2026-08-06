@@ -22,6 +22,7 @@ use BackupRidge\Archive\FullStateManifest;
 use BackupRidge\Core\TaskManager;
 use BackupRidge\Database\DatabaseBackup;
 use BackupRidge\Progress\LogManager;
+use BackupRidge\Utils\HostCapabilityDetector;
 use BackupRidge\Utils\LockManager;
 use BackupRidge\Utils\OptionPersistence;
 
@@ -155,8 +156,8 @@ class RestoreEngine {
 	public function run( string $job_id, array $components, array $source_options = [], ?array $job_override = null ): void {
 		$pre_restore_snapshot = ! empty( $source_options['pre_restore_snapshot'] );
 		$initial_message      = $pre_restore_snapshot
-			? __( 'Creating a safety copy of your database before restore…', 'backupridge' )
-			: __( 'Preparing restore…', 'backupridge' );
+			? __( 'Creating a safety copy of your database before restore...', 'backupridge' )
+			: __( 'Preparing restore...', 'backupridge' );
 		$this->set_restore_status( $job_id, [ 'phase' => 'safety', 'progress' => 0, 'message' => $initial_message ] );
 
 		// Default: single-archive restore. Overwritten below for a resolvable differential chain.
@@ -312,7 +313,7 @@ class RestoreEngine {
 							'progress' => $pct,
 							'message'  => sprintf(
 								/* translators: %d: approximate progress within the unpack step (0–100). */
-								__( 'Unpacking your backup files. Please wait—this can take a while. The screen may not update for a bit. (%d%% of this step.)', 'backupridge' ),
+								__( 'Unpacking your backup files. Please wait -- this can take a while. The screen may not update for a bit. (%d%% of this step.)', 'backupridge' ),
 								$extract_inner
 							),
 						]
@@ -341,7 +342,7 @@ class RestoreEngine {
 				[
 					'phase'    => 'db',
 					'progress' => 70,
-					'message'  => __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen—please wait and keep this tab open.', 'backupridge' ),
+					'message'  => __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen -- please wait and keep this tab open.', 'backupridge' ),
 				]
 			);
 
@@ -1235,6 +1236,91 @@ class RestoreEngine {
 	private const TABLE_BOUNDARY_PAUSE_USEC = 250000; // 250 ms — safe for MySQL 5.7+ with default log size.
 
 	/**
+	 * Pacing cadence on a measured-fast IO tier (#690): sleep every N statements
+	 * instead of IMPORT_PACE_EVERY_STATEMENTS. Keeps a periodic yield while cutting
+	 * the fixed pacing cost from ~4 ms/statement to ~0.04 ms/statement (together
+	 * with FAST_IMPORT_PACE_SLEEP_USEC below); the latency-proportional feedback
+	 * clause in execute_import_statement_with_retry() stays active either way and
+	 * is what actually protects a host that turns out slower than its profile says.
+	 *
+	 * Values chosen from the docker-dev#110 restore-pacing sweep (2026-08, ~2M-row
+	 * fixture): the default cadence cost ~8,200 s of pure sleep per restore because
+	 * the plugin's own exports are single-row INSERTs (one statement per row), while
+	 * the minimum expressible fixed pacing (10 ms per 1000 statements) restored the
+	 * same data in ~700 s with zero failure signals (Innodb_log_waits = 0, no
+	 * aborted clients, no SQL errors) at every tier measured, including 10 MB/s and
+	 * a 2 MB/s defaults cell. 10 ms per 250 statements keeps an order-of-magnitude
+	 * safety margin over that measured-safe floor.
+	 *
+	 * @var int
+	 */
+	private const FAST_IMPORT_PACE_EVERY_STATEMENTS = 250;
+
+	/**
+	 * Pacing sleep on a measured-fast IO tier (#690): the filter clamp's floor.
+	 * See FAST_IMPORT_PACE_EVERY_STATEMENTS for the sweep evidence.
+	 *
+	 * @var int
+	 */
+	private const FAST_IMPORT_PACE_SLEEP_USEC = 10000;
+
+	/**
+	 * INSERT tuple batch ceiling on a measured-fast IO tier (#690). 4x the
+	 * conservative default, half the filter clamp's maximum (200), so a measured-fast
+	 * host spends fewer round-trips per row without approaching packet-size limits.
+	 *
+	 * @var int
+	 */
+	private const FAST_INSERT_VALUES_BATCH_SIZE = 100;
+
+	/**
+	 * INSERT statement byte ceiling on a measured-fast IO tier (#690). 4x the
+	 * conservative default, half the filter clamp's maximum (1 MiB), well under any
+	 * default max_allowed_packet.
+	 *
+	 * @var int
+	 */
+	private const FAST_INSERT_BATCH_MAX_BYTES = 524288; // 512 KiB.
+
+	/**
+	 * Redo-log capacity the TABLE_BOUNDARY_PAUSE_USEC default was calibrated against
+	 * (#690): MySQL 8's default innodb_redo_log_capacity of 100 MiB. The boundary
+	 * pause protects redo headroom, not disk throughput, so it scales inversely with
+	 * the server's actual capacity (see scale_table_boundary_pause_usec()) rather
+	 * than with the io tier.
+	 *
+	 * @var int
+	 */
+	private const REDO_CAPACITY_BASELINE_BYTES = 104857600;
+
+	/**
+	 * Floor for the redo-scaled table-boundary pause (#690): even a server with tens
+	 * of GB of redo capacity keeps a token yield at table boundaries.
+	 *
+	 * @var int
+	 */
+	private const TABLE_BOUNDARY_PAUSE_MIN_USEC = 10000;
+
+	/**
+	 * Import pacing overrides resolved once per import from the measured host
+	 * profile (#690): empty array = conservative defaults, keys pace_every /
+	 * insert_batch_size / insert_batch_max_bytes when the measured-fast relaxation
+	 * applies. Null until resolve_adaptive_import_pacing() runs.
+	 *
+	 * @var array<string, int>|null
+	 */
+	private $adaptive_import_overrides = null;
+
+	/**
+	 * Table-boundary pause resolved from the server's redo capacity at import start
+	 * (#690). Null until resolved; falls back to TABLE_BOUNDARY_PAUSE_USEC when the
+	 * capacity cannot be read.
+	 *
+	 * @var int|null
+	 */
+	private $resolved_boundary_pause_usec = null;
+
+	/**
 	 * Maximum reconnection attempts after connection loss during import.
 	 *
 	 * @var int
@@ -1448,10 +1534,10 @@ class RestoreEngine {
 	 */
 	private function format_restore_database_status_message( int $progress_percent ): string {
 		if ( $progress_percent >= 84 ) {
-			return __( 'Finishing your database update. Almost done—please keep this window open.', 'backupridge' );
+			return __( 'Finishing your database update. Almost done -- please keep this window open.', 'backupridge' );
 		}
 		if ( $progress_percent <= 70 ) {
-			return __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen—please wait and keep this tab open.', 'backupridge' );
+			return __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen -- please wait and keep this tab open.', 'backupridge' );
 		}
 		$capped = min( 83, max( 71, $progress_percent ) );
 		$inner  = (int) round( ( ( $capped - 70 ) / 14 ) * 100 );
@@ -1463,7 +1549,7 @@ class RestoreEngine {
 		}
 		return sprintf(
 			/* translators: %d: approximate progress within the database step (1–99). */
-			__( 'Applying your site database from the backup. This often takes several minutes on larger sites. The page may look frozen—please wait and keep this tab open. (%d%% of this step.)', 'backupridge' ),
+			__( 'Applying your site database from the backup. This often takes several minutes on larger sites. The page may look frozen -- please wait and keep this tab open. (%d%% of this step.)', 'backupridge' ),
 			$inner
 		);
 	}
@@ -1549,6 +1635,7 @@ class RestoreEngine {
 		$remap_prefixes  = ( '' !== $detected_prefix && $detected_prefix !== $target_prefix );
 
 		$this->prepare_db_session_for_import( $wpdb );
+		$this->resolve_import_pacing_for_host( $wpdb, $job_id );
 
 		$sql_errors = [];
 
@@ -1968,6 +2055,158 @@ class RestoreEngine {
 	}
 
 	/**
+	 * Resolve import pacing from the measured host profile once per import (#690).
+	 *
+	 * Restore runs on the same host whose backups already measured sustained IO
+	 * throughput, so the import no longer has to assume the slowest host it might
+	 * ever meet. Two independent resolutions, both logged:
+	 *
+	 * - Fixed pacing cadence + insert batch limits: relaxed only on a *measured*
+	 *   fast tier (map_io_tier_to_import_overrides()). Slow, moderate, probe-only
+	 *   and unmeasured hosts keep today's conservative constants byte-for-byte —
+	 *   speedup is gated on positive evidence, never on its absence.
+	 * - Table-boundary pause: scaled from the server's actual InnoDB redo capacity
+	 *   (scale_table_boundary_pause_usec()), because it protects redo headroom, not
+	 *   disk throughput. Unreadable capacity keeps the 250 ms default.
+	 *
+	 * The backupridge_restore_* filters still apply on top of whatever this
+	 * resolves, so operators (and the docker-dev#110 sweep) keep the final word.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param \wpdb  $wpdb   WordPress database object.
+	 * @param string $job_id Job ID for log lines; empty skips logging.
+	 * @return void
+	 */
+	private function resolve_import_pacing_for_host( \wpdb $wpdb, string $job_id = '' ): void {
+		$io                              = HostCapabilityDetector::get_effective_io_tier();
+		$tier                            = isset( $io['io_tier'] ) ? (string) $io['io_tier'] : '';
+		$source                          = isset( $io['io_tier_source'] ) ? (string) $io['io_tier_source'] : '';
+		$this->adaptive_import_overrides = self::map_io_tier_to_import_overrides( $tier, $source );
+
+		$capacity = $this->read_innodb_redo_capacity_bytes( $wpdb );
+		$this->resolved_boundary_pause_usec = ( $capacity > 0 )
+			? self::scale_table_boundary_pause_usec( $capacity )
+			: self::TABLE_BOUNDARY_PAUSE_USEC;
+
+		if ( '' === $job_id ) {
+			return;
+		}
+
+		if ( [] !== $this->adaptive_import_overrides ) {
+			$this->log_manager->log(
+				$job_id,
+				'info',
+				sprintf(
+					'Restore pacing: measured-fast IO tier (%s MB/s sustained) -- fixed pacing relaxed to %d ms every %d statements, INSERT batches up to %d tuples / %d KiB. The latency-proportional feedback pacing stays active.',
+					(string) ( $io['measured_io_mbps'] ?? '?' ),
+					(int) ( $this->adaptive_import_overrides['pace_sleep_usec'] / 1000 ),
+					(int) $this->adaptive_import_overrides['pace_every'],
+					(int) $this->adaptive_import_overrides['insert_batch_size'],
+					(int) ( $this->adaptive_import_overrides['insert_batch_max_bytes'] / 1024 )
+				)
+			);
+		} else {
+			$this->log_manager->log(
+				$job_id,
+				'info',
+				sprintf(
+					'Restore pacing: conservative defaults (io tier: %s, source: %s) -- relaxation requires a measured fast tier.',
+					'' !== $tier ? $tier : 'unknown',
+					'' !== $source ? $source : 'unmeasured'
+				)
+			);
+		}
+
+		$this->log_manager->log(
+			$job_id,
+			'info',
+			( $capacity > 0 )
+				? sprintf( 'Restore pacing: table-boundary pause %d ms, scaled from InnoDB redo capacity %s.', (int) ( $this->resolved_boundary_pause_usec / 1000 ), size_format( $capacity, 0 ) )
+				: 'Restore pacing: table-boundary pause 250 ms (InnoDB redo capacity unreadable; keeping the calibrated default).'
+		);
+	}
+
+	/**
+	 * Map an effective IO tier to import pacing overrides (#690).
+	 *
+	 * Pure so the tier -> pacing policy is unit-testable in isolation. Only the
+	 * combination of a *fast* tier with *measured* provenance relaxes anything:
+	 * a probe-sourced tier is exactly the unreliable signal #610 exists to not act
+	 * on, and absence of evidence is not evidence of speed.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $tier   Effective io_tier (constrained|moderate|fast|'').
+	 * @param string $source io_tier_source (measured|probe|'').
+	 * @return array<string, int> Empty for conservative defaults, or pace_every /
+	 *                            insert_batch_size / insert_batch_max_bytes overrides.
+	 */
+	public static function map_io_tier_to_import_overrides( string $tier, string $source ): array {
+		if ( 'fast' !== $tier || HostCapabilityDetector::IO_TIER_SOURCE_MEASURED !== $source ) {
+			return [];
+		}
+		return [
+			'pace_every'             => self::FAST_IMPORT_PACE_EVERY_STATEMENTS,
+			'pace_sleep_usec'        => self::FAST_IMPORT_PACE_SLEEP_USEC,
+			'insert_batch_size'      => self::FAST_INSERT_VALUES_BATCH_SIZE,
+			'insert_batch_max_bytes' => self::FAST_INSERT_BATCH_MAX_BYTES,
+		];
+	}
+
+	/**
+	 * Scale the table-boundary pause from the server's InnoDB redo capacity (#690).
+	 *
+	 * The 250 ms default was calibrated for MySQL 8's default 100 MiB
+	 * innodb_redo_log_capacity; a server provisioned with more redo headroom needs
+	 * proportionally less checkpointer catch-up time per table. Inverse-linear,
+	 * clamped to [TABLE_BOUNDARY_PAUSE_MIN_USEC, TABLE_BOUNDARY_PAUSE_USEC]: a
+	 * smaller-than-baseline capacity never *raises* the pause above the calibrated
+	 * default (that direction has no field evidence), it only stops relaxing.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $redo_capacity_bytes Server redo capacity in bytes.
+	 * @return int Pause in microseconds.
+	 */
+	public static function scale_table_boundary_pause_usec( int $redo_capacity_bytes ): int {
+		if ( $redo_capacity_bytes <= 0 ) {
+			return self::TABLE_BOUNDARY_PAUSE_USEC;
+		}
+		$scaled = (int) round( self::TABLE_BOUNDARY_PAUSE_USEC * ( self::REDO_CAPACITY_BASELINE_BYTES / $redo_capacity_bytes ) );
+		return max( self::TABLE_BOUNDARY_PAUSE_MIN_USEC, min( self::TABLE_BOUNDARY_PAUSE_USEC, $scaled ) );
+	}
+
+	/**
+	 * Read the server's InnoDB redo capacity, in bytes (#690).
+	 *
+	 * Prefers innodb_redo_log_capacity (MySQL 8.0.30+), falling back to
+	 * innodb_log_file_size x innodb_log_files_in_group (older MySQL/MariaDB).
+	 * Returns 0 when neither is readable — caller keeps the calibrated default.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param \wpdb $wpdb WordPress database object.
+	 * @return int Redo capacity in bytes, or 0 when unreadable.
+	 */
+	private function read_innodb_redo_capacity_bytes( \wpdb $wpdb ): int {
+		$suppress = $wpdb->suppress_errors( true );
+		$row      = $wpdb->get_row( "SHOW VARIABLES LIKE 'innodb_redo_log_capacity'", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Server variable read at import start; no caching layer applies.
+		if ( isset( $row['Value'] ) && (int) $row['Value'] > 0 ) {
+			$wpdb->suppress_errors( $suppress );
+			return (int) $row['Value'];
+		}
+		$size = $wpdb->get_row( "SHOW VARIABLES LIKE 'innodb_log_file_size'", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Server variable read at import start; no caching layer applies.
+		$count = $wpdb->get_row( "SHOW VARIABLES LIKE 'innodb_log_files_in_group'", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Server variable read at import start; no caching layer applies.
+		$wpdb->suppress_errors( $suppress );
+		if ( isset( $size['Value'] ) && (int) $size['Value'] > 0 ) {
+			$files = ( isset( $count['Value'] ) && (int) $count['Value'] > 0 ) ? (int) $count['Value'] : 1;
+			return (int) $size['Value'] * $files;
+		}
+		return 0;
+	}
+
+	/**
 	 * Pause import periodically to reduce sustained DB pressure.
 	 *
 	 * @since 1.20.21
@@ -1990,7 +2229,7 @@ class RestoreEngine {
 	 * @return int
 	 */
 	private function get_insert_batch_size(): int {
-		$size = self::INSERT_VALUES_BATCH_SIZE;
+		$size = (int) ( $this->adaptive_import_overrides['insert_batch_size'] ?? self::INSERT_VALUES_BATCH_SIZE );
 		if ( function_exists( 'apply_filters' ) ) {
 			$size = (int) apply_filters( 'backupridge_restore_insert_batch_size', $size );
 		}
@@ -2005,7 +2244,7 @@ class RestoreEngine {
 	 * @return int
 	 */
 	private function get_insert_batch_max_bytes(): int {
-		$bytes = self::INSERT_BATCH_MAX_BYTES;
+		$bytes = (int) ( $this->adaptive_import_overrides['insert_batch_max_bytes'] ?? self::INSERT_BATCH_MAX_BYTES );
 		if ( function_exists( 'apply_filters' ) ) {
 			$bytes = (int) apply_filters( 'backupridge_restore_insert_batch_max_bytes', $bytes );
 		}
@@ -2020,7 +2259,7 @@ class RestoreEngine {
 	 * @return int
 	 */
 	private function get_import_pace_every_statements(): int {
-		$every = self::IMPORT_PACE_EVERY_STATEMENTS;
+		$every = (int) ( $this->adaptive_import_overrides['pace_every'] ?? self::IMPORT_PACE_EVERY_STATEMENTS );
 		if ( function_exists( 'apply_filters' ) ) {
 			$every = (int) apply_filters( 'backupridge_restore_import_pace_every_statements', $every );
 		}
@@ -2035,7 +2274,7 @@ class RestoreEngine {
 	 * @return int
 	 */
 	private function get_import_sleep_usec(): int {
-		$sleep_usec = self::IMPORT_PACE_SLEEP_USEC;
+		$sleep_usec = (int) ( $this->adaptive_import_overrides['pace_sleep_usec'] ?? self::IMPORT_PACE_SLEEP_USEC );
 		if ( function_exists( 'apply_filters' ) ) {
 			$sleep_usec = (int) apply_filters( 'backupridge_restore_import_pace_sleep_usec', $sleep_usec );
 		}
@@ -2050,7 +2289,7 @@ class RestoreEngine {
 	 * @return int
 	 */
 	private function get_table_boundary_pause_usec(): int {
-		$pause = self::TABLE_BOUNDARY_PAUSE_USEC;
+		$pause = $this->resolved_boundary_pause_usec ?? self::TABLE_BOUNDARY_PAUSE_USEC;
 		if ( function_exists( 'apply_filters' ) ) {
 			$pause = (int) apply_filters( 'backupridge_restore_table_boundary_pause_usec', $pause );
 		}

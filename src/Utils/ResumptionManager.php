@@ -370,6 +370,45 @@ class ResumptionManager {
 	}
 
 	/**
+	 * Get the duration (seconds) a fresh slice is granted before the deadline gate
+	 * would stop it — the same window get_remaining_seconds()/exceeds_budget_for()
+	 * enforce, but expressed as a budget for sizing a *future* operation rather than
+	 * time left in the slice already under way.
+	 *
+	 * Used by ArchiveOperationEstimator::compute_max_part_bytes() and
+	 * close_cost_exceeds_marginal_fraction() (#661) to size/rotate archive parts
+	 * against the deadline's actual window. get_resume_interval() is the wrong input
+	 * for that: it is the adaptive self-call/cron scheduling interval, which grows
+	 * unboundedly across slices (adjust_interval()), while the deadline gate stays
+	 * capped at resumption_slice_seconds (and effective_php_limit) regardless — so
+	 * sizing against get_resume_interval() let parts grow to a cost the gate could
+	 * never actually admit, one root cause of the #661 mid-close host kills.
+	 *
+	 * @since 1.0.0
+	 * @return float Slice budget in seconds.
+	 */
+	public function get_slice_budget_seconds(): float {
+		return $this->timeout->get_slice_budget_seconds();
+	}
+
+	/**
+	 * Describe how far below the configured resumption_slice_seconds this slice's
+	 * budget was narrowed, in #640's effective_limits shape (#652).
+	 *
+	 * Thin delegation to TimeoutManager, which owns every term of the budget; exposed
+	 * here because BackupEngine records effective_limits through this manager at
+	 * slice start, right after init_for_job() has fed the job's settings into
+	 * TimeoutManager::init().
+	 *
+	 * @since 1.0.0
+	 * @return array{configured: int, effective: int, bound_by: string}|null Narrowing
+	 *                 record, or null when the knob is disabled or ran as configured.
+	 */
+	public function describe_slice_narrowing(): ?array {
+		return $this->timeout->describe_slice_narrowing();
+	}
+
+	/**
 	 * Get remaining time until the current slice's safety deadline.
 	 *
 	 * Used by ArchiveOperationEstimator::compute_embed_part_size() (#492) to size a
@@ -401,15 +440,16 @@ class ResumptionManager {
 	 *
 	 * Unlike record_activity(), which is a binary "the slice did something" tick,
 	 * this counts what was actually accomplished. Called per archived/accounted file
-	 * by the files phase; by the time the slice-end guard evaluates these numbers,
-	 * every voluntary hand-off path has durably flushed and checkpointed them (#470,
-	 * #545). A slice killed by the host never reaches the guard, so nothing
-	 * over-counted survives.
+	 * by the files phase, and per uploaded chunk (or whole file, for single-shot
+	 * uploads) by the upload phase (#657); by the time the slice-end guard evaluates
+	 * these numbers, every voluntary hand-off path has durably flushed and
+	 * checkpointed them (#470, #545). A slice killed by the host never reaches the
+	 * guard, so nothing over-counted survives.
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param int $files Files accounted for (archived or skipped past the checkpoint offset).
-	 * @param int $bytes Bytes archived.
+	 * @param int $files Files accounted for (archived or skipped past the checkpoint offset). 0 for uploads.
+	 * @param int $bytes Bytes archived or uploaded.
 	 * @return void
 	 */
 	public function record_committed_progress( int $files, int $bytes ): void {

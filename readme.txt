@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, remote storage, scheduled backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.32.0
+Stable tag: 1.33.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -208,6 +208,29 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.33.0 =
+**Faster backups and restores from measured host performance, parallel destination uploads, and a broad set of reliability and accuracy fixes.**
+
+* Feature: Parallel destination uploads -- backups with more than one storage destination can now upload to all of them at the same time instead of one after another. Off by default; Settings suggests enabling it when your setup is a good fit.
+* Feature: A completed backup that failed to reach one destination can now be pushed to that destination again afterward, without re-running the whole backup.
+* Feature: A "Local temporary files" panel on the Storage page lets you view and remove leftover backup working files immediately.
+* Feature: A new notice lets you know when your saved settings no longer match what the plugin has measured about your server, with a one-click way to apply the recommended values.
+* Feature: (Advanced) Backup verification results are now viewable from the backup history via a "Verify" action.
+* Changed: Archive part sizing, restore import pacing, and the measured I/O tier used for tuning are now derived from real backup performance rather than fixed defaults, improving speed most noticeably on fast hosts and remote/S3-type destinations.
+* Changed: Database export now writes larger, more efficient statements, reducing export and restore time on large sites.
+* Changed: Job log messages label file/entry counts more clearly and report upload progress per part and per destination.
+* Fix: A destination that failed partway through an upload could retry indefinitely without succeeding.
+* Fix: A backup that finished but failed to reach one of its destinations could be reported as fully successful instead of naming the affected destination.
+* Fix: Backup checksum verification could stop partway through a large backup instead of covering every archive part.
+* Fix: "Delete local backup after upload" did not delete the local copy.
+* Fix: (Advanced) Backup verification could report a backup as fully checked even when only part of it was actually checksummed.
+* Fix: Clicking "Continue" on a manually stopped backup produced an error page; stopped backups now offer "Retry" instead.
+* Fix: Archive part sizing could occasionally run past its time budget and be interrupted by the host mid-write.
+* Fix: The backup-health advisor could raise a false slowdown warning during the upload phase.
+* Fix: The mobile actions menu on the backup history list did not respond to taps for most actions.
+* Fix: A small number of files could be archived twice after a backup resumed from an interruption; this is now flagged in the verification log instead of reading like a normal pass.
+* Fix: Several smaller logging, display, and diagnostic accuracy improvements.
 
 = 1.32.0 =
 **A new backup intensity setting to pace backups on shared hosting, IO-aware auto-detect, and further reliability fixes for large backups on slow-IO hosts.**

@@ -61,10 +61,30 @@ class ProgressFingerprint {
 	 * @return int Total bytes uploaded across all in-progress multipart uploads.
 	 */
 	public static function get_upload_offset( string $job_id ): int {
-		$state = \get_option( 'backupridge_upload_state_' . $job_id, [] );
+		$total = self::sum_offsets( \get_option( \BackupRidge\Storage\UploadState::option_name( $job_id ), [] ) );
+
+		// A parallel run (#272) keeps each destination's offsets in its own option, so a job whose
+		// workers are uploading would otherwise look completely idle to the watchdog.
+		foreach ( self::job_destinations( $job_id ) as $destination ) {
+			$total += self::sum_offsets( \get_option( \BackupRidge\Storage\UploadState::option_name( $job_id, $destination ), [] ) );
+		}
+
+		return $total;
+	}
+
+	/**
+	 * Sum the byte offsets recorded in one upload-state array.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param mixed $state Upload state as read from an option.
+	 * @return int Total bytes.
+	 */
+	private static function sum_offsets( $state ): int {
 		if ( ! \is_array( $state ) ) {
 			return 0;
 		}
+
 		$total = 0;
 		foreach ( $state as $key => $entry ) {
 			if ( ! \is_string( $key ) || ! \str_starts_with( $key, 'upload_' ) ) {
@@ -74,7 +94,25 @@ class ProgressFingerprint {
 				$total += (int) $entry['offset'];
 			}
 		}
+
 		return $total;
+	}
+
+	/**
+	 * Destinations configured for a job, read straight from its record.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return string[] Destination IDs.
+	 */
+	private static function job_destinations( string $job_id ): array {
+		$job = \get_option( 'backupridge_job_' . $job_id, [] );
+		if ( ! \is_array( $job ) || ! \is_array( $job['remote_destinations'] ?? null ) ) {
+			return [];
+		}
+
+		return \array_values( \array_filter( $job['remote_destinations'], 'is_string' ) );
 	}
 
 	/**

@@ -150,6 +150,20 @@ class RemoteArchiveDownloader {
 							)
 						);
 					}
+				} else {
+					// A part absent from the map is downloaded unverified rather than failing the
+					// restore (older manifests predate the map, and a usable backup beats none).
+					// It is logged so an incomplete map (#601) is not silently indistinguishable
+					// from a verified one — the manifest's checksums_complete flag says the same.
+					$this->log_manager->log(
+						$job_id,
+						'warning',
+						sprintf(
+							/* translators: %s: filename */
+							__( 'Downloaded %s without checksum verification: the backup manifest has no checksum for this part.', 'backupridge' ),
+							$basename
+						)
+					);
 				}
 
 				++$downloaded;

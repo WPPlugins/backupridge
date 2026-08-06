@@ -10,13 +10,25 @@
 namespace BackupRidge\Progress;
 
 use BackupRidge\Utils\DurationFormatter;
+use BackupRidge\Utils\HostCapabilityDetector;
 use BackupRidge\Utils\HostPerformanceProfile;
 use BackupRidge\Utils\OptionPersistence;
+use BackupRidge\Utils\TimeoutManager;
 
 /**
  * Status manager class
  */
 class StatusManager {
+	/**
+	 * Terminal phase for a job that finished but did not reach every configured
+	 * upload destination (#597). Distinct from plain 'complete' so the status
+	 * payload driving the progress UI can tell the two outcomes apart, matching the
+	 * job's own complete_with_warnings status.
+	 *
+	 * @var string
+	 */
+	public const PHASE_COMPLETE_WITH_WARNINGS = 'complete_with_warnings';
+
 	/**
 	 * Minimum elapsed seconds before showing ETA (avoids noisy early estimate).
 	 *
@@ -108,6 +120,24 @@ class StatusManager {
 	private const THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS = 300.0;
 
 	/**
+	 * Maximum number of archive-close samples retained for degradation detection
+	 * (#608). Mirrors THROUGHPUT_HISTORY_MAX_SAMPLES.
+	 *
+	 * @var int
+	 */
+	private const ARCHIVE_CLOSE_HISTORY_MAX_SAMPLES = 10;
+
+	/**
+	 * Minimum basis bytes for an archive-close sample to be recorded (#608). Matches
+	 * ArchiveOperationEstimator::MIN_SAMPLE_BYTES -- a close below this is dominated by
+	 * fixed overhead rather than throughput and would add noise, not signal, to the
+	 * per-MB series.
+	 *
+	 * @var int
+	 */
+	private const ARCHIVE_CLOSE_MIN_SAMPLE_BYTES = 100 * 1024;
+
+	/**
 	 * Log manager instance
 	 *
 	 * @var LogManager
@@ -136,6 +166,14 @@ class StatusManager {
 	private $last_persist_time = 0.0;
 
 	/**
+	 * Whether this instance is forbidden from persisting the job status option (#272).
+	 *
+	 * @since 1.33.0
+	 * @var bool
+	 */
+	private bool $status_writes_muted = false;
+
+	/**
 	 * Phase weights
 	 *
 	 * @var array<string, float>
@@ -154,14 +192,91 @@ class StatusManager {
 	/**
 	 * Build a short PHP environment string for backup log (host profiling).
 	 *
+	 * Attributes every value to whoever set it (#611). This line used to be a bare
+	 * `ini_get( 'max_execution_time' )`, but by the time it runs the plugin has
+	 * already called `set_time_limit( 900 )` in TimeoutManager::init() -- so it
+	 * reported the plugin's own setting back to itself under a label that reads as
+	 * host configuration. A field log showing `max_execution_time=900` against ~240s
+	 * slices read as "using 27% of budget" when the host's real answer was "no limit"
+	 * and the actual constraint was a measured ~280s request kill; see
+	 * get_execution_window_for_log() for that half.
+	 *
+	 * The SAPI is included because it is often what explains the kill behaviour
+	 * (litespeed/CloudLinux hosts terminate requests regardless of PHP's limits).
+	 *
 	 * @since 1.0.0
 	 *
-	 * @return string e.g. "max_execution_time=120, memory_limit=256M"
+	 * @return string e.g. "sapi=litespeed, memory_limit=768M, host max_execution_time=0 (no limit), plugin set_time_limit=900"
 	 */
 	public static function get_php_environment_for_log(): string {
-		$max_time = \ini_get( 'max_execution_time' );
-		$memory   = \ini_get( 'memory_limit' );
-		return \sprintf( 'max_execution_time=%s, memory_limit=%s', $max_time, $memory );
+		$host_max     = \trim( TimeoutManager::get_host_max_execution_time() );
+		$host_display = ( '' === $host_max || '0' === $host_max ) ? '0 (no limit)' : $host_max . 's';
+
+		$applied         = TimeoutManager::get_applied_time_limit();
+		$applied_display = ( null === $applied ) ? 'unavailable' : (string) $applied;
+
+		return \sprintf(
+			'sapi=%s, memory_limit=%s, host max_execution_time=%s, plugin set_time_limit=%s',
+			PHP_SAPI,
+			(string) \ini_get( 'memory_limit' ),
+			$host_display,
+			$applied_display
+		);
+	}
+
+	/**
+	 * Build the execution-window line for the backup log (#611).
+	 *
+	 * Reports the constraint that actually governs the run: the kill window measured
+	 * from real slices on this host, the slice length it has to be read against, and
+	 * how often slices are surviving. The engine already trusts the measurement over
+	 * every probe (HostCapabilityDetector::calculate_effective_window()); until now
+	 * the log did not report it, so a support reader working from the log alone could
+	 * not tell whether slices were sized sensibly for the host.
+	 *
+	 * Reads only cheap, already-persisted values (HostPerformanceProfile summary, the
+	 * settings option, the cached I/O probe) -- never triggers a probe, since this
+	 * runs at the start of a backup.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $resume_interval Optional. The job's current resume interval in seconds; 0 to omit.
+	 * @return string e.g. "measured kill window 280s (fresh), slice 240s, resume interval 280s, slice survival 100%, io_tier=moderate"
+	 */
+	public static function get_execution_window_for_log( int $resume_interval = 0 ): string {
+		$profile = HostPerformanceProfile::get_summary();
+		$parts   = [];
+
+		$kill_window = $profile['kill_window_seconds'] ?? null;
+		if ( null === $kill_window ) {
+			$parts[] = 'measured kill window not yet learned';
+		} else {
+			$parts[] = \sprintf(
+				'measured kill window %ds (%s)',
+				(int) \round( (float) $kill_window ),
+				empty( $profile['kill_window_fresh'] ) ? 'stale, not used' : 'fresh'
+			);
+		}
+
+		$settings = \get_option( 'backupridge_settings', [] );
+		$slice    = \is_array( $settings ) ? (int) ( $settings['resumption_slice_seconds'] ?? 0 ) : 0;
+		$parts[]  = $slice > 0 ? \sprintf( 'slice %ds', $slice ) : 'slice disabled';
+
+		if ( $resume_interval > 0 ) {
+			$parts[] = \sprintf( 'resume interval %ds', $resume_interval );
+		}
+
+		$survival = $profile['slice_survival_rate'] ?? null;
+		if ( null !== $survival ) {
+			$parts[] = \sprintf( 'slice survival %d%%', (int) \round( (float) $survival * 100 ) );
+		}
+
+		$io_probe = HostCapabilityDetector::get_cached_io_probe();
+		if ( null !== $io_probe && ! empty( $io_probe['io_tier'] ) ) {
+			$parts[] = 'io_tier=' . (string) $io_probe['io_tier'];
+		}
+
+		return \implode( ', ', $parts );
 	}
 
 	/**
@@ -188,6 +303,23 @@ class StatusManager {
 			$wp,
 			PHP_VERSION
 		);
+	}
+
+	/**
+	 * Stop this instance from writing the job's status option.
+	 *
+	 * A parallel upload worker (#272) runs in its own request beside the process that owns the
+	 * job status. Both hold their own in-memory copy, so letting the worker persist would
+	 * overwrite the coordinator's live phase/progress with the worker's partial view. Muted
+	 * instances still keep their in-memory status accurate and still write to the job log, which
+	 * is append-only and safe to share.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function mute_status_writes(): void {
+		$this->status_writes_muted = true;
 	}
 
 	/**
@@ -230,6 +362,12 @@ class StatusManager {
 		// rolling window would reset every slice and degradation could never be detected.
 		if ( isset( $existing['throughput_history'] ) && is_array( $existing['throughput_history'] ) ) {
 			$this->status['throughput_history'] = $existing['throughput_history'];
+		}
+		// Preserve the archive-close sample history (#608) the same way: it feeds the files
+		// phase's degradation signal and must accumulate across resumption slices of the
+		// same phase, not reset on every stateless request.
+		if ( isset( $existing['archive_close_history'] ) && is_array( $existing['archive_close_history'] ) ) {
+			$this->status['archive_close_history'] = $existing['archive_close_history'];
 		}
 		if ( isset( $existing['last_sample_time'] ) ) {
 			$this->status['last_sample_time'] = (int) $existing['last_sample_time'];
@@ -295,6 +433,18 @@ class StatusManager {
 			);
 			$this->status['header_logged'] = true;
 		}
+
+		// Execution window (#611): logged outside the once-per-job header because the
+		// measured kill window and survival rate are learned *from* this job's slices
+		// and legitimately move as it runs. log_if_changed keeps it to one line per
+		// actual change rather than one per resumption segment (#539).
+		$this->log_if_changed(
+			$this->job_id,
+			'info',
+			'execution_window',
+			'Execution window: ' . self::get_execution_window_for_log( (int) ( $job['resume_interval'] ?? 0 ) )
+		);
+
 		$this->persist( true );
 	}
 
@@ -332,6 +482,7 @@ class StatusManager {
 		// byte offsets), so a throughput sample spanning a phase boundary would be
 		// meaningless. A fresh phase starts its own rolling window and its own advisory.
 		$this->status['throughput_history']               = [];
+		$this->status['archive_close_history']            = [];
 		$this->status['last_sample_time']                 = 0;
 		$this->status['last_sample_items_processed']      = 0;
 		$this->status['last_sample_bytes_processed']      = 0;
@@ -448,17 +599,78 @@ class StatusManager {
 	}
 
 	/**
-	 * Set complete
+	 * Record an archive-close sample for degradation detection (#608).
 	 *
-	 * Logs a detailed summary line (files, data, duration, resumptions, parts) then the success message.
+	 * The periodic files/bytes-per-minute sampling in update_health_metrics() is a
+	 * fixed wall-clock-time signal: a sample window that happens to contain a part
+	 * close reads as a throughput collapse even when the close is proportional to the
+	 * part's own size and nothing about the host got slower. Archive closes are
+	 * already timed precisely by FileBackup (the same measurement that feeds
+	 * ArchiveOperationEstimator's seconds-per-MB model); recording each one here keeps
+	 * a short chronological series of per-close throughput (MB/s, i.e. basis bytes
+	 * divided by close duration) that update_health_metrics() prefers over the
+	 * time-windowed series while in the files phase, because it compares like with
+	 * like (bytes actually rewritten per second the close took) instead of being
+	 * shaped by how the sampling window happened to land relative to a close.
 	 *
-	 * @param array<string, int> $context Optional: resumption_count, archive_count for the summary.
+	 * Mirrors ArchiveOperationEstimator::record_duration()'s minimum-bytes guard: a
+	 * close below ARCHIVE_CLOSE_MIN_SAMPLE_BYTES is dominated by fixed overhead, not
+	 * throughput, and would skew the series rather than inform it.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int   $basis_bytes Disk-size basis of the close (pre-close part size plus committed bytes).
+	 * @param float $duration    Wall-clock seconds the close took.
 	 * @return void
 	 */
-	public function set_complete( array $context = [] ): void {
+	public function record_archive_close_sample( int $basis_bytes, float $duration ): void {
+		if ( $basis_bytes < self::ARCHIVE_CLOSE_MIN_SAMPLE_BYTES || $duration <= 0.0 ) {
+			return;
+		}
+
+		$megabytes = $basis_bytes / ( 1024 * 1024 );
+
+		$history   = $this->status['archive_close_history'] ?? [];
+		$history[] = [
+			'basis_bytes'      => $basis_bytes,
+			'duration_seconds' => $duration,
+			'seconds_per_mb'   => $duration / $megabytes,
+			'mb_per_second'    => $megabytes / $duration,
+			'ts'               => \time(),
+		];
+		if ( count( $history ) > self::ARCHIVE_CLOSE_HISTORY_MAX_SAMPLES ) {
+			$history = array_slice( $history, -self::ARCHIVE_CLOSE_HISTORY_MAX_SAMPLES );
+		}
+		$this->status['archive_close_history'] = $history;
+
+		$this->persist( true );
+	}
+
+	/**
+	 * Set complete
+	 *
+	 * Logs a detailed summary line (files, data, duration, resumptions, parts) then the
+	 * terminal line. When one or more upload destinations failed (#597) the job's real
+	 * terminal status is complete_with_warnings, so the log must not sign off with an
+	 * unqualified success message and the status payload must stay distinguishable from
+	 * a clean run — otherwise the downloaded log contradicts the "Backup Complete with
+	 * Warnings" email sent about the same job.
+	 *
+	 * @param array<string, int>    $context           Optional: resumption_count, unscheduled_restart_count, archive_count for the summary.
+	 * @param array<string, string> $upload_failures   Failed destinations as label => error message
+	 *                                                 (see StorageManager::describe_upload_failures()).
+	 * @param int                   $destination_total Total destinations attempted, for the "N of M" wording.
+	 * @return void
+	 */
+	public function set_complete( array $context = [], array $upload_failures = [], int $destination_total = 0 ): void {
+		$has_warnings = ! empty( $upload_failures );
+
 		$this->status['progress']       = 100.0;
-		$this->status['phase']          = 'complete';
+		$this->status['phase']          = $has_warnings ? self::PHASE_COMPLETE_WITH_WARNINGS : 'complete';
 		$this->status['phase_progress'] = 100.0;
+		if ( $has_warnings ) {
+			$this->status['upload_failures'] = $upload_failures;
+		}
 		// Align total with actual so progress display shows e.g. 78 MB / 78 MB at 100%, not 78 / 124.
 		$processed = (int) ( $this->status['bytes_processed'] ?? 0 );
 		if ( $processed > 0 ) {
@@ -477,7 +689,48 @@ class StatusManager {
 		if ( '' !== $summary ) {
 			$this->log_manager->log( $this->job_id, 'info', $summary );
 		}
+
+		if ( $has_warnings ) {
+			$this->log_manager->log(
+				$this->job_id,
+				'warning',
+				self::build_completion_warning_message( $upload_failures, $destination_total )
+			);
+			return;
+		}
+
 		$this->log_manager->log( $this->job_id, 'info', 'Backup completed successfully.' );
+	}
+
+	/**
+	 * Build the terminal log line for a job that finished with upload failures (#597).
+	 *
+	 * Names the failed destination(s) and their error so the downloaded log is
+	 * self-sufficient for support — the reader should not have to correlate it with
+	 * the notification email to learn the backup never reached offsite storage.
+	 *
+	 * @param array<string, string> $upload_failures   Failed destinations as label => error message.
+	 * @param int                   $destination_total Total destinations attempted (0 when unknown).
+	 * @return string
+	 */
+	private static function build_completion_warning_message( array $upload_failures, int $destination_total ): string {
+		$failed_count = count( $upload_failures );
+		$total        = $destination_total >= $failed_count ? $destination_total : $failed_count;
+
+		$details = [];
+		foreach ( $upload_failures as $destination => $message ) {
+			$details[] = '' !== (string) $message
+				? sprintf( '%s: %s', $destination, $message )
+				: (string) $destination;
+		}
+
+		return sprintf(
+			/* translators: 1: number of failed destinations, 2: total destinations, 3: semicolon-separated "destination: error" list */
+			\__( 'Backup completed with warnings: %1$d of %2$d destinations failed (%3$s). The backup did not reach every configured destination.', 'backupridge' ),
+			$failed_count,
+			$total,
+			implode( '; ', $details )
+		);
 	}
 
 	/**
@@ -530,7 +783,7 @@ class StatusManager {
 	/**
 	 * Build completion summary one-line message.
 	 *
-	 * @param array<string, int> $context Optional resumption_count, archive_count.
+	 * @param array<string, int> $context Optional resumption_count, unscheduled_restart_count, archive_count.
 	 * @return string Summary line or empty if nothing to report.
 	 */
 	private function build_completion_summary_message( array $context ): string {
@@ -548,8 +801,15 @@ class StatusManager {
 			$compressed = (int) $context['archive_total_bytes'];
 			$parts[]    = 'Compressed: ' . ( \function_exists( 'size_format' ) ? \size_format( $compressed, 2 ) : ( round( $compressed / 1024 / 1024, 2 ) . ' MB' ) );
 		}
-		if ( isset( $context['resumption_count'] ) && $context['resumption_count'] > 0 ) {
-			$parts[] = 'Resumptions: ' . (int) $context['resumption_count'];
+		$scheduled   = (int) ( $context['resumption_count'] ?? 0 );
+		$unscheduled = (int) ( $context['unscheduled_restart_count'] ?? 0 );
+		if ( $unscheduled > 0 ) {
+			// #700: restarts the watchdog had to force (host killed the slice before it
+			// could hand off) never increment resumption_count; reporting only the
+			// scheduled number made a kill-riddled run read as an unremarkable backup.
+			$parts[] = 'Resumptions: ' . $scheduled . ' scheduled, ' . $unscheduled . ' unscheduled (host killed the slice)';
+		} elseif ( $scheduled > 0 ) {
+			$parts[] = 'Resumptions: ' . $scheduled;
 		}
 		if ( isset( $context['archive_count'] ) && $context['archive_count'] > 0 ) {
 			$parts[] = 'Parts: ' . (int) $context['archive_count'];
@@ -675,8 +935,11 @@ class StatusManager {
 	 * @return float Progress percentage (0-100).
 	 */
 	private function calculate_overall_progress(): float {
-		// Short-circuit when backup is complete.
-		if ( 'complete' === ( $this->status['phase'] ?? '' ) ) {
+		// Short-circuit when backup is complete. complete_with_warnings (#597) is also
+		// terminal at 100% — without it, persist() would recompute progress from the
+		// phase weights and drop a finished job back below 100.
+		$phase = $this->status['phase'] ?? '';
+		if ( 'complete' === $phase || self::PHASE_COMPLETE_WITH_WARNINGS === $phase ) {
 			return 100.0;
 		}
 
@@ -805,12 +1068,27 @@ class StatusManager {
 			: null;
 		$this->status['rolling_eta_seconds'] = $eta_seconds;
 
-		// Files/min is the primary decay signal (matches the field case); fall back to
-		// bytes/min for phases where item counts aren't meaningful (e.g. upload, which
-		// overwrites items_* with byte offsets and so never has a files/min series).
-		$rate_series = array_column( $history, 'files_per_minute' );
-		if ( 0.0 === array_sum( $rate_series ) ) {
-			$rate_series = array_column( $history, 'bytes_per_minute' );
+		$phase = (string) ( $this->status['phase'] ?? '' );
+
+		// In the files phase, prefer the archive-close throughput series (MB/s, from
+		// FileBackup's own close timings) over the time-windowed files/bytes-per-minute
+		// series once there is enough of it (#608): a fixed wall-clock sample window
+		// that happens to contain a part close reads as a throughput collapse purely
+		// because the close is proportional to the part's own size, not because the
+		// host got slower. The close series compares like with like and is immune to
+		// that artifact. Below the evidence threshold, or outside the files phase (e.g.
+		// upload, where no archive closes happen), fall back to the original signal.
+		$close_history = $this->status['archive_close_history'] ?? [];
+		if ( 'files' === $phase && count( $close_history ) >= DegradationDetector::DEFAULT_MIN_SAMPLES ) {
+			$rate_series = array_column( $close_history, 'mb_per_second' );
+		} else {
+			// Files/min is the primary decay signal (matches the field case); fall back to
+			// bytes/min for phases where item counts aren't meaningful (e.g. upload, which
+			// overwrites items_* with byte offsets and so never has a files/min series).
+			$rate_series = array_column( $history, 'files_per_minute' );
+			if ( 0.0 === array_sum( $rate_series ) ) {
+				$rate_series = array_column( $history, 'bytes_per_minute' );
+			}
 		}
 		$degraded                             = DegradationDetector::is_degrading( $rate_series );
 		$this->status['degradation_detected'] = $degraded;
@@ -819,7 +1097,7 @@ class StatusManager {
 		$eta_exceeds_threshold = null !== $eta_seconds && $eta_seconds > ( $threshold_hours * HOUR_IN_SECONDS );
 
 		if ( ( $degraded || $eta_exceeds_threshold ) && $this->should_log_health_advisory( $eta_seconds ) ) {
-			$message                                        = $this->build_health_advisory_message( $degraded, $eta_exceeds_threshold, $eta_seconds );
+			$message                                        = $this->build_health_advisory_message( $degraded, $eta_exceeds_threshold, $eta_seconds, $phase );
 			$this->status['health_advisory']                = $message;
 			$this->status['health_advisory_logged']         = true;
 			$this->status['health_advisory_last_logged_at'] = \time();
@@ -868,17 +1146,26 @@ class StatusManager {
 	/**
 	 * Build the plain-language health advisory message (#522).
 	 *
+	 * The "growing archive part" diagnosis and its archive-settings remedy are only
+	 * meaningful while the files phase is actively building a part (#608): during
+	 * upload (or any other phase) there is no archive part to grow and the recommended
+	 * settings cannot affect a network transfer, so a phase-appropriate cause and
+	 * remedy is used instead.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param bool     $degraded    Whether sustained throughput degradation was detected.
 	 * @param bool     $eta_exceeds Whether the projected ETA exceeds the warning threshold.
 	 * @param int|null $eta_seconds Projected seconds remaining (for the message), if any.
+	 * @param string   $phase       Phase the degradation/ETA verdict was computed in.
 	 * @return string Advisory message.
 	 */
-	private function build_health_advisory_message( bool $degraded, bool $eta_exceeds, ?int $eta_seconds ): string {
+	private function build_health_advisory_message( bool $degraded, bool $eta_exceeds, ?int $eta_seconds, string $phase = '' ): string {
 		$parts = [];
 		if ( $degraded ) {
-			$parts[] = __( 'Backup throughput is decaying — each save step is taking longer as the archive grows. This is often caused by a growing archive part on a slow-storage host.', 'backupridge' );
+			$parts[] = 'files' === $phase
+				? __( 'Backup throughput is decaying -- each save step is taking longer as the archive grows. This is often caused by a growing archive part on a slow-storage host.', 'backupridge' )
+				: __( 'Backup throughput is decaying -- transferring completed data is taking longer over time. This is often caused by network conditions or throttling from the remote storage provider.', 'backupridge' );
 		}
 		if ( $eta_exceeds && null !== $eta_seconds ) {
 			$parts[] = sprintf(
@@ -887,7 +1174,9 @@ class StatusManager {
 				self::format_duration_seconds( $eta_seconds )
 			);
 		}
-		$parts[] = __( 'Review the resumption and performance settings (Settings > Performance & delivery > Auto-detect host capabilities) for a recommended configuration.', 'backupridge' );
+		$parts[] = 'files' === $phase
+			? __( 'Review the resumption and performance settings (Settings > Performance & delivery > Auto-detect host capabilities) for a recommended configuration.', 'backupridge' )
+			: __( 'Review your network connection and remote storage provider status; the resumption and performance settings (Settings > Performance & delivery) affect archive building, not the upload transfer.', 'backupridge' );
 
 		return __( 'Backup health warning: ', 'backupridge' ) . implode( ' ', $parts );
 	}
@@ -910,6 +1199,12 @@ class StatusManager {
 		$this->status['elapsed_time']         = \time() - ( $this->status['start_time'] ?? \time() );
 		$this->status['last_updated']         = \time();
 		$this->update_health_metrics();
+
+		// A muted instance (a parallel upload worker, #272) keeps its status in memory but never
+		// writes it: the job status option belongs to the process coordinating the job.
+		if ( $this->status_writes_muted ) {
+			return;
+		}
 
 		// Throttle DB writes to at most once per second (PERF-NF-003).
 		$now = \microtime( true );
@@ -949,6 +1244,7 @@ class StatusManager {
 			'remaining_time'           => null,
 			'estimated_completion'     => null,
 			'throughput_history'         => [],
+			'archive_close_history'      => [],
 			'last_sample_time'           => 0,
 			'last_sample_items_processed' => 0,
 			'last_sample_bytes_processed' => 0,

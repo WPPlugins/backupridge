@@ -7,6 +7,7 @@
 
 namespace BackupRidge\Admin;
 
+use BackupRidge\Core\TempDirInventory;
 use BackupRidge\Storage\ChunkedUploader;
 use BackupRidge\Storage\StorageManager;
 use BackupRidge\Utils\Security;
@@ -37,6 +38,8 @@ class StorageAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_scan_remote_orphans', [ $this, 'handle_scan_remote_orphans' ] );
 		\add_action( 'wp_ajax_backupridge_delete_remote_orphan_group', [ $this, 'handle_delete_remote_orphan_group' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_orphan_group', [ $this, 'handle_dismiss_orphan_group' ] );
+		\add_action( 'wp_ajax_backupridge_scan_temp_dirs', [ $this, 'handle_scan_temp_dirs' ] );
+		\add_action( 'wp_ajax_backupridge_delete_temp_dir', [ $this, 'handle_delete_temp_dir' ] );
 	}
 
 	/**
@@ -640,6 +643,137 @@ class StorageAjaxHandler extends AjaxHandler {
 				'message' => \__( 'Orphan group ignored. It will no longer appear in scan results.', 'backupridge' ),
 			]
 		);
+	}
+
+	/**
+	 * Handle scan_temp_dirs AJAX request (#621).
+	 *
+	 * Read-only listing of the local job working directories under uploads/backupridge/tmp,
+	 * the local counterpart to {@see handle_scan_remote_orphans()}. Purely local and cheap —
+	 * no network call — but still on-demand rather than on page load, since measuring a temp
+	 * root holding several GB of archive parts walks every file in it.
+	 *
+	 * The automatic sweep ({@see \BackupRidge\Core\Scheduler::purge_orphaned_temp_dirs()})
+	 * already keeps this correct on a 12 h threshold; what this adds is visibility and an
+	 * immediate manual reclaim.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function handle_scan_temp_dirs(): void {
+		\backupridge_verify_ajax_request();
+
+		$entries = ( new TempDirInventory( $this->task_manager ) )->list_dirs();
+
+		$total       = 0;
+		$reclaimable = 0;
+		$payload     = [];
+		foreach ( $entries as $entry ) {
+			$total += $entry['bytes'];
+			if ( $entry['deletable'] ) {
+				$reclaimable += $entry['bytes'];
+			}
+			$payload[] = [
+				'name'      => \sanitize_text_field( $entry['name'] ),
+				'bytes'     => $entry['bytes'],
+				'modified'  => $entry['modified'],
+				'idle'      => $entry['idle'],
+				'state'     => $entry['state'],
+				'deletable' => $entry['deletable'],
+			];
+		}
+
+		$this->send_success(
+			[
+				'entries'           => $payload,
+				'total_bytes'       => $total,
+				'reclaimable_bytes' => $reclaimable,
+			]
+		);
+	}
+
+	/**
+	 * Handle delete_temp_dir AJAX request (#621).
+	 *
+	 * Per-directory, explicitly confirmed reclaim of one local job working directory. Every
+	 * safety decision belongs to {@see TempDirInventory::delete()}, which re-resolves the name
+	 * against the temp root and re-runs the claim and idle checks rather than trusting the
+	 * state the scan reported to the browser.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function handle_delete_temp_dir(): void {
+		\backupridge_verify_ajax_request();
+
+		$name = \sanitize_text_field( \wp_unslash( $_POST['name'] ?? '' ) );
+		if ( '' === $name ) {
+			$this->send_error( \__( 'Missing name.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$result = ( new TempDirInventory( $this->task_manager ) )->delete( $name );
+
+		if ( $result['deleted'] ) {
+			$this->send_success(
+				[
+					/* translators: %s: human-readable size reclaimed, e.g. "412 MB". */
+					'message' => \sprintf( \__( 'Temporary files deleted, reclaiming %s.', 'backupridge' ), \size_format( $result['bytes'] ) ),
+					'name'    => $name,
+					'bytes'   => $result['bytes'],
+				]
+			);
+			return;
+		}
+
+		$this->send_error( $this->get_temp_dir_delete_error_message( $result['code'] ), $this->get_temp_dir_delete_error_status( $result['code'] ) );
+	}
+
+	/**
+	 * Message for a refused temp directory delete.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $code Outcome code from {@see TempDirInventory::delete()}.
+	 * @return string Message.
+	 */
+	private function get_temp_dir_delete_error_message( string $code ): string {
+		switch ( $code ) {
+			case TempDirInventory::STATE_IN_USE:
+				return \__( 'This directory belongs to a backup that has not finished. It will be cleaned up when the job ends.', 'backupridge' );
+			case TempDirInventory::STATE_RECENT:
+				return \__( 'This directory was written to moments ago, so it may still belong to a running backup. Try again in a few minutes.', 'backupridge' );
+			case 'not_found':
+				return \__( 'This directory no longer exists.', 'backupridge' );
+			case 'delete_failed':
+				return \__( 'Some files could not be deleted. Check the permissions on the backupridge/tmp directory.', 'backupridge' );
+			default:
+				return \__( 'Invalid directory name.', 'backupridge' );
+		}
+	}
+
+	/**
+	 * HTTP status for a refused temp directory delete.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $code Outcome code from {@see TempDirInventory::delete()}.
+	 * @return int Status code.
+	 */
+	private function get_temp_dir_delete_error_status( string $code ): int {
+		switch ( $code ) {
+			case TempDirInventory::STATE_IN_USE:
+			case TempDirInventory::STATE_RECENT:
+				return 409;
+			case 'not_found':
+				return 404;
+			case 'delete_failed':
+				return 500;
+			default:
+				return 400;
+		}
 	}
 
 	/**

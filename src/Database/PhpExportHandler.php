@@ -27,6 +27,27 @@ defined( 'ABSPATH' ) || exit;
 class PhpExportHandler {
 
 	/**
+	 * Default maximum tuples per multi-row INSERT statement (#693).
+	 *
+	 * Mirrors RestoreEngine::INSERT_VALUES_BATCH_SIZE so restore executes
+	 * exported statements as-is without re-splitting them.
+	 *
+	 * @var int
+	 */
+	private const INSERT_MAX_TUPLES = 25;
+
+	/**
+	 * Default maximum bytes per multi-row INSERT statement (#693).
+	 *
+	 * Mirrors RestoreEngine::INSERT_BATCH_MAX_BYTES (128 KiB) and stays far
+	 * below common max_allowed_packet minimums so dumps remain importable by
+	 * the plain mysql CLI on constrained hosts.
+	 *
+	 * @var int
+	 */
+	private const INSERT_STATEMENT_MAX_BYTES = 131072;
+
+	/**
 	 * Resumption manager
 	 *
 	 * @var ResumptionManager
@@ -418,6 +439,10 @@ class PhpExportHandler {
 	/**
 	 * Emit DROP + CREATE + data for one table
 	 *
+	 * Rows are batched into multi-row INSERT statements bounded by tuple count
+	 * and bytes (#693), matching the restore-side execution limits. Statements
+	 * never span SELECT chunks, so chunk-granular resume offsets stay valid.
+	 *
 	 * @param string        $job_id       Job ID.
 	 * @param string        $table        Table name.
 	 * @param int           $start_offset Row offset to start from.
@@ -439,6 +464,8 @@ class PhpExportHandler {
 		$buffer       = '';
 		$buffer_limit = $this->insert_buffer_kb * 1024;
 		$offset       = $start_offset;
+		$max_tuples   = $this->get_insert_max_tuples();
+		$max_bytes    = $this->get_insert_statement_max_bytes();
 		$connection   = $this->connection;
 		if ( ! $connection ) {
 			$checkpoints[ $cp_key ] = [ 'offset' => 0, 'completed' => true ];
@@ -453,36 +480,56 @@ class PhpExportHandler {
 				break;
 			}
 
-			$fields    = $result->fetch_fields();
-			$row_count = 0;
+			$fields      = $result->fetch_fields();
+			$row_count   = 0;
+			$prefix      = '';
+			$stmt_tuples = [];
+			$stmt_bytes  = 0;
 			while ( null !== ( $row = $result->fetch_assoc() ) ) {
-				$values_str = $this->format_row_values( $row, $fields, $connection );
-				$table_esc  = \backupridge_esc_sql_identifier( $table );
-				$cols       = array_map(
-					function ( $c ) {
-						return \backupridge_esc_sql_identifier( $c );
-					},
-					array_keys( $row )
-				);
-				$cols_str   = implode( ',', $cols );
-				$insert     = "INSERT INTO {$table_esc} ({$cols_str}) VALUES {$values_str};\n";
-				$buffer    .= $insert;
-				++$row_count;
-
-				if ( strlen( $buffer ) >= $buffer_limit ) {
-					fwrite( $this->file_handle, $buffer );
-					$buffer = '';
+				if ( '' === $prefix ) {
+					$table_esc = \backupridge_esc_sql_identifier( $table );
+					$cols      = array_map(
+						function ( $c ) {
+							return \backupridge_esc_sql_identifier( $c );
+						},
+						array_keys( $row )
+					);
+					$cols_str  = implode( ',', $cols );
+					$prefix    = "INSERT INTO {$table_esc} ({$cols_str}) VALUES ";
 				}
+				$tuple     = $this->format_row_values( $row, $fields, $connection );
+				$tuple_len = strlen( $tuple );
+				if ( [] !== $stmt_tuples && ( count( $stmt_tuples ) >= $max_tuples || ( $stmt_bytes + 1 + $tuple_len ) > $max_bytes ) ) {
+					$buffer     .= $prefix . implode( ',', $stmt_tuples ) . ";\n";
+					$stmt_tuples = [];
+					if ( strlen( $buffer ) >= $buffer_limit ) {
+						fwrite( $this->file_handle, $buffer );
+						$buffer = '';
+					}
+				}
+				if ( [] === $stmt_tuples ) {
+					$stmt_bytes = strlen( $prefix ) + $tuple_len;
+				} else {
+					$stmt_bytes += 1 + $tuple_len;
+				}
+				$stmt_tuples[] = $tuple;
+				++$row_count;
+			}
+			// Statements never span SELECT chunks so per-chunk resume offsets stay valid.
+			if ( [] !== $stmt_tuples ) {
+				$buffer .= $prefix . implode( ',', $stmt_tuples ) . ";\n";
 			}
 			$result->free();
 
 			$this->resumption->record_activity();
 			if ( null !== $abort_check && $abort_check() ) {
 				$checkpoints[ $cp_key ] = [ 'offset' => $offset + $this->chunk_size, 'completed' => false ];
+				$this->flush_buffer( $buffer );
 				$this->save_and_abort( $job_id, $checkpoints );
 			}
 			if ( $this->resumption->should_resume() ) {
 				$checkpoints[ $cp_key ] = [ 'offset' => $offset + $this->chunk_size, 'completed' => false ];
+				$this->flush_buffer( $buffer );
 				$this->save_and_resume( $job_id, $checkpoints );
 			}
 
@@ -495,6 +542,65 @@ class PhpExportHandler {
 			fwrite( $this->file_handle, $buffer );
 		}
 		$checkpoints[ $cp_key ] = [ 'offset' => 0, 'completed' => true ];
+	}
+
+	/**
+	 * Write any buffered SQL to the output file and empty the buffer.
+	 *
+	 * Must run before a checkpoint that advances the row offset is persisted:
+	 * the checkpoint marks the buffered rows as exported, so leaving them only
+	 * in memory across a resume or abort would silently drop them from the dump.
+	 *
+	 * @param string $buffer Buffered SQL (by reference; emptied after write).
+	 * @return void
+	 */
+	private function flush_buffer( string &$buffer ): void {
+		if ( '' !== $buffer && $this->file_handle ) {
+			fwrite( $this->file_handle, $buffer );
+			$buffer = '';
+		}
+	}
+
+	/**
+	 * Maximum tuples per multi-row INSERT statement (#693).
+	 *
+	 * Clamped to the same range as the restore-side batch size so exported
+	 * statements are executed as-is on restore without re-splitting.
+	 *
+	 * @return int
+	 */
+	private function get_insert_max_tuples(): int {
+		$tuples = self::INSERT_MAX_TUPLES;
+		if ( function_exists( 'apply_filters' ) ) {
+			/**
+			 * Filters the maximum number of row tuples per exported INSERT statement.
+			 *
+			 * @param int $tuples Maximum tuples per statement. Default 25.
+			 */
+			$tuples = (int) apply_filters( 'backupridge_db_export_insert_max_tuples', $tuples );
+		}
+		return max( 1, min( 200, $tuples ) );
+	}
+
+	/**
+	 * Maximum bytes per multi-row INSERT statement (#693).
+	 *
+	 * Clamped to the same range as the restore-side byte cap. A single row
+	 * larger than the cap is still emitted as its own one-tuple statement.
+	 *
+	 * @return int
+	 */
+	private function get_insert_statement_max_bytes(): int {
+		$bytes = self::INSERT_STATEMENT_MAX_BYTES;
+		if ( function_exists( 'apply_filters' ) ) {
+			/**
+			 * Filters the maximum byte length of an exported INSERT statement.
+			 *
+			 * @param int $bytes Maximum statement bytes. Default 131072 (128 KiB).
+			 */
+			$bytes = (int) apply_filters( 'backupridge_db_export_insert_max_bytes', $bytes );
+		}
+		return max( 8192, min( 1048576, $bytes ) );
 	}
 
 	/**

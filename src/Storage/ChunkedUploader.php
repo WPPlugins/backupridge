@@ -31,6 +31,33 @@ defined( 'ABSPATH' ) || exit;
 class ChunkedUploader {
 
 	/**
+	 * Minimum seconds between in-part progress lines written to the job log.
+	 *
+	 * The status payload is updated on every chunk for the AJAX poller, but the job log
+	 * is read after the fact by a human (or pasted into a support thread), so it wants a
+	 * heartbeat, not a transcript: a 2.7 GB upload at 5 MB chunks is ~560 chunks.
+	 *
+	 * @since 1.33.0
+	 * @var int
+	 */
+	private const PART_PROGRESS_LOG_INTERVAL = 15;
+
+	/**
+	 * Unix timestamp of the last in-part progress line, or 0.0 if none has been written
+	 * in this request yet.
+	 *
+	 * The throttle is per-request and shared across every upload() call, not per file:
+	 * a slice that races through dozens of small archive parts already gets one
+	 * completion line each from BackupEngine and does not need an in-part line as well
+	 * (#607). A resumption starts a fresh request, so every slice logs at least once —
+	 * which is the point: five silent slices is what #607 is about.
+	 *
+	 * @since 1.33.0
+	 * @var float
+	 */
+	private float $last_part_log_at = 0.0;
+
+	/**
 	 * Resumption manager.
 	 *
 	 * @since 1.0.0
@@ -47,6 +74,20 @@ class ChunkedUploader {
 	private StatusManager $status;
 
 	/**
+	 * Optional replacement for the job-level slice hand-off.
+	 *
+	 * A parallel upload worker (#272) owns one destination inside its own request; it must NOT
+	 * call ResumptionManager::schedule_resumption(), which bumps the *job's* resumption count and
+	 * fires a job-level self-call — that would start a second BackupEngine on the same job while
+	 * the coordinator is still waiting. The worker installs its own handler here so a mid-file
+	 * yield re-dispatches only that worker. Null (default) keeps the job-level behaviour.
+	 *
+	 * @since 1.33.0
+	 * @var callable|null
+	 */
+	private $yield_handler = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.0.0
@@ -57,6 +98,21 @@ class ChunkedUploader {
 	public function __construct( ResumptionManager $resumption, StatusManager $status ) {
 		$this->resumption = $resumption;
 		$this->status     = $status;
+	}
+
+	/**
+	 * Install a slice hand-off handler used instead of job-level resumption.
+	 *
+	 * The handler is expected to throw (it must not return into the chunk loop); the checkpoint is
+	 * already persisted and the file handle closed when it runs.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param callable|null $handler Callable(string $job_id): void, or null to restore the default.
+	 * @return void
+	 */
+	public function set_yield_handler( ?callable $handler ): void {
+		$this->yield_handler = $handler;
 	}
 
 	/**
@@ -80,6 +136,10 @@ class ChunkedUploader {
 	 * @param string           $provider_key Optional. Unique destination identifier used to scope the
 	 *                                       resumption checkpoint so multiple destinations uploading the
 	 *                                       same archive do not share multipart state. Empty = unscoped.
+	 * @param string           $state_scope  Optional. Upload-state option scope (#272). A parallel
+	 *                                       worker passes its destination id so its read-modify-write
+	 *                                       of the checkpoint cannot clobber a concurrent worker's.
+	 *                                       Empty = the shared per-job option.
 	 *
 	 * @throws \RuntimeException If upload fails after all retries.
 	 * @throws BackupAbortedException When abort is requested via $abort_check.
@@ -90,12 +150,14 @@ class ChunkedUploader {
 		string $remote_path,
 		AbstractProvider $provider,
 		?callable $abort_check = null,
-		string $provider_key = ''
+		string $provider_key = '',
+		string $state_scope = ''
 	): void {
-		$settings    = \get_option( 'backupridge_settings', [] );
-		$chunk_size  = $this->get_chunk_size( $settings, $provider );
-		$max_retries = (int) ( $settings['upload_max_retries'] ?? 3 );
-		$retry_delay = (int) ( $settings['upload_retry_delay'] ?? 5 );
+		$state_option = UploadState::option_name( $job_id, $state_scope );
+		$settings     = \get_option( 'backupridge_settings', [] );
+		$chunk_size   = $this->get_chunk_size( $settings, $provider );
+		$max_retries  = (int) ( $settings['upload_max_retries'] ?? 3 );
+		$retry_delay  = (int) ( $settings['upload_retry_delay'] ?? 5 );
 		// Cooperative throttle (#449/#589): a small pause after each uploaded chunk yields
 		// IO/CPU to live site traffic. 'unrestricted' (default) pauses 0.
 		$backup_intensity = (string) ( $settings['backup_intensity'] ?? 'unrestricted' );
@@ -115,6 +177,11 @@ class ChunkedUploader {
 		$is_multipart = $provider instanceof MultipartUploadInterface && $provider->supports_chunked_upload();
 		if ( ! $is_multipart || ( $chunk_size > 0 && $file_size <= $chunk_size ) ) {
 			$this->upload_single( $provider, $local_file, $remote_path, $max_retries, $retry_delay );
+			// This path has no per-chunk boundary to report against (#657): the whole file lands
+			// in one call, so the whole size is reported once upload_single() returns without
+			// throwing -- the same "report what committed, not what was attempted" rule (#490)
+			// as the chunked path below, just at file granularity instead of chunk granularity.
+			$this->resumption->record_committed_progress( 0, (int) $file_size );
 			return;
 		}
 
@@ -131,7 +198,7 @@ class ChunkedUploader {
 		// its upload URL → "A valid URL was not provided", or S3/R2 reading each other's UploadId →
 		// NoSuchUpload). Scoping by provider_key keeps each destination's multipart state isolated.
 		$cp_key       = 'upload_' . md5( '' !== $provider_key ? $provider_key . '|' . $remote_path : $remote_path );
-		$upload_state = \get_option( 'backupridge_upload_state_' . $job_id, [] );
+		$upload_state = \get_option( $state_option, [] );
 		$offset       = (int) ( $upload_state[ $cp_key ]['offset'] ?? 0 );
 
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Required for chunked reading.
@@ -160,7 +227,7 @@ class ChunkedUploader {
 				// from the key alone (#428).
 				$upload_state[ $cp_key ]['remote_path']  = $remote_path;
 				$upload_state[ $cp_key ]['provider_key'] = $provider_key;
-				OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $upload_state, false );
+				OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
 			}
 		}
 
@@ -176,15 +243,19 @@ class ChunkedUploader {
 				}
 				$upload_state[ $cp_key ]['offset'] = $offset;
 				$upload_state[ $cp_key ]['parts']  = $parts;
-				OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $upload_state, false );
+				OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
 				fclose( $handle );
 				throw new BackupAbortedException( 'Backup aborted by user.' );
 			}
 			if ( $this->resumption->should_resume() ) {
 				$upload_state[ $cp_key ]['offset'] = $offset;
 				$upload_state[ $cp_key ]['parts']  = $parts;
-				OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $upload_state, false );
+				OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
 				fclose( $handle );
+				if ( null !== $this->yield_handler ) {
+					( $this->yield_handler )( $job_id );
+					return; // The handler throws; this is for clarity.
+				}
 				$this->resumption->schedule_resumption( $job_id );
 				return; // schedule_resumption throws, but this is for clarity.
 			}
@@ -213,12 +284,25 @@ class ChunkedUploader {
 				(int) $file_size
 			);
 
+			// Feed the committed-throughput guard (#549/#578) the same way the files phase does
+			// (#657): a chunk only reaches here after upload_chunk_with_retry() returned, i.e.
+			// the provider accepted it and (for multipart) recorded it in $parts, so this is
+			// committed work, not merely attempted work (#490).
+			$this->resumption->record_committed_progress( 0, strlen( $chunk ) );
+
 			// Step 5d: Advance offset.
 			$offset += strlen( $chunk );
 			++$part_number;
 
 			// Step 5e: Update progress.
 			$this->status->update_phase_progress( $offset, $file_size );
+
+			// update_phase_progress() only feeds the AJAX poller, so a downloaded job log
+			// showed nothing at all while a large part was in flight — the upload phase ran
+			// 19 minutes over 5 slices with only resumption boilerplate to show for it, and
+			// a mid-run failure could not be placed (#607). Mirror the finalize phase's
+			// `Embedding database: X / Y` heartbeat, throttled so it stays readable.
+			$this->maybe_log_part_progress( $job_id, $remote_path, $provider_key, $offset, (int) $file_size );
 
 			// Step 5f: Record activity.
 			$this->resumption->record_activity();
@@ -232,6 +316,9 @@ class ChunkedUploader {
 		if ( $upload_id && $provider instanceof MultipartUploadInterface ) {
 			if ( empty( $parts ) ) {
 				$provider->abort_multipart_upload( $remote_path, $upload_id );
+				// The upload_id is dead at the provider now, so the checkpoint holding it must go
+				// too — see the completion-failure branch below for why (#599).
+				$this->clear_checkpoint( $state_option, $upload_state, $cp_key );
 				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
 				throw new \RuntimeException( "Multipart upload produced zero parts for: {$local_file}" );
 			}
@@ -245,18 +332,79 @@ class ChunkedUploader {
 					// Best-effort: the completion failure below is the primary error to surface.
 					unset( $abort_ex );
 				}
+				// Drop the checkpoint alongside the abort. Leaving it behind wedges the destination
+				// for this remote path: the next attempt rehydrates the now-aborted upload_id (so no
+				// new multipart upload is initiated) with the offset already at EOF (so the chunk
+				// loop adds no parts), and fails at completion again, identically, forever (#599).
+				// Cleared even when the abort itself threw — the entry can only cause that loop from
+				// here on, and StorageManager's reaper re-aborts what it can from its own bookkeeping.
+				$this->clear_checkpoint( $state_option, $upload_state, $cp_key );
 				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
 				throw new \RuntimeException( "Failed to complete multipart upload for: {$remote_path}" );
 			}
 		}
 
 		// Step 7: Clear upload checkpoint.
+		$this->clear_checkpoint( $state_option, $upload_state, $cp_key );
+	}
+
+	/**
+	 * Remove one destination's checkpoint entry and persist what remains.
+	 *
+	 * Deletes the whole per-job option once the last entry is gone so a finished job leaves no
+	 * `backupridge_upload_state_*` rows behind.
+	 *
+	 * @since 1.32.1
+	 *
+	 * @param string               $state_option Upload-state option name (job-wide or destination-scoped, #272).
+	 * @param array<string, mixed> $upload_state Current upload state (by reference; the entry is removed in place).
+	 * @param string               $cp_key       Destination-scoped checkpoint key.
+	 */
+	private function clear_checkpoint( string $state_option, array &$upload_state, string $cp_key ): void {
 		unset( $upload_state[ $cp_key ] );
 		if ( empty( $upload_state ) ) {
-			\delete_option( 'backupridge_upload_state_' . $job_id );
+			\delete_option( $state_option );
 		} else {
-			OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $upload_state, false );
+			OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
 		}
+	}
+
+	/**
+	 * Write a byte-level progress line for the part currently in flight, at most once per
+	 * {@see PART_PROGRESS_LOG_INTERVAL} seconds per request.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $job_id       Job identifier.
+	 * @param string $remote_path  Remote destination path (its basename names the archive part).
+	 * @param string $provider_key Destination identifier, or '' when unscoped.
+	 * @param int    $offset       Bytes uploaded so far.
+	 * @param int    $file_size    Total size of this part in bytes.
+	 * @return void
+	 */
+	private function maybe_log_part_progress( string $job_id, string $remote_path, string $provider_key, int $offset, int $file_size ): void {
+		$now = \microtime( true );
+		if ( $this->last_part_log_at > 0.0 && ( $now - $this->last_part_log_at ) < self::PART_PROGRESS_LOG_INTERVAL ) {
+			return;
+		}
+		$this->last_part_log_at = $now;
+
+		$label = \basename( $remote_path );
+		if ( '' !== $provider_key ) {
+			$label .= ' -> ' . $provider_key;
+		}
+
+		$this->status->log(
+			$job_id,
+			'info',
+			\sprintf(
+				/* translators: 1: archive part name and destination, 2: bytes uploaded so far, 3: total size of the part */
+				\__( 'Upload: %1$s -- %2$s / %3$s', 'backupridge' ),
+				$label,
+				\size_format( $offset, 2 ),
+				\size_format( $file_size, 2 )
+			)
+		);
 	}
 
 	/**

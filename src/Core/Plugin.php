@@ -191,6 +191,12 @@ class Plugin {
 	 * @return void
 	 */
 	public function init(): void {
+		// Record the host's max_execution_time before any plugin code calls
+		// set_time_limit() in this request (#611). The AJAX "run now" path calls
+		// set_time_limit( 0 ) and then runs the engine in-process, so a value read
+		// later in a backup is the plugin's own setting, not the host's.
+		\BackupRidge\Utils\TimeoutManager::snapshot_host_execution_limits();
+
 		self::maybe_migrate_cron_hooks();
 		self::maybe_set_upgrade_cooldown();
 
@@ -371,6 +377,10 @@ class Plugin {
 
 		// Backup health advisor (#522): admin notice + email for the ETA/degradation warning.
 		\BackupRidge\Progress\HealthAdvisoryNotifier::register();
+
+		// Settings-drift advisor (#639): same pipeline, triggered when saved settings
+		// disagree with measured host evidence rather than an ETA/degradation warning.
+		\BackupRidge\Progress\SettingsDriftAdvisor::register();
 
 		\BackupRidge\Migration\MigrationRestoreRunner::register();
 

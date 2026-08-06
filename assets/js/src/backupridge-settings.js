@@ -705,6 +705,14 @@
       el = document.getElementById('backupridge-provider-upload-retry-delay');
       if (el) el.value = String(s.provider_upload_retry_delay);
     }
+    if (s.parallel_uploads !== undefined) {
+      el = document.getElementById('backupridge-parallel-uploads');
+      if (el) el.checked = !!s.parallel_uploads;
+    }
+    if (s.parallel_upload_max !== undefined) {
+      el = document.getElementById('backupridge-parallel-upload-max');
+      if (el) el.value = String(s.parallel_upload_max);
+    }
     if (s.upload_delete_local !== undefined) {
       el = document.getElementById('backupridge-upload-delete-local');
       if (el) el.checked = !!s.upload_delete_local;

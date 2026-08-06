@@ -31,11 +31,13 @@ class AdminPage {
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_storage_unavailable_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_health_advisory_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_settings_drift_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_parallel_uploads_notice' ], 1 );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_update_backup_warning' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_storage_unavailable_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_health_advisory_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_settings_drift_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_parallel_uploads_suggestion_notice' ] );
 
 		\add_filter(
 			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
@@ -378,6 +380,113 @@ class AdminPage {
 			return;
 		}
 		\update_user_meta( \get_current_user_id(), 'backupridge_settings_drift_notice_dismissed_at', \time() );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-settings' ) );
+		exit;
+	}
+
+	/**
+	 * Show a dismissible nudge to enable parallel destination uploads (#659): the
+	 * default stays off (see ParallelUploadCoordinator's class doc and epic #370)
+	 * until #656's loopback-dispatch coverage lands, but a site that already has a
+	 * multi-destination schedule saved and a host with a proven-working loopback
+	 * probe can make an informed call today instead of never hearing about the
+	 * feature. Two evidence checks, both required:
+	 *  - at least one saved schedule already writes to more than one destination
+	 *    (the only case ParallelUploadCoordinator::applies_to() would ever act on);
+	 *  - HostPerformanceProfile::is_loopback_known_good() -- a fresh, successful
+	 *    HostCapabilityDetector probe, not a guess.
+	 * Never shown once parallel_uploads is already on.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_parallel_uploads_suggestion_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge-settings' ) ) {
+			return;
+		}
+		$dismissed_at = (int) \get_user_meta( \get_current_user_id(), 'backupridge_parallel_uploads_notice_dismissed_at', true );
+		if ( $dismissed_at > 0 && ( \time() - $dismissed_at ) < \WEEK_IN_SECONDS ) {
+			return;
+		}
+
+		$settings = \get_option( 'backupridge_settings', [] );
+		if ( \is_array( $settings ) && ! empty( $settings['parallel_uploads'] ) ) {
+			return;
+		}
+
+		if ( ! \BackupRidge\Utils\HostPerformanceProfile::is_loopback_known_good() ) {
+			return;
+		}
+
+		if ( ! self::any_schedule_has_multiple_destinations() ) {
+			return;
+		}
+
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_parallel_uploads_notice', '1', \admin_url( 'admin.php?page=backupridge-settings' ) ),
+			'backupridge_dismiss_parallel_uploads_notice'
+		);
+		?>
+		<div class="notice notice-info backupridge-parallel-uploads-notice">
+			<p><?php \esc_html_e( "One of your schedules backs up to more than one storage destination, and this host's self-requests (loopback) are working. Enabling parallel destination uploads can shorten backup time by uploading to multiple destinations at once.", 'backupridge' ); ?></p>
+			<p>
+				<a href="<?php echo \esc_url( \admin_url( 'admin.php?page=backupridge-settings#backupridge-parallel-uploads' ) ); ?>" class="button button-primary">
+					<?php \esc_html_e( 'Review the setting', 'backupridge' ); ?>
+				</a>
+				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
+					<?php \esc_html_e( 'Dismiss for a week', 'backupridge' ); ?>
+				</a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Whether any saved schedule writes to more than one storage destination, i.e.
+	 * the only shape ParallelUploadCoordinator::applies_to() would act on.
+	 *
+	 * @since 1.33.0
+	 * @return bool
+	 */
+	private static function any_schedule_has_multiple_destinations(): bool {
+		$schedules = \get_option( 'backupridge_schedules', [] );
+		if ( ! \is_array( $schedules ) ) {
+			return false;
+		}
+		foreach ( $schedules as $schedule ) {
+			if ( \is_array( $schedule ) && \count( \BackupRidge\Storage\ParallelUploadCoordinator::destinations_of( $schedule ) ) > 1 ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Persist dismissal of the parallel-uploads suggestion notice (snooze one week).
+	 * Same GET+nonce+redirect pattern as handle_dismiss_settings_drift_notice().
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_parallel_uploads_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_parallel_uploads_notice'] ) || '1' !== $_GET['backupridge_dismiss_parallel_uploads_notice'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_parallel_uploads_notice' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		\update_user_meta( \get_current_user_id(), 'backupridge_parallel_uploads_notice_dismissed_at', \time() );
 		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-settings' ) );
 		exit;
 	}
@@ -1284,6 +1393,14 @@ class AdminPage {
 			'continue'         => \__( 'Continue', 'backupridge' ),
 			'retry'            => \__( 'Retry', 'backupridge' ),
 			'retryNewBackup'   => \__( 'Retry (new backup)', 'backupridge' ),
+			'retryOffsiteUpload'        => \__( 'Retry offsite upload', 'backupridge' ),
+			'retryOffsiteUploadStarted' => \__( 'Offsite upload restarted', 'backupridge' ),
+			'retryOffsiteUploadFailed'  => \__( 'Could not restart the offsite upload.', 'backupridge' ),
+			'verify'                    => \__( 'Verify', 'backupridge' ),
+			'verifyBackup'              => \__( 'Verify backup', 'backupridge' ),
+			'verifying'                 => \__( 'Verifying…', 'backupridge' ),
+			'verifySuccess'             => \__( 'Backup verified: archive parts intact.', 'backupridge' ),
+			'verifyRequestFailed'       => \__( 'Could not verify this backup.', 'backupridge' ),
 			'viewLog'          => \__( 'View Log', 'backupridge' ),
 			'actions'          => \__( 'Actions', 'backupridge' ),
 			'testConnection'   => \__( 'Test Connection', 'backupridge' ),
@@ -1354,6 +1471,25 @@ class AdminPage {
 			'ignoreOrphanGroup'       => \__( 'Ignore', 'backupridge' ),
 			'orphanGroupIgnored'      => \__( 'Orphan group ignored. It will no longer appear in scan results.', 'backupridge' ),
 			'orphanIgnoreFailed'      => \__( 'Failed to ignore orphan group.', 'backupridge' ),
+
+			// Local temp directory listing + manual reclaim (#621).
+			'tempDirsScan'            => \__( 'Scan temporary files', 'backupridge' ),
+			'tempDirsScanning'        => \__( 'Scanning…', 'backupridge' ),
+			'tempDirsScanFailed'      => \__( 'Could not read the temporary files directory.', 'backupridge' ),
+			'tempDirsNone'            => \__( 'No temporary files left over. Nothing to reclaim.', 'backupridge' ),
+			/* translators: 1: number of leftover directories, 2: human-readable reclaimable size, e.g. "412 MB". */
+			'tempDirsFound'           => \__( 'Found %1$d leftover director(ies); %2$s can be reclaimed now.', 'backupridge' ),
+			'tempDirsColName'         => \__( 'Directory', 'backupridge' ),
+			'tempDirsColState'        => \__( 'Status', 'backupridge' ),
+			'tempDirsColSize'         => \__( 'Size', 'backupridge' ),
+			'tempDirsColModified'     => \__( 'Last written', 'backupridge' ),
+			'tempDirsStateInUse'      => \__( 'In use', 'backupridge' ),
+			'tempDirsStateRecent'     => \__( 'Recently written', 'backupridge' ),
+			'tempDirsStateOrphaned'   => \__( 'Leftover', 'backupridge' ),
+			'tempDirsDelete'          => \__( 'Delete', 'backupridge' ),
+			'tempDirsDeleteConfirm'   => \__( 'Delete this leftover directory and everything in it? This cannot be undone.', 'backupridge' ),
+			'tempDirsDeleted'         => \__( 'Temporary files deleted.', 'backupridge' ),
+			'tempDirsDeleteFailed'    => \__( 'Delete failed.', 'backupridge' ),
 
 			// Toast close (aria-label); same English word as dismissToast for screen readers.
 			'dismissToast'     => \__( 'Dismiss', 'backupridge' ),
@@ -1426,6 +1562,9 @@ class AdminPage {
 			'starting_backup_ellipsis' => \__( 'Starting backup...', 'backupridge' ),
 			'backup_in_progress_title' => \__( 'Backup in Progress', 'backupridge' ),
 			'backup_complete_title'    => \__( 'Backup Complete', 'backupridge' ),
+			'backup_complete_warnings_title' => \__( 'Backup Complete with Warnings', 'backupridge' ),
+			'backup_complete_warnings_notice' => \__( 'Backup completed, but not every destination received it. Check the job log before relying on this backup.', 'backupridge' ),
+			'backup_complete_warnings_failed_prefix' => \__( 'Failed destinations:', 'backupridge' ),
 			'backup_failed_title'      => \__( 'Backup Failed', 'backupridge' ),
 			'stop_backup'            => \__( 'Stop Backup', 'backupridge' ),
 			'progress_could_not_save' => \__( 'Progress could not be saved; backup is still running. Status will update shortly.', 'backupridge' ),

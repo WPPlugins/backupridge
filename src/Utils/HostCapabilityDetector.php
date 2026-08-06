@@ -49,6 +49,31 @@ class HostCapabilityDetector {
 	private const IO_PROBE_CACHE_OPTION_KEY = 'backupridge_last_io_probe';
 
 	/**
+	 * `io_tier_source` value meaning the tier came from sustained, real-workload
+	 * archive throughput observed across backups (#610).
+	 *
+	 * @since 1.0.0
+	 */
+	public const IO_TIER_SOURCE_MEASURED = 'measured';
+
+	/**
+	 * `io_tier_source` value meaning the tier came from the short synthetic write
+	 * probe only, because no real backup throughput has been observed yet (#610).
+	 *
+	 * @since 1.0.0
+	 */
+	public const IO_TIER_SOURCE_PROBE = 'probe';
+
+	/**
+	 * `io_tier_source` value recorded in environment snapshots when no measurement of
+	 * any kind exists yet — Auto-detect never run, no timed archive-part close (#660).
+	 * A diagnostic record only: nothing tunes from it, and the tier stays null.
+	 *
+	 * @since 1.0.0
+	 */
+	public const IO_TIER_SOURCE_NEVER_MEASURED = 'never_measured';
+
+	/**
 	 * Recommend the closest performance preset id for the current host.
 	 *
 	 * Auto-detect uses this as a baseline, then fine-tunes based on capabilities.
@@ -72,11 +97,12 @@ class HostCapabilityDetector {
 			return 'low_ram';
 		}
 
-		// Measured disk write throughput at or below the threshold: the host is
-		// IO-constrained (#449/#588). RAM is checked first above since a low-RAM host
-		// is handled by a dedicated preset regardless of disk speed.
-		$disk_write_mbps = $capabilities['disk_write_mbps'] ?? null;
-		if ( null !== $disk_write_mbps && (float) $disk_write_mbps <= self::IO_CONSTRAINED_MBPS_THRESHOLD ) {
+		// Effective IO throughput at or below the threshold: the host is
+		// IO-constrained (#449/#588). Sustained, observed archive throughput wins over
+		// the synthetic burst probe when both exist (#610). RAM is checked first above
+		// since a low-RAM host is handled by a dedicated preset regardless of disk speed.
+		$io_mbps = $this->effective_io_mbps( $capabilities );
+		if ( null !== $io_mbps && $io_mbps <= self::IO_CONSTRAINED_MBPS_THRESHOLD ) {
 			return 'io_constrained';
 		}
 
@@ -124,6 +150,13 @@ class HostCapabilityDetector {
 			'mysqldump_available'        => $this->test_mysqldump(),
 			'effective_execution_window' => 0,
 		];
+
+		// Persist this probe outcome (#659): unlike the rest of this array, which is
+		// re-derived fresh every call, the loopback result is otherwise only ever
+		// seen by the "Auto-detect" AJAX response and thrown away. Storing it lets
+		// AdminPage's parallel-uploads nudge rely on a fresh, real probe instead of
+		// re-testing loopback on every page load.
+		HostPerformanceProfile::record_loopback_status( $capabilities['loopback_status'] );
 
 		$capabilities += $this->test_disk_io();
 
@@ -201,11 +234,13 @@ class HostCapabilityDetector {
 		$disk_write_mbps = $capabilities['disk_write_mbps'] ?? null;
 		if ( null !== $disk_write_mbps ) {
 			$lines[] = sprintf(
-				/* translators: %s: measured disk write throughput in MB/s. */
-				__( 'Measured disk write throughput: ~%s MB/s.', 'backupridge' ),
+				/* translators: %s: burst disk write throughput in MB/s. */
+				__( 'Disk write burst probe: ~%s MB/s (a few MB written in one request -- an upper bound, not sustained throughput).', 'backupridge' ),
 				number_format_i18n( (float) $disk_write_mbps, 2 )
 			);
 		}
+
+		$lines = array_merge( $lines, $this->explain_io_tier( $capabilities ) );
 
 		$mem_bytes = (int) ( $capabilities['memory_limit_bytes'] ?? 0 );
 		if ( $mem_bytes > 0 ) {
@@ -213,6 +248,56 @@ class HostCapabilityDetector {
 				/* translators: %s: PHP memory_limit, human-readable. */
 				__( 'PHP memory limit: %s.', 'backupridge' ),
 				size_format( $mem_bytes )
+			);
+		}
+
+		return $lines;
+	}
+
+	/**
+	 * Explain which IO signal the recommendation is acting on, and say so plainly
+	 * when the synthetic probe and the observed archive throughput disagree (#610).
+	 *
+	 * A support bundle that reports `io_tier: fast` next to an active
+	 * `performance_preset: io_constrained` is unreadable without this: the lines below
+	 * name the number the engine is actually using and the one it is overriding.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $capabilities Detected capabilities from detect().
+	 * @return array<int, string> Human-readable explanation lines (possibly empty).
+	 */
+	private function explain_io_tier( array $capabilities ): array {
+		$tier = $capabilities['io_tier'] ?? null;
+		if ( null === $tier ) {
+			return [];
+		}
+
+		$lines            = [];
+		$measured_io_mbps = $capabilities['measured_io_mbps'] ?? null;
+
+		if ( self::IO_TIER_SOURCE_MEASURED === ( $capabilities['io_tier_source'] ?? null ) && null !== $measured_io_mbps ) {
+			$lines[] = sprintf(
+				/* translators: 1: IO tier id (constrained/moderate/fast), 2: measured sustained throughput in MB/s. */
+				__( 'IO tier: %1$s, from measured archive throughput (~%2$s MB/s) across real backup runs -- this is what the recommendation acts on.', 'backupridge' ),
+				$tier,
+				number_format_i18n( (float) $measured_io_mbps, 2 )
+			);
+		} else {
+			$lines[] = sprintf(
+				/* translators: %s: IO tier id (constrained/moderate/fast). */
+				__( 'IO tier: %s, from the write probe only (no backup has run yet -- this will be replaced by measured throughput once one has).', 'backupridge' ),
+				$tier
+			);
+		}
+
+		$probe_tier = $capabilities['probe_io_tier'] ?? null;
+		if ( null !== $probe_tier && $probe_tier !== $tier ) {
+			$lines[] = sprintf(
+				/* translators: 1: IO tier the disk probe reported, 2: IO tier measured from real backups. */
+				__( 'The disk probe rated this host %1$s, but real backup throughput measures %2$s; the measurement wins, because a short probe can run inside a host IO allowance that sustained work does not.', 'backupridge' ),
+				$probe_tier,
+				$tier
 			);
 		}
 
@@ -236,9 +321,68 @@ class HostCapabilityDetector {
 		$mem_bytes   = (int) ( $capabilities['memory_limit_bytes'] ?? 0 );
 
 		$preset_id = $this->recommend_preset_id( $capabilities );
+		$baselines = self::preset_baselines();
 
-		// Baselines (must stay broadly aligned with SettingsManager::get_presets()).
-		$baselines = [
+		$suggestions = $baselines[ $preset_id ] ?? $baselines['default'];
+
+		// Memory-aware upload chunk.
+		if ( $mem_bytes > 0 && $mem_bytes < 128 * 1024 * 1024 ) {
+			$suggestions['upload_chunk_size_mb'] = 1;
+		} elseif ( $mem_bytes > 0 && $mem_bytes < 256 * 1024 * 1024 ) {
+			$suggestions['upload_chunk_size_mb'] = min( (int) $suggestions['upload_chunk_size_mb'], 5 );
+		}
+
+		$php_upload_cap                      = (int) ( PhpUploadLimits::get_import_chunk_limits()['effective_max_chunk_mb'] ?? 100 );
+		$suggestions['upload_chunk_size_mb'] = min( (int) $suggestions['upload_chunk_size_mb'], $php_upload_cap );
+
+		// Cap file_batch_size by PHP memory limit and optionally by system RAM.
+		$suggestions['file_batch_size'] = $this->cap_file_batch_size_by_memory(
+			(int) ( $suggestions['file_batch_size'] ?? 200 ),
+			$mem_bytes
+		);
+
+		// Keep slice within the effective window when the host is restricted.
+		if ( $window > 0 && (int) $suggestions['resumption_slice_seconds'] > 0 ) {
+			$suggestions['resumption_slice_seconds'] = min( (int) $suggestions['resumption_slice_seconds'], max( 30, $window ) );
+		}
+
+		// When loopback fails, prefer shorter max interval (WP-Cron can be sluggish).
+		if ( ! $loopback_ok ) {
+			$suggestions['resume_interval_max'] = min( (int) $suggestions['resume_interval_max'], 300 );
+		}
+
+		// Honor a measured IO constraint even when another signal picked the baseline
+		// preset (#610).
+		if ( 'io_constrained' !== $preset_id
+			&& 'constrained' === self::classify_io_tier( $this->effective_io_mbps( $capabilities ) ) ) {
+			$suggestions = $this->apply_io_constrained_floor( $suggestions, $baselines['io_constrained'] );
+		}
+
+		// Deliberately excluded from apply_io_constrained_floor() above: a preset
+		// baseline has no evidence-only safe direction for archive_max_size_mb (it's a
+		// ceiling the runtime cap tightens, not a preset concern). This is the more
+		// precise signal that gap left open -- the actual value a real completed job's
+		// measured close throughput supported (#664/#668), not a preset guess.
+		$measured_archive_cap = HostPerformanceProfile::get_fresh_effective_archive_max_size_mb();
+		if ( null !== $measured_archive_cap ) {
+			$suggestions['archive_max_size_mb'] = min( (int) $suggestions['archive_max_size_mb'], $measured_archive_cap );
+		}
+
+		return $suggestions;
+	}
+
+	/**
+	 * Per-preset baseline settings, keyed by preset id (must stay broadly aligned with
+	 * SettingsManager::get_presets()). Single source of truth for suggest_settings()
+	 * and detect_io_constrained_drift() (#639) so the two never quote different
+	 * io_constrained figures for the same knob.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<string, array<string, mixed>> Preset id => flat settings array.
+	 */
+	private static function preset_baselines(): array {
+		return [
 			'low_ram'     => [
 				'archive_max_size_mb'      => 250,
 				'db_chunk_size'            => 5000,
@@ -326,33 +470,58 @@ class HostCapabilityDetector {
 				'compression_level'        => 6,
 			],
 		];
+	}
 
-		$suggestions = $baselines[ $preset_id ] ?? $baselines['default'];
+	/**
+	 * Combine a chosen preset with the IO-constrained baseline on a host whose measured
+	 * throughput says it is IO-constrained (#610).
+	 *
+	 * The two constraints are not alternatives to choose between: they mostly govern
+	 * different knobs, and where they overlap, one direction is safer for both. This
+	 * takes that direction per knob rather than letting whichever preset won the
+	 * `recommend_preset_id()` vote silently discard the other's evidence:
+	 *
+	 * - `db_chunk_size`, `db_insert_buffer_kb`, `file_batch_size`,
+	 *   `upload_chunk_size_mb` -- smaller is safer under both memory pressure and IO
+	 *   pressure, so the tighter of the two values is taken.
+	 * - `backup_intensity` -- pure IO/CPU yielding with no memory cost, so an
+	 *   unrestricted suggestion is escalated to the IO baseline's pacing. This is the
+	 *   knob #589 built for exactly this purpose.
+	 *
+	 * Three knobs are deliberately left to the chosen preset:
+	 *
+	 * - `resumption_slice_seconds` is the one genuine conflict -- the IO baseline wants
+	 *   long slices so a multi-minute part close fits in one, while a low-RAM host wants
+	 *   short ones to keep peak per-request memory down. Memory wins: an OOM is a hard
+	 *   failure, whereas a close too large for a short slice is already handled at
+	 *   runtime, because ArchiveOperationEstimator::compute_max_part_bytes() sizes parts
+	 *   against the slice budget it is actually given, using measured close throughput.
+	 * - `archive_max_size_mb` for the same reason -- it is a ceiling the runtime cap
+	 *   tightens, and the IO baseline's value is *higher*, so applying it here would
+	 *   relax rather than constrain.
+	 * - `compression_level` cuts both ways on a slow disk (less CPU per byte, but more
+	 *   bytes written), so there is no safe direction to take without measuring it.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $suggestions Suggested settings from the chosen preset.
+	 * @param array<string, mixed> $io_baseline The io_constrained baseline to floor against.
+	 * @return array<string, mixed> Suggestions honoring both constraints.
+	 */
+	private function apply_io_constrained_floor( array $suggestions, array $io_baseline ): array {
+		$tighten_to_smaller = [
+			'db_chunk_size',
+			'db_insert_buffer_kb',
+			'file_batch_size',
+			'upload_chunk_size_mb',
+		];
 
-		// Memory-aware upload chunk.
-		if ( $mem_bytes > 0 && $mem_bytes < 128 * 1024 * 1024 ) {
-			$suggestions['upload_chunk_size_mb'] = 1;
-		} elseif ( $mem_bytes > 0 && $mem_bytes < 256 * 1024 * 1024 ) {
-			$suggestions['upload_chunk_size_mb'] = min( (int) $suggestions['upload_chunk_size_mb'], 5 );
+		foreach ( $tighten_to_smaller as $key ) {
+			$suggestions[ $key ] = min( (int) $suggestions[ $key ], (int) $io_baseline[ $key ] );
 		}
 
-		$php_upload_cap                      = (int) ( PhpUploadLimits::get_import_chunk_limits()['effective_max_chunk_mb'] ?? 100 );
-		$suggestions['upload_chunk_size_mb'] = min( (int) $suggestions['upload_chunk_size_mb'], $php_upload_cap );
-
-		// Cap file_batch_size by PHP memory limit and optionally by system RAM.
-		$suggestions['file_batch_size'] = $this->cap_file_batch_size_by_memory(
-			(int) ( $suggestions['file_batch_size'] ?? 200 ),
-			$mem_bytes
-		);
-
-		// Keep slice within the effective window when the host is restricted.
-		if ( $window > 0 && (int) $suggestions['resumption_slice_seconds'] > 0 ) {
-			$suggestions['resumption_slice_seconds'] = min( (int) $suggestions['resumption_slice_seconds'], max( 30, $window ) );
-		}
-
-		// When loopback fails, prefer shorter max interval (WP-Cron can be sluggish).
-		if ( ! $loopback_ok ) {
-			$suggestions['resume_interval_max'] = min( (int) $suggestions['resume_interval_max'], 300 );
+		if ( 'unrestricted' === $suggestions['backup_intensity'] ) {
+			$suggestions['backup_intensity'] = $io_baseline['backup_intensity'];
 		}
 
 		return $suggestions;
@@ -634,126 +803,51 @@ class HostCapabilityDetector {
 	}
 
 	/**
-	 * Probe disk write/read throughput in the uploads directory.
+	 * Determine the host's IO tier, preferring measured throughput over the probe.
 	 *
-	 * Bounded, host-safe microbenchmark: writes a few MB to a temp file, times it,
-	 * reads it back, deletes it. Only ever runs on the manual "Auto-detect" AJAX
-	 * action (or support bundle generation) -- never during a backup -- same pattern
-	 * as the loopback/mysqldump probes above (#449/#588).
+	 * Runs the bounded zip-close probe below and combines it with sustained archive
+	 * throughput observed during real backups; the measurement wins whenever it
+	 * exists (#610). Only ever runs on the manual "Auto-detect" AJAX action (or
+	 * support bundle generation) -- never during a backup -- same pattern as the
+	 * loopback/mysqldump probes above (#449/#588).
 	 *
-	 * Skips cleanly (returns nulls) if the uploads dir isn't writable, or if the
-	 * probe overruns its wall-time budget before writing enough data to measure.
+	 * The tier this call returns is resolved from whatever measured evidence already
+	 * existed *before* this probe ran, so a probe result never immediately relabels
+	 * itself "measured" within the very call that seeds it (#610's trust boundary:
+	 * "measured" means real backup evidence, not a synthetic sample). The estimator
+	 * seed below is a side effect for future calls, not this one's return value.
 	 *
 	 * @since 1.0.0
 	 *
-	 * @return array<string, mixed> disk_write_mbps, disk_read_mbps, io_tier (float|null, float|null, string|null).
+	 * @return array<string, mixed> disk_write_mbps, measured_io_mbps, probe_io_tier,
+	 *                              io_tier, io_tier_source.
 	 */
 	private function test_disk_io(): array {
-		$result = [
-			'disk_write_mbps' => null,
-			'disk_read_mbps'  => null,
-			'io_tier'         => null,
-		];
+		$was_unmeasured = ! ArchiveOperationEstimator::has_measured_close_throughput();
 
-		$upload_dir = \wp_upload_dir();
-		$basedir    = (string) ( $upload_dir['basedir'] ?? '' );
-		if ( '' === $basedir ) {
-			return $result;
+		$probe                = $this->probe_zip_close_seconds_per_mb();
+		$probe_seconds_per_mb = null;
+		$probe_mbps           = null;
+		if ( null !== $probe && $probe['seconds_per_mb'] > 0.0 ) {
+			$probe_seconds_per_mb = $probe['seconds_per_mb'];
+			$probe_mbps           = round( 1 / $probe_seconds_per_mb, 2 );
 		}
 
-		$probe_dir = rtrim( $basedir, '/' ) . '/backupridge';
-		if ( ! is_dir( $probe_dir ) ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Directory may not be creatable on some hosts; probe skips cleanly on failure.
-			if ( ! @wp_mkdir_p( $probe_dir ) ) {
-				return $result;
-			}
-		}
-		if ( ! \wp_is_writable( $probe_dir ) ) {
-			return $result;
-		}
+		$result = self::resolve_io_tier( $probe_mbps ) + [ 'disk_write_mbps' => $probe_mbps ];
 
-		$probe_file       = $probe_dir . '/.io-probe-' . wp_generate_password( 12, false, false ) . '.tmp';
-		$chunk            = str_repeat( 'B', 1024 * 1024 );
-		$max_chunks       = 4;
-		$max_wall_seconds = 2.0;
-		$wall_start       = microtime( true );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- Direct file I/O required to measure raw disk throughput; probe skips cleanly on failure.
-		$handle = @fopen( $probe_file, 'wb' );
-		if ( false === $handle ) {
-			return $result;
+		if ( null !== $probe_seconds_per_mb && $was_unmeasured ) {
+			// Seed the estimator so this host's very first job already benefits from a
+			// realistic starting rate instead of the uncalibrated 2.0 s/MB default
+			// (#664/#665's throughput objective is gated on a rate existing at all).
+			// Never overwrites real evidence: gated on $was_unmeasured, captured before
+			// this probe ran (#666).
+			ArchiveOperationEstimator::record_close_duration( 1024 * 1024, $probe_seconds_per_mb );
 		}
 
-		$written     = 0;
-		$write_start = microtime( true );
-		for ( $i = 0; $i < $max_chunks; ++$i ) {
-			if ( ( microtime( true ) - $wall_start ) > $max_wall_seconds ) {
-				break;
-			}
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite, WordPress.PHP.NoSilencedErrors.Discouraged -- Direct file I/O required to measure raw disk throughput.
-			$bytes_written = @fwrite( $handle, $chunk );
-			if ( false === $bytes_written ) {
-				break;
-			}
-			$written += $bytes_written;
-		}
-		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort flush before timing fsync.
-		@fflush( $handle );
-		if ( \function_exists( 'fsync' ) ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- fsync() may be unavailable/restricted on some hosts (PHP < 8.1 or disabled); best-effort only.
-			@fsync( $handle );
-		}
-		$write_elapsed = microtime( true ) - $write_start;
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen above.
-		fclose( $handle );
-
-		if ( $written < 1024 * 1024 || $write_elapsed <= 0.0 ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Cleanup of our own temp probe file.
-			@unlink( $probe_file );
-			return $result;
-		}
-
-		$result['disk_write_mbps'] = round( ( $written / ( 1024 * 1024 ) ) / $write_elapsed, 2 );
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen, WordPress.PHP.NoSilencedErrors.Discouraged -- Read back the same probe file to measure read throughput.
-		$read_handle = @fopen( $probe_file, 'rb' );
-		if ( false !== $read_handle ) {
-			$read_bytes = 0;
-			$read_start = microtime( true );
-			while ( ! feof( $read_handle ) ) {
-				if ( ( microtime( true ) - $wall_start ) > $max_wall_seconds * 1.5 ) {
-					break;
-				}
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Direct file I/O required to measure raw disk throughput.
-				$data = fread( $read_handle, 1024 * 1024 );
-				if ( false === $data || '' === $data ) {
-					break;
-				}
-				$read_bytes += \strlen( $data );
-			}
-			$read_elapsed = microtime( true ) - $read_start;
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen above.
-			fclose( $read_handle );
-
-			if ( $read_bytes > 0 && $read_elapsed > 0.0 ) {
-				$result['disk_read_mbps'] = round( ( $read_bytes / ( 1024 * 1024 ) ) / $read_elapsed, 2 );
-			}
-		}
-
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Cleanup of our own temp probe file.
-		@unlink( $probe_file );
-
-		$result['io_tier'] = $this->classify_io_tier( $result['disk_write_mbps'] );
-
-		if ( null !== $result['io_tier'] ) {
+		if ( null !== $probe_mbps || null !== $result['io_tier'] ) {
 			\update_option(
 				self::IO_PROBE_CACHE_OPTION_KEY,
-				[
-					'disk_write_mbps' => $result['disk_write_mbps'],
-					'disk_read_mbps'  => $result['disk_read_mbps'],
-					'io_tier'         => $result['io_tier'],
-					'measured_at'     => \time(),
-				],
+				$result + [ 'measured_at' => \time() ],
 				false
 			);
 		}
@@ -762,17 +856,282 @@ class HostCapabilityDetector {
 	}
 
 	/**
+	 * Resolve the effective IO tier from a burst probe figure plus whatever sustained
+	 * archive throughput this host has actually demonstrated (#610).
+	 *
+	 * Mirrors how a measured kill window already beats the `set_time_limit()` probe in
+	 * calculate_effective_window(): the probe writes a few MB in one request, which on
+	 * a throttled host (e.g. a CloudLinux LVE account) completes inside the account's
+	 * IO allowance and reports a rate multi-gigabyte backups never see. Archive part
+	 * closes are timed on every close of every job, so they measure the same property
+	 * under the workload that actually matters.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float|null $probe_mbps Burst write probe result in MB/s, or null if unmeasured.
+	 * @return array<string, mixed> measured_io_mbps, probe_io_tier, io_tier, io_tier_source.
+	 */
+	private static function resolve_io_tier( ?float $probe_mbps ): array {
+		$measured_mbps = self::get_measured_io_mbps();
+		$measured_tier = self::classify_io_tier( $measured_mbps );
+		$probe_tier    = self::classify_io_tier( $probe_mbps );
+
+		$tier = $measured_tier ?? $probe_tier;
+		if ( null === $tier ) {
+			$source = null;
+		} elseif ( null !== $measured_tier ) {
+			$source = self::IO_TIER_SOURCE_MEASURED;
+		} else {
+			$source = self::IO_TIER_SOURCE_PROBE;
+		}
+
+		return [
+			'measured_io_mbps' => $measured_mbps,
+			'probe_io_tier'    => $probe_tier,
+			'io_tier'          => $tier,
+			'io_tier_source'   => $source,
+		];
+	}
+
+	/**
+	 * Sustained IO throughput in MB/s as observed by real backups, or null when this
+	 * host has never completed a timed archive-part close (#610).
+	 *
+	 * Derived from ArchiveOperationEstimator's learned close throughput -- bytes of
+	 * archive written and flushed per second, sampled thousands of times per job --
+	 * rather than from any synthetic probe. Returns null (rather than the estimator's
+	 * conservative default) until a real sample exists, so callers can tell a
+	 * measurement from a placeholder.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return float|null Sustained MB/s, or null if never measured.
+	 */
+	public static function get_measured_io_mbps(): ?float {
+		if ( ! ArchiveOperationEstimator::has_measured_close_throughput() ) {
+			return null;
+		}
+
+		$seconds_per_mb = ArchiveOperationEstimator::get_close_seconds_per_mb();
+		if ( $seconds_per_mb <= 0.0 ) {
+			return null;
+		}
+
+		return round( 1 / $seconds_per_mb, 2 );
+	}
+
+	/**
+	 * Effective IO tier for callers that must not run a probe -- the backup manifest
+	 * snapshot and any diagnostics taken mid-job (#610).
+	 *
+	 * Reads only options: the last cached probe result plus the live measured archive
+	 * throughput, so the tier recorded in a manifest tracks what the host has been
+	 * clicked Auto-detect.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array<string, mixed> io_tier, io_tier_source, measured_io_mbps,
+	 *                              disk_write_mbps, probe_io_tier, measured_at.
+	 */
+	public static function get_effective_io_tier(): array {
+		$cached     = self::get_cached_io_probe();
+		$probe_mbps = isset( $cached['disk_write_mbps'] ) && \is_numeric( $cached['disk_write_mbps'] )
+			? (float) $cached['disk_write_mbps']
+			: null;
+
+		return self::resolve_io_tier( $probe_mbps ) + [
+			'disk_write_mbps' => $probe_mbps,
+			'measured_at'     => isset( $cached['measured_at'] ) ? (int) $cached['measured_at'] : null,
+		];
+	}
+
+	/**
+	 * Compare saved settings against the io_constrained baseline when measured archive
+	 * throughput -- not the synthetic probe -- says this host is IO-constrained (#639).
+	 *
+	 * A site can sit indefinitely on a configuration its own backups contradict, with
+	 * the mismatch visible only to someone who clicks "Auto-detect". This surfaces it
+	 * without ever probing: get_effective_io_tier() reads cached options only, so this
+	 * is safe to call from a job-completion hook.
+	 *
+	 * Deliberately narrower than suggest_settings(): it never widens a knob, and it
+	 * only reports knobs where the io_constrained baseline is unambiguously the safer
+	 * direction regardless of which preset produced the saved value -- the exact same
+	 * knob set apply_io_constrained_floor() tightens, for the reasons documented there
+	 * (resumption_slice_seconds, archive_max_size_mb, and compression_level have no
+	 * evidence-only safe direction and are excluded here for the same reasons).
+	 *
+	 * Only fires when the tier came from sustained archive throughput observed across
+	 * real backups (IO_TIER_SOURCE_MEASURED). A tier from the burst write probe alone
+	 * is exactly the unreliable signal #610 exists to not act on, and there is no
+	 * evidence yet that would justify nagging the user to tighten anything.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $current_settings SettingsManager::get_all() shape.
+	 * @return array<string, array{current: mixed, suggested: mixed}> Drifted knob name
+	 *                                                                 => {current, suggested}; empty when nothing has drifted or the evidence isn't measured.
+	 */
+	public static function detect_io_constrained_drift( array $current_settings ): array {
+		$io = self::get_effective_io_tier();
+		if ( self::IO_TIER_SOURCE_MEASURED !== ( $io['io_tier_source'] ?? null ) || 'constrained' !== ( $io['io_tier'] ?? null ) ) {
+			return [];
+		}
+
+		$baseline = self::preset_baselines()['io_constrained'];
+		$drift    = [];
+
+		foreach ( [ 'db_chunk_size', 'db_insert_buffer_kb', 'file_batch_size', 'upload_chunk_size_mb' ] as $key ) {
+			$current = (int) ( $current_settings[ $key ] ?? 0 );
+			$target  = (int) $baseline[ $key ];
+			if ( $current > $target ) {
+				$drift[ $key ] = [
+					'current'   => $current,
+					'suggested' => $target,
+				];
+			}
+		}
+
+		if ( 'unrestricted' === ( $current_settings['backup_intensity'] ?? null ) ) {
+			$drift['backup_intensity'] = [
+				'current'   => 'unrestricted',
+				'suggested' => $baseline['backup_intensity'],
+			];
+		}
+
+		return $drift;
+	}
+
+	/**
+	 * Probe real ZipArchive close() cost at two sizes and fit a line through the
+	 * results, in the uploads directory (#666).
+	 *
+	 * Replaces the old burst-write probe: a raw sequential write measures a
+	 * completely different operation from what a backup actually spends its life
+	 * doing. Archive close is a rewrite of the whole part plus deflate at the
+	 * configured compression level -- on the #582 field host, measured close
+	 * throughput was 0.49 s/MB against a burst-write probe reporting 217.9 MB/s, a
+	 * 107x gap that is not noise (#610).
+	 *
+	 * Builds a real zip in the uploads dir, adding pseudo-random (incompressible)
+	 * and repetitive (compressible) data in a fixed 50/50 ratio so the deflate cost
+	 * resembles a real backup's content mix, and times close() at two cumulative
+	 * sizes (~8 MB, then ~24 MB after reopening and adding more). Each close's basis
+	 * is its own on-disk size at that point -- the same basis
+	 * ArchiveOperationEstimator::record_close_duration() uses -- so the two points
+	 * are directly comparable to real recorded samples. Fitting a line through them
+	 * gives both terms that matter: the slope is seconds-per-MB (the k this
+	 * estimator already consumes) and the intercept is the per-close fixed cost,
+	 * which nothing currently measures.
+	 *
+	 * Costs roughly 4s + 12s on the #582 host -- too slow for a page load, entirely
+	 * acceptable for the explicit, user-initiated "Auto-detect" action this only
+	 * ever runs from.
+	 *
+	 * Skips cleanly (returns null) if ZipArchive is unavailable, the uploads dir
+	 * isn't writable, or either close fails.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array{seconds_per_mb: float, intercept_seconds: float}|null Fitted slope and
+	 *                                                                     intercept, or null if unmeasurable.
+	 */
+	private function probe_zip_close_seconds_per_mb(): ?array {
+		if ( ! class_exists( 'ZipArchive' ) ) {
+			return null;
+		}
+
+		$upload_dir = \wp_upload_dir();
+		$basedir    = (string) ( $upload_dir['basedir'] ?? '' );
+		if ( '' === $basedir ) {
+			return null;
+		}
+
+		$probe_dir = rtrim( $basedir, '/' ) . '/backupridge';
+		if ( ! is_dir( $probe_dir ) ) {
+			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Directory may not be creatable on some hosts; probe skips cleanly on failure.
+			if ( ! @wp_mkdir_p( $probe_dir ) ) {
+				return null;
+			}
+		}
+		if ( ! \wp_is_writable( $probe_dir ) ) {
+			return null;
+		}
+
+		$probe_file       = $probe_dir . '/.io-probe-' . wp_generate_password( 12, false, false ) . '.zip';
+		$checkpoint_bytes = [ 8 * 1024 * 1024, 24 * 1024 * 1024 ];
+		$points           = [];
+
+		$zip = new \ZipArchive();
+		if ( true !== $zip->open( $probe_file, \ZipArchive::CREATE | \ZipArchive::OVERWRITE ) ) {
+			return null;
+		}
+
+		$written_so_far = 0;
+		foreach ( $checkpoint_bytes as $index => $target_bytes ) {
+			$to_add = $target_bytes - $written_so_far;
+			if ( $to_add > 0 ) {
+				$half = (int) ( $to_add / 2 );
+				$zip->addFromString( 'probe-' . $index . '-compressible.dat', str_repeat( 'B', $half ) );
+				$zip->setCompressionName( 'probe-' . $index . '-compressible.dat', \ZipArchive::CM_DEFLATE, 5 );
+				$zip->addFromString( 'probe-' . $index . '-random.dat', random_bytes( $to_add - $half ) );
+				$zip->setCompressionName( 'probe-' . $index . '-random.dat', \ZipArchive::CM_DEFLATE, 5 );
+			}
+
+			$started = microtime( true );
+			if ( ! $zip->close() ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Cleanup of our own temp probe file.
+				@unlink( $probe_file );
+				return null;
+			}
+			$points[]       = [ $target_bytes, microtime( true ) - $started ];
+			$written_so_far = $target_bytes;
+
+			$has_more_checkpoints = $index < count( $checkpoint_bytes ) - 1;
+			if ( $has_more_checkpoints && true !== $zip->open( $probe_file ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Cleanup of our own temp probe file.
+				@unlink( $probe_file );
+				return null;
+			}
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Cleanup of our own temp probe file.
+		@unlink( $probe_file );
+
+		if ( count( $points ) < 2 ) {
+			return null;
+		}
+
+		[ $size1_bytes, $t1 ] = $points[0];
+		[ $size2_bytes, $t2 ] = $points[1];
+		$mb1                  = $size1_bytes / ( 1024 * 1024 );
+		$mb2                  = $size2_bytes / ( 1024 * 1024 );
+		if ( $mb2 <= $mb1 ) {
+			return null;
+		}
+
+		$slope     = ( $t2 - $t1 ) / ( $mb2 - $mb1 );
+		$intercept = $t1 - ( $slope * $mb1 );
+
+		return [
+			'seconds_per_mb'    => max( 0.0, $slope ),
+			'intercept_seconds' => max( 0.0, $intercept ),
+		];
+	}
+
+	/**
 	 * Get the last cached disk I/O probe result (#449/#591), if one has ever been
 	 * measured. Never triggers a fresh probe -- read-only access to the value
 	 * `test_disk_io()` last persisted from a manual "Auto-detect" run.
 	 *
-	 * Used by `HostEnvironmentSnapshot::capture()` so the backup manifest can
-	 * record a coarse `io_tier` without running I/O during a backup.
+	 * Callers that want the tier the engine is actually acting on should use
+	 * `get_effective_io_tier()` instead -- it layers measured archive throughput over
+	 * this cached probe (#610).
 	 *
 	 * @since 1.0.0
 	 *
-	 * @return array<string, mixed>|null Cached probe result (disk_write_mbps, disk_read_mbps,
-	 *                                    io_tier, measured_at), or null if never measured.
+	 * @return array<string, mixed>|null Cached probe result (disk_write_mbps, io_tier,
+	 *                                    io_tier_source, measured_at), or null if never measured.
 	 */
 	public static function get_cached_io_probe(): ?array {
 		$cached = \get_option( self::IO_PROBE_CACHE_OPTION_KEY, null );
@@ -780,14 +1139,14 @@ class HostCapabilityDetector {
 	}
 
 	/**
-	 * Classify measured disk write throughput into a coarse, user-facing tier.
+	 * Classify a write throughput figure into a coarse, user-facing tier.
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param float|null $write_mbps Measured disk write throughput in MB/s, or null if unmeasured.
+	 * @param float|null $write_mbps Write throughput in MB/s, or null if unmeasured.
 	 * @return string|null 'constrained', 'moderate', 'fast', or null if unmeasured.
 	 */
-	private function classify_io_tier( ?float $write_mbps ): ?string {
+	private static function classify_io_tier( ?float $write_mbps ): ?string {
 		if ( null === $write_mbps ) {
 			return null;
 		}
@@ -798,6 +1157,28 @@ class HostCapabilityDetector {
 			return 'moderate';
 		}
 		return 'fast';
+	}
+
+	/**
+	 * The IO throughput figure a recommendation should act on: sustained throughput
+	 * observed during real backups when available, the burst probe otherwise (#610).
+	 *
+	 * Falls back to whatever the capabilities array carries so callers that build one
+	 * by hand (or that predate the measured field) keep working.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $capabilities Detected capabilities from detect().
+	 * @return float|null Throughput in MB/s, or null when the host has neither signal.
+	 */
+	private function effective_io_mbps( array $capabilities ): ?float {
+		$measured = $capabilities['measured_io_mbps'] ?? self::get_measured_io_mbps();
+		if ( null !== $measured ) {
+			return (float) $measured;
+		}
+
+		$probe = $capabilities['disk_write_mbps'] ?? null;
+		return null !== $probe ? (float) $probe : null;
 	}
 
 	/**

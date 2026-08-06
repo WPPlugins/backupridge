@@ -38,7 +38,7 @@ class SettingsManager {
 	 *
 	 * @var int
 	 */
-	public const SETTINGS_VERSION = 15;
+	public const SETTINGS_VERSION = 17;
 
 	/**
 	 * Transient key for one-time notice when a legacy absolute backup path is reset.
@@ -127,7 +127,13 @@ class SettingsManager {
 			'upload_retry_delay'             => 5,
 			'provider_upload_max_retries'    => 2,
 			'provider_upload_retry_delay'    => 5,
+			'provider_upload_max_rounds'     => 2,
 			'upload_delete_local'            => false,
+			// Parallel destination uploads (#272): off by default — it trades one background
+			// request per destination for wall-time, and only pays off on hosts where loopback
+			// self-calls work reliably.
+			'parallel_uploads'               => false,
+			'parallel_upload_max'            => 2,
 
 			// Retention settings.
 			'retention_count'         => 3,
@@ -529,6 +535,53 @@ class SettingsManager {
 	 */
 	private static function migrate_to_15(): void {
 		\delete_option( 'backupridge_archive_close_throughput' );
+	}
+
+	/**
+	 * Migration: add provider_upload_max_rounds default (#600).
+	 *
+	 * The number of further upload rounds a failed destination gets across resumption slices,
+	 * on top of the in-slice provider_upload_max_retries attempts.
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_16(): void {
+		$settings = \get_option( self::OPTION_KEY, [] );
+		if ( ! \is_array( $settings ) ) {
+			return;
+		}
+		if ( \array_key_exists( 'provider_upload_max_rounds', $settings ) ) {
+			return;
+		}
+		$defaults                                 = self::get_defaults();
+		$settings['provider_upload_max_rounds']   = $defaults['provider_upload_max_rounds'];
+		\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
+	}
+
+	/**
+	 * Migration: add the parallel destination upload defaults (#272).
+	 *
+	 * Both default to the pre-#272 behaviour (feature off), so an existing site keeps uploading
+	 * sequentially until its owner switches parallel uploads on.
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_17(): void {
+		$settings = \get_option( self::OPTION_KEY, [] );
+		if ( ! \is_array( $settings ) ) {
+			return;
+		}
+		$defaults = self::get_defaults();
+		$changed  = false;
+		foreach ( [ 'parallel_uploads', 'parallel_upload_max' ] as $key ) {
+			if ( ! \array_key_exists( $key, $settings ) ) {
+				$settings[ $key ] = $defaults[ $key ];
+				$changed          = true;
+			}
+		}
+		if ( $changed ) {
+			\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
+		}
 	}
 
 	/**
@@ -1081,6 +1134,7 @@ class SettingsManager {
 		$boolean_fields = [
 			'schedule_enabled',
 			'upload_delete_local',
+			'parallel_uploads',
 			'email_on_success',
 			'email_on_failure',
 			'webhook_enabled',
@@ -1190,6 +1244,8 @@ class SettingsManager {
 			'upload_retry_delay'           => 0,
 			'provider_upload_max_retries'  => 0,
 			'provider_upload_retry_delay'  => 0,
+			'provider_upload_max_rounds'   => 0,
+			'parallel_upload_max'          => 2,
 			'retention_count'              => 1,
 			'log_retention_days'           => 1,
 			'download_rate_limit_kbs'      => 0,
@@ -1263,6 +1319,8 @@ class SettingsManager {
 			'upload_retry_delay'           => 300,
 			'provider_upload_max_retries'  => 10,
 			'provider_upload_retry_delay'  => 600,
+			'provider_upload_max_rounds'   => 10,
+			'parallel_upload_max'          => 6,
 			'retention_count'              => 100,
 			'log_retention_days'           => 365,
 			'download_rate_limit_kbs'      => 1048576,

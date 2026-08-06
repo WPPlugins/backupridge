@@ -41,7 +41,7 @@ class FileScanner {
 	 *
 	 * @param string                $directory Directory path to scan.
 	 * @param ExclusionManager|null $override Optional exclusion manager (e.g. from job settings_snapshot via with_settings). When null, uses constructor instance.
-	 * @return array{files: array<int, array{path: string, size: int}>, total_bytes: int, excluded_builtin_count: int, excluded_builtin_bytes: int, excluded_builtin_files: array<int, array{path: string, size: int}>, excluded_own_storage_count: int, excluded_own_storage_bytes: int, excluded_own_storage_files: array<int, array{path: string, size: int}>} Scan results.
+	 * @return array{files: array<int, array{path: string, size: int}>, total_bytes: int, excluded_builtin_count: int, excluded_builtin_bytes: int, excluded_builtin_files: array<int, array{path: string, size: int}>, excluded_own_storage_count: int, excluded_own_storage_bytes: int, excluded_own_storage_files: array<int, array{path: string, size: int}>, own_storage_roots: string[]} Scan results.
 	 */
 	public function scan( string $directory, ?ExclusionManager $override = null ): array {
 		$files                      = [];
@@ -124,6 +124,9 @@ class FileScanner {
 			'excluded_own_storage_count' => $excluded_own_storage_count,
 			'excluded_own_storage_bytes' => $excluded_own_storage_bytes,
 			'excluded_own_storage_files' => $excluded_own_storage_files,
+			// Reported alongside the files so callers can split the own-storage tally by the
+			// subtree each file came from without re-deriving the roots themselves (#606).
+			'own_storage_roots'          => $exclusions->get_own_storage_roots(),
 		];
 	}
 }

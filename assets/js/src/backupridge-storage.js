@@ -725,6 +725,127 @@
     });
   }
 
+  var TEMP_DIR_STATE_LABEL_KEYS = {
+    in_use: ['tempDirsStateInUse', 'In use'],
+    recent: ['tempDirsStateRecent', 'Recently written'],
+    orphaned: ['tempDirsStateOrphaned', 'Leftover']
+  };
+
+  var TEMP_DIR_STATE_BADGE_VARIANT = {
+    in_use: 'backupridge-badge--info',
+    recent: 'backupridge-badge--secondary',
+    orphaned: 'backupridge-badge--warning'
+  };
+
+  /**
+   * Render the local job working directories under uploads/backupridge/tmp (#621).
+   *
+   * Only directories the server reported as deletable get a delete button — a directory a
+   * running job still owns, or one written to moments ago, gets none. The server re-runs both
+   * checks on the delete request regardless of what this render decides.
+   *
+   * @param {HTMLElement} panel Container for the results table.
+   * @param {Array} entries Entries from the scan_temp_dirs AJAX response.
+   * @returns {void}
+   */
+  function renderTempDirResults(panel, entries) {
+    if (!entries || entries.length === 0) {
+      panel.innerHTML = '<p class="backupridge-text-secondary">' + t('tempDirsNone', 'No temporary files left over. Nothing to reclaim.') + '</p>';
+      panel.style.display = '';
+      return;
+    }
+    var rows = entries.map(function(entry) {
+      var labelPair = TEMP_DIR_STATE_LABEL_KEYS[entry.state] || [null, entry.state];
+      var label = t(labelPair[0], labelPair[1]);
+      var badgeClass = TEMP_DIR_STATE_BADGE_VARIANT[entry.state] || 'backupridge-badge--secondary';
+      var modified = entry.modified ? new Date(entry.modified * 1000).toLocaleString() : '';
+      var deleteBtn = entry.deletable
+        ? '<button type="button" class="backupridge-btn backupridge-btn--danger backupridge-btn--sm backupridge-temp-dir-delete" data-name="' + escapeAttrBr(entry.name) + '">' + t('tempDirsDelete', 'Delete') + '</button>'
+        : '';
+      return '<tr data-temp-dir="' + escapeAttrBr(entry.name) + '">' +
+        '<td>' + escapeHtmlBr(entry.name) + '</td>' +
+        '<td><span class="backupridge-badge ' + badgeClass + '">' + escapeHtmlBr(label) + '</span></td>' +
+        '<td>' + escapeHtmlBr(formatBytes(entry.bytes)) + '</td>' +
+        '<td>' + escapeHtmlBr(modified) + '</td>' +
+        '<td>' + deleteBtn + '</td>' +
+        '</tr>';
+    }).join('');
+    panel.innerHTML = '<div class="backupridge-table-container"><table class="backupridge-table backupridge-table--temp-dirs">' +
+      '<thead><tr>' +
+      '<th>' + t('tempDirsColName', 'Directory') + '</th>' +
+      '<th>' + t('tempDirsColState', 'Status') + '</th>' +
+      '<th>' + t('tempDirsColSize', 'Size') + '</th>' +
+      '<th>' + t('tempDirsColModified', 'Last written') + '</th>' +
+      '<th></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    panel.style.display = '';
+    panel.querySelectorAll('.backupridge-temp-dir-delete').forEach(function(btn) {
+      btn.addEventListener('click', handleDeleteTempDirClick);
+    });
+  }
+
+  /**
+   * Handle a per-directory reclaim click. Always requires an explicit confirm — the directory
+   * and everything below it goes, and there is no bulk "delete all" action.
+   *
+   * @param {Event} e Click event from a `.backupridge-temp-dir-delete` button.
+   * @returns {void}
+   */
+  function handleDeleteTempDirClick(e) {
+    var btn = e.currentTarget;
+    var name = btn.getAttribute('data-name');
+    if (!name) return;
+    if (!window.confirm(t('tempDirsDeleteConfirm', 'Delete this leftover directory and everything in it? This cannot be undone.'))) {
+      return;
+    }
+    btn.disabled = true;
+    backupridgeAdmin.Core.ajax('backupridge_delete_temp_dir', { name: name }, function(res) {
+      if (res && res.success) {
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('success', (res.data && res.data.message) || t('tempDirsDeleted', 'Temporary files deleted.'));
+        var row = btn.closest('tr');
+        if (row && row.parentNode) row.parentNode.removeChild(row);
+      } else {
+        btn.disabled = false;
+        var msg = (res && res.data && res.data.message) ? res.data.message : t('tempDirsDeleteFailed', 'Delete failed.');
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+      }
+    });
+  }
+
+  /**
+   * Scan the local temp root on demand and render what is there (#621).
+   *
+   * @param {Event} e Click event from the scan button.
+   * @returns {void}
+   */
+  function handleScanTempDirsClick(e) {
+    var btn = e.currentTarget;
+    var panel = document.getElementById('backupridge-temp-dirs-results');
+    btn.disabled = true;
+    var originalText = btn.textContent;
+    btn.textContent = t('tempDirsScanning', 'Scanning…');
+    backupridgeAdmin.Core.ajax('backupridge_scan_temp_dirs', {}, function(res) {
+      btn.disabled = false;
+      btn.textContent = originalText;
+      if (res && res.success) {
+        var entries = (res.data && res.data.entries) || [];
+        if (panel) renderTempDirResults(panel, entries);
+        if (backupridgeAdmin.Toast) {
+          if (entries.length > 0) {
+            var reclaimable = formatBytes((res.data && res.data.reclaimable_bytes) || 0);
+            backupridgeAdmin.Toast.show('info', t('tempDirsFound', 'Found %1$d leftover director(ies); %2$s can be reclaimed now.')
+              .replace('%1$d', entries.length).replace('%2$s', reclaimable));
+          } else {
+            backupridgeAdmin.Toast.show('success', t('tempDirsNone', 'No temporary files left over. Nothing to reclaim.'));
+          }
+        }
+      } else {
+        var msg = (res && res.data && res.data.message) ? res.data.message : t('tempDirsScanFailed', 'Could not read the temporary files directory.');
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+      }
+    });
+  }
+
   function handleScanOrphansClick(e) {
     var btn = e.currentTarget;
     var id = btn.getAttribute('data-provider-id');
@@ -962,14 +1083,30 @@
 
   };
 
+  /**
+   * Bind the local temp-files scan button (#621). Kept out of Storage.init, which bails when
+   * the provider modal is absent — this panel stands on its own.
+   *
+   * @returns {void}
+   */
+  backupridgeAdmin.Storage.initTempDirs = function() {
+    var scanBtn = document.getElementById('backupridge-scan-temp-dirs');
+    if (scanBtn) {
+      scanBtn.addEventListener('click', handleScanTempDirsClick);
+    }
+  };
+
+  function bootstrapStoragePage() {
+    if (document.querySelector('#backupridge-storage-modal')) {
+      backupridgeAdmin.Storage.init();
+    }
+    backupridgeAdmin.Storage.initTempDirs();
+  }
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function() {
-      if (document.querySelector('#backupridge-storage-modal')) {
-        backupridgeAdmin.Storage.init();
-      }
-    });
-  } else if (document.querySelector('#backupridge-storage-modal')) {
-    backupridgeAdmin.Storage.init();
+    document.addEventListener('DOMContentLoaded', bootstrapStoragePage);
+  } else {
+    bootstrapStoragePage();
   }
 
   /**
@@ -997,6 +1134,9 @@
   backupridgeAdmin.Storage.renderOrphanResults = renderOrphanResults;
   backupridgeAdmin.Storage.handleDeleteOrphanGroupClick = handleDeleteOrphanGroupClick;
   backupridgeAdmin.Storage.formatBytes = formatBytes;
+  backupridgeAdmin.Storage.renderTempDirResults = renderTempDirResults;
+  backupridgeAdmin.Storage.handleScanTempDirsClick = handleScanTempDirsClick;
+  backupridgeAdmin.Storage.handleDeleteTempDirClick = handleDeleteTempDirClick;
   backupridgeAdmin.Storage.handleDismissOrphanClick = handleDismissOrphanClick;
   backupridgeAdmin.Storage.bindCardActions = bindCardActions;
   backupridgeAdmin.Storage.refreshGrid = refreshGrid;

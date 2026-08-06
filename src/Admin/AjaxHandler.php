@@ -193,6 +193,35 @@ class AjaxHandler {
 	}
 
 	/**
+	 * Move a job to a new status, answering 409 instead of dying if the move is not allowed.
+	 *
+	 * TaskManager::transition_status() throws on an invalid transition. Uncaught inside an AJAX
+	 * handler that is a PHP fatal and a 500 with no JSON body, so the admin UI shows nothing at
+	 * all (#637). The status a handler validated can also go stale before it acts on it — a
+	 * concurrent worker can finish or abort the job in between — so treat a refused transition as
+	 * a conflict the caller can report, not as a crash.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $job_id     Job identifier.
+	 * @param string $new_status Status to move the job to.
+	 * @return bool True when the job moved; false when a 409 has already been sent.
+	 */
+	protected function transition_status_or_conflict( string $job_id, string $new_status ): bool {
+		try {
+			$this->task_manager->transition_status( $job_id, $new_status );
+			return true;
+		} catch ( \RuntimeException $e ) {
+			$this->log_manager->log( $job_id, 'warning', 'Rejected status change: ' . $e->getMessage() );
+			$this->send_error(
+				\__( 'This backup is no longer in a state that allows this action. Reload the page to see its current status.', 'backupridge' ),
+				409
+			);
+			return false;
+		}
+	}
+
+	/**
 	 * Require the JobQueueManager to be available for queue-backed actions.
 	 *
 	 * @since 1.0.0

@@ -19,6 +19,7 @@ defined( 'ABSPATH' ) || exit;
 		</h1>
 		<?php backupridge_render_header_cta(); ?>
 	</header>
+	<hr class="wp-header-end">
 	<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/tab-navigation.php'; ?>
 
 	<!-- Inline Notices -->
@@ -54,6 +55,26 @@ defined( 'ABSPATH' ) || exit;
 				<?php esc_html_e( 'Add Storage Provider', 'backupridge' ); ?>
 			</button>
 		</div>
+		<!--
+			Local temporary files (#621): the local counterpart to the per-provider orphan scan.
+			Leftover job working directories are swept automatically after 12 hours; this panel is
+			for seeing what is sitting there now and reclaiming it immediately.
+		-->
+		<section class="backupridge-temp-dirs" id="backupridge-temp-dirs" aria-labelledby="backupridge-temp-dirs-title">
+			<div class="backupridge-temp-dirs__header">
+				<div>
+					<h3 class="backupridge-temp-dirs__title" id="backupridge-temp-dirs-title"><?php esc_html_e( 'Local temporary files', 'backupridge' ); ?></h3>
+					<p class="backupridge-temp-dirs__description backupridge-text-secondary">
+						<?php esc_html_e( 'Backups build their archives in a working directory before uploading. A run killed by the host can leave one behind; leftovers are removed automatically after 12 hours, or you can reclaim the space here.', 'backupridge' ); ?>
+					</p>
+				</div>
+				<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm" id="backupridge-scan-temp-dirs">
+					<?php esc_html_e( 'Scan temporary files', 'backupridge' ); ?>
+				</button>
+			</div>
+			<div class="backupridge-temp-dirs__results" id="backupridge-temp-dirs-results" style="display: none;"></div>
+		</section>
+
 			<?php
 			backupridge_render_feature_offer(
 				array(

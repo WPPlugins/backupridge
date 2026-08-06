@@ -16,6 +16,7 @@ defined( 'ABSPATH' ) || exit;
 		</h1>
 		<?php backupridge_render_header_cta(); ?>
 	</header>
+	<hr class="wp-header-end">
 	<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/tab-navigation.php'; ?>
 
 	<div id="backupridge-page-content" class="backupridge-page-content">

@@ -147,6 +147,18 @@ class Scheduler {
 	private const WATCHDOG_FINALIZE_GRACE = 600;
 
 	/**
+	 * Default age (seconds, 12h) after which an unclaimed job temp directory is swept.
+	 *
+	 * Deliberately independent of `log_retention_days`: that knob governs diagnostics, and
+	 * an operator raising it to keep logs around while debugging a slow host must not
+	 * silently extend how long GB-scale archive debris survives (#605). Twelve hours is
+	 * comfortably longer than any single job run observed on the slowest hosts, and the
+	 * sweep additionally refuses to touch a directory claimed by a live job. Filterable via
+	 * 'backupridge_orphaned_temp_dir_max_age'; 0 disables the sweep.
+	 */
+	public const ORPHANED_TEMP_DIR_MAX_AGE = 43200;
+
+	/**
 	 * Get the BUR base directory (backups, logs, locks, tmp).
 	 *
 	 * @since 1.0.0
@@ -184,7 +196,7 @@ class Scheduler {
 		$custom = [
 			'backupridge_1min'        => [
 				'interval' => 60,
-				'display'  => __( 'Every minute (BackupRidge watchdog — active during backups only)', 'backupridge' ),
+				'display'  => __( 'Every minute (BackupRidge watchdog -- active during backups only)', 'backupridge' ),
 			],
 			'backupridge_2min'        => [
 				'interval' => 120,
@@ -253,9 +265,14 @@ class Scheduler {
 		\add_action( 'backupridge_main_backup', [ $this, 'execute_backup' ] );
 		\add_action( 'backupridge_backup_resume', [ $this, 'resume_backup' ], 10, 2 );
 		\add_action( 'backupridge_backup_monitor', [ $this, 'monitor_backup' ], 10, 1 );
+		\add_action( \BackupRidge\Storage\ParallelUploadCoordinator::WORKER_CRON_HOOK, [ $this, 'run_upload_worker' ], 10, 2 );
 		\add_action( 'backupridge_backup_watchdog', [ $this, 'run_watchdog' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_old_backups' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_old_failed_jobs' ] );
+		\add_action( 'backupridge_cleanup', [ $this, 'purge_orphaned_temp_dirs' ] );
+		// Fired by BackupEngine at the start of a run: the ideal moment to notice dead weight
+		// in the directory the job is about to write several GB into (#605).
+		\add_action( 'backupridge_sweep_orphaned_temp_dirs', [ $this, 'purge_orphaned_temp_dirs' ] );
 		\add_action( 'backupridge_retention_enforced', [ $this, 'cleanup_old_backups' ] );
 		\add_action( 'backupridge_health_check', [ $this, 'health_check' ] );
 		\add_filter( 'cron_request', [ $this, 'allow_cron_spawn_to_complete' ], 10, 2 );
@@ -570,6 +587,28 @@ class Scheduler {
 	}
 
 	/**
+	 * Run one parallel upload worker (cron fallback for the worker self-call, #272).
+	 *
+	 * Hosts that block loopback POSTs get their workers started from cron instead. Arriving here
+	 * while the loopback-started worker is still running is harmless: the second process cannot
+	 * take the destination lock and returns immediately.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $job_id      Job ID.
+	 * @param string $destination Destination (provider) ID.
+	 * @return void
+	 */
+	public function run_upload_worker( string $job_id, string $destination ): void {
+		$worker = \BackupRidge\Storage\UploadWorker::create();
+		if ( null === $worker ) {
+			return;
+		}
+
+		$worker->run( $job_id, $destination );
+	}
+
+	/**
 	 * Monitor a backup for staleness (backupridge_backup_monitor fires).
 	 *
 	 *
@@ -797,9 +836,23 @@ class Scheduler {
 				}
 
 				if ( 0 === $retry_count ) {
-					\set_transient( $first_retry_key, (string) ( $job['updated_at'] ?? \time() ), 600 );
-					\set_transient( $first_retry_fp_key, ProgressFingerprint::get( $job_id ), 600 );
+					// #700: this branch runs exactly once per kill episode (resume_backup()
+					// clears the retry transient whenever a resumption actually executes), so
+					// it is the one place a restart that never went through a scheduled
+					// hand-off -- the host killed the slice first -- can be counted.
+					// resumption_count never sees these, and the completion summary built
+					// from it alone made a kill-riddled run read as an unremarkable backup.
+					$this->task_manager->update_job(
+						$job_id,
+						[ 'unscheduled_restart_count' => (int) ( $job['unscheduled_restart_count'] ?? 0 ) + 1 ]
+					);
 					$this->shrink_resume_interval_after_kill( $job_id, $job, $log_manager );
+					// Baseline for the retry-exhaustion progress check, captured AFTER the
+					// update_job() writes above: update_job() bumps the job's updated_at, so
+					// a baseline taken before them would read the watchdog's own bookkeeping
+					// write as job progress and grant an extra retry cycle every episode.
+					\set_transient( $first_retry_key, (string) \time(), 600 );
+					\set_transient( $first_retry_fp_key, ProgressFingerprint::get( $job_id ), 600 );
 				}
 				\set_transient( $retry_key, (string) ( $retry_count + 1 ), 600 );
 				\wp_clear_scheduled_hook( 'backupridge_backup_resume', [ $job_id, $rc ] );
@@ -1369,6 +1422,54 @@ class Scheduler {
 					'Failed-job purge: removed %d failed/aborted record(s) older than %d days.',
 					$deleted,
 					$max_age_days
+				)
+			);
+		}
+	}
+
+	/**
+	 * Sweep unclaimed job temp directories under uploads/backupridge/tmp.
+	 *
+	 * Driven by the filesystem, not by job records. A job killed hard — PHP fatal, OOM, or
+	 * the host killing the process mid-run — runs no handler at all, and if its record is
+	 * missing or in a state {@see purge_old_failed_jobs()} does not match, nothing else ever
+	 * removes its tmp dir. Runs on the daily cleanup cron and again at the start of every
+	 * backup, which is the moment it matters most: a job about to write several GB into this
+	 * directory should not find hundreds of MB of dead weight already in it (#605).
+	 *
+	 * A directory is removed only when both hold:
+	 *  - no live (non-terminal) job claims it, and
+	 *  - nothing inside it has been written for ORPHANED_TEMP_DIR_MAX_AGE seconds.
+	 *
+	 * The walk itself lives in {@see TempDirInventory} so this sweep and the admin UI's
+	 * listing plus manual reclaim (#621) judge "orphaned" by one shared implementation.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @return void
+	 */
+	public function purge_orphaned_temp_dirs(): void {
+		/**
+		 * Filter the age at which an unclaimed job temp directory is swept.
+		 *
+		 * @since 1.33.0
+		 *
+		 * @param int $max_age Age in seconds. 0 disables the sweep.
+		 */
+		$max_age = (int) \apply_filters( 'backupridge_orphaned_temp_dir_max_age', self::ORPHANED_TEMP_DIR_MAX_AGE );
+		if ( $max_age < 1 ) {
+			return;
+		}
+
+		$result = ( new TempDirInventory( $this->task_manager ) )->purge( $max_age );
+
+		if ( $result['removed'] > 0 && \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'Orphaned temp sweep: removed %d unclaimed job temp dir(s), reclaiming %d bytes (idle > %d seconds).',
+					$result['removed'],
+					$result['freed'],
+					$max_age
 				)
 			);
 		}

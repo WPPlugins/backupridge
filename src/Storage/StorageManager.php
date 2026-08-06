@@ -13,6 +13,7 @@ namespace BackupRidge\Storage;
 
 use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Retention\RetentionPolicy;
+use BackupRidge\Utils\ArchiveOperationEstimator;
 use BackupRidge\Utils\BackupAbortedException;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionRequiredException;
@@ -142,6 +143,43 @@ class StorageManager {
 	private const DISMISSED_ORPHANS_OPTION = 'backupridge_dismissed_orphan_groups';
 
 	/**
+	 * Lock id guarding {@see mark_provider_status()}'s read-modify-write of the settings
+	 * option, so two callers (e.g. parallel destination uploads, #272) cannot lose one
+	 * another's status update.
+	 *
+	 * @since 1.33.0
+	 */
+	private const PROVIDER_STATUS_LOCK_ID = 'storage-provider-status';
+
+	/**
+	 * Default number of *extra* upload rounds a failed destination gets across resumption
+	 * slices, on top of the in-slice `provider_upload_max_retries` attempts (#600).
+	 *
+	 * Overridable via the `provider_upload_max_rounds` setting. Kept small on purpose: each
+	 * round costs a resumption slice, and the point is to survive a transient error, not to
+	 * grind against a destination that is genuinely misconfigured.
+	 *
+	 * @since 1.33.0
+	 */
+	private const DEFAULT_UPLOAD_MAX_ROUNDS = 2;
+
+	/**
+	 * Ceiling on the backoff handed to the resumption scheduler between upload rounds (#600).
+	 *
+	 * @since 1.33.0
+	 */
+	private const MAX_ROUND_BACKOFF_SECONDS = 300;
+
+	/**
+	 * Number of failed part names quoted in a destination's failure message before it is
+	 * truncated. Keeps the message readable in the job log, the history row and the warning
+	 * email when a destination loses dozens of parts (#600).
+	 *
+	 * @since 1.33.0
+	 */
+	private const FAILURE_MESSAGE_PART_SAMPLE = 3;
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.0.0
@@ -160,19 +198,34 @@ class StorageManager {
 	 * If one destination fails, the others SHALL still be attempted (STOR-F-005).
 	 * Returns a result array per provider.
 	 *
+	 * A part that fails to upload no longer cancels the rest of its destination: the remaining
+	 * parts are still attempted, the ones that landed stay recorded, and the destination's
+	 * failure message reports how many of how many parts made it (#600). A destination that
+	 * still has failures once its in-slice attempts are spent is handed to `$defer_retry` for
+	 * up to `provider_upload_max_rounds` further rounds — one resumption slice apart, which is
+	 * both the retry vehicle and the backoff — before it is recorded as terminally failed.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param array<string, mixed> $job              Job data array.
 	 * @param callable|null        $abort_check      Optional. Callable(): bool; when true, chunked upload aborts and throws BackupAbortedException.
 	 * @param callable|null        $resumption_check Optional. Callable(): bool; when true, the execution slice deadline has been reached and upload must yield.
-	 * @return array<string, array{success: bool, message: string, remote_paths: array<int, string>}> Results per provider ID (remote_paths for restore-from-remote).
+	 * @param callable|null        $defer_retry      Optional. Callable(string[] $provider_ids, int $round, int $backoff_seconds): void, expected to yield the
+	 *                                               slice by throwing ResumptionRequiredException. When null, a destination that exhausts its in-slice
+	 *                                               attempts fails terminally at once (the pre-#600 behaviour) — used by callers with no resumption
+	 *                                               machinery behind them, such as the post-job push path.
+	 * @param string               $state_scope      Optional. Upload-state option scope (#272). A parallel upload worker passes its own
+	 *                                               destination id so its checkpoint read-modify-writes cannot clobber a concurrent
+	 *                                               worker's. Empty (default) = the shared per-job option used by sequential uploads.
+	 * @return array<string, array{success: bool, message: string, remote_paths: array<int, string>, parts_uploaded?: int, parts_total?: int, deferred?: bool}> Results per provider ID (remote_paths for restore-from-remote).
 	 *
 	 * @throws ResumptionRequiredException When a provider upload is interrupted by a time-limit resumption (caller must reschedule).
 	 * @throws BackupAbortedException When a provider upload is interrupted by an abort request.
 	 */
-	public function upload_all( array $job, ?callable $abort_check = null, ?callable $resumption_check = null ): array {
-		$providers = $this->get_configured_providers();
-		$results   = [];
+	public function upload_all( array $job, ?callable $abort_check = null, ?callable $resumption_check = null, ?callable $defer_retry = null, string $state_scope = '' ): array {
+		$providers    = $this->get_configured_providers();
+		$results      = [];
+		$state_option = UploadState::option_name( (string) $job['id'], $state_scope );
 
 		$destinations = $job['remote_destinations'] ?? [];
 
@@ -193,6 +246,11 @@ class StorageManager {
 		// every resumption slice and looping the job forever (fixes upload resumption deadlock).
 		$completed_keys_to_clear = [];
 		$loop_completed_cleanly  = false;
+
+		// Destinations that failed this round but still have rounds left in their budget (#600):
+		// provider_id => round just consumed. Handed to $defer_retry after the loop, which
+		// yields the slice so the next resumption retries them.
+		$deferred_providers = [];
 
 		try {
 			foreach ( $destinations as $provider_id ) {
@@ -235,7 +293,7 @@ class StorageManager {
 
 				// Skip provider if all its archives were already uploaded in a previous segment
 				// (completed_* key is kept alive until the end of a clean upload_all run).
-				$upload_state  = \get_option( 'backupridge_upload_state_' . $job['id'], [] );
+				$upload_state  = \get_option( $state_option, [] );
 				$completed_key = 'completed_' . $provider_id;
 				if ( isset( $upload_state[ $completed_key ] ) ) {
 					$already_done = (array) $upload_state[ $completed_key ];
@@ -298,7 +356,7 @@ class StorageManager {
 				// A provider processed in a later segment may be a fresh start (first time
 				// reached) or a resume of a partial multipart upload. Flag which so the log
 				// says "Resuming" rather than implying a restart (#273).
-				$resuming = $this->provider_started_before( $job['id'], $provider_id, $upload_state );
+				$resuming = $this->provider_started_before( $state_option, $provider_id, $upload_state );
 				\do_action( 'backupridge_upload_provider_start', $provider_id, $config['type'] ?? '', $job, $resuming );
 
 				// Instantiate once outside the retry loop. Provider-config errors (unknown type,
@@ -338,28 +396,38 @@ class StorageManager {
 						if ( $p_retry_delay > 0 ) {
 							\sleep( $p_retry_delay );
 						}
-						// Reset upload state for this provider on retry. Also abort any in-flight
-						// multipart upload from the previous attempt to avoid orphaned parts on S3/R2.
+						// Abort any in-flight multipart upload left by the previous attempt so no
+						// orphaned parts are billed on S3/R2 — but only for the parts still
+						// outstanding. Parts that already landed keep their completed_* entry and
+						// are not re-uploaded: before #600 this block dropped the whole
+						// completed_* set, so one bad part at the end of a 20-part destination
+						// threw away 19 good transfers on every retry.
+						$retry_state    = \get_option( $state_option, [] );
+						$retry_done     = (array) ( $retry_state[ $completed_key ] ?? [] );
+						$retry_pending  = \array_values(
+							\array_filter(
+								(array) ( $job['archives'] ?? [] ),
+								static function ( $path ) use ( $retry_done ): bool {
+									return ! \in_array( $path, $retry_done, true );
+								}
+							)
+						);
 						if ( null !== $last_provider ) {
-							$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job );
-						}
-
-						$retry_state = \get_option( 'backupridge_upload_state_' . $job['id'], [] );
-						unset( $retry_state[ $completed_key ] );
-						if ( empty( $retry_state ) ) {
-							\delete_option( 'backupridge_upload_state_' . $job['id'] );
-						} else {
-							OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job['id'], $retry_state, false );
+							$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job, $retry_pending, $state_option );
 						}
 					}
 
 					try {
 						$provider = $last_provider;
 
-						$upload_state  = \get_option( 'backupridge_upload_state_' . $job['id'], [] );
+						$upload_state  = \get_option( $state_option, [] );
 						$completed_set = $upload_state[ $completed_key ] ?? [];
 
-						$remote_paths = [];
+						$remote_paths  = [];
+						$archive_total = count( (array) ( $job['archives'] ?? [] ) );
+						// basename => error message, for the parts that failed in this attempt.
+						// Collected rather than thrown so the remaining parts are still tried (#600).
+						$part_failures = [];
 						foreach ( $job['archives'] ?? [] as $archive_path ) {
 							$remote         = $provider->get_remote_path( basename( $archive_path ) );
 							$remote_paths[] = $remote;
@@ -390,11 +458,72 @@ class StorageManager {
 								);
 							}
 
-							$this->uploader->upload( $job['id'], $archive_path, $remote, $provider, $abort_check, $provider_id );
+							$archive_started = \microtime( true );
+							try {
+								$this->uploader->upload( $job['id'], $archive_path, $remote, $provider, $abort_check, $provider_id, $state_scope );
+							} catch ( ResumptionRequiredException | BackupAbortedException $e ) {
+								// Slice hand-off and abort are control flow, not part failures:
+								// they must unwind so the caller can reschedule or stop.
+								throw $e;
+							} catch ( \Throwable $part_e ) {
+								// One part is one part. Record it and move to the next rather than
+								// forfeiting the whole destination — the #600 field failure lost
+								// 20 of 20 parts to a single failed CompleteMultipartUpload.
+								$part_failures[ \basename( $archive_path ) ] = $part_e->getMessage();
+								\do_action(
+									'backupridge_upload_archive_failed',
+									$provider_id,
+									\basename( $archive_path ),
+									count( $completed_set ) + count( $part_failures ),
+									$archive_total,
+									[
+										'message'       => $part_e->getMessage(),
+										'provider_type' => (string) ( $config['type'] ?? '' ),
+										'job'           => $job,
+									]
+								);
+								if ( \function_exists( 'backupridge_debug_log' ) ) {
+									\backupridge_debug_log(
+										\sprintf(
+											'StorageManager upload_all: provider %s part %s failed (continuing with remaining parts): %s',
+											$provider_id,
+											\basename( $archive_path ),
+											$part_e->getMessage()
+										)
+									);
+								}
+								continue;
+							}
 
 							$completed_set[]                = $archive_path;
 							$upload_state[ $completed_key ] = $completed_set;
-							OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job['id'], $upload_state, false );
+							OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
+
+							// Per-part upload sample for the #689 part-size objective: wall time
+							// vs part size, whose fitted intercept is the per-part fixed overhead
+							// c_p. Recorded only for real completed uploads (never probes, #610).
+							ArchiveOperationEstimator::record_part_upload_duration(
+								$this->archive_size( $archive_path ),
+								\microtime( true ) - $archive_started
+							);
+
+							// Announce the landed part so the job log can name it. The index is
+							// count($completed_set), which is cumulative for the job rather than
+							// per-slice, so a 5-slice upload reads "part 41/65" and not "part 1/65"
+							// five times over (#607).
+							\do_action(
+								'backupridge_upload_archive_completed',
+								$provider_id,
+								basename( $archive_path ),
+								count( $completed_set ),
+								$archive_total,
+								[
+									'bytes'         => $this->archive_size( $archive_path ),
+									'seconds'       => (int) round( \microtime( true ) - $archive_started ),
+									'provider_type' => (string) ( $config['type'] ?? '' ),
+									'job'           => $job,
+								]
+							);
 
 							if ( \function_exists( 'backupridge_debug_log' ) ) {
 								\backupridge_debug_log(
@@ -407,6 +536,17 @@ class StorageManager {
 							}
 						}
 
+						// Some parts did not make it. The attempt failed, but every part that did
+						// land is already in completed_set and persisted, so the next attempt (and
+						// the next round, and the post-job push) resumes from what is missing
+						// rather than from zero (#600).
+						if ( ! empty( $part_failures ) ) {
+							$last_exception = new \RuntimeException(
+								$this->format_part_failure_message( $part_failures, count( $completed_set ), $archive_total )
+							);
+							continue;
+						}
+
 						// Upload succeeded: record result and mark for deferred checkpoint cleanup
 						// BEFORE housekeeping so exceptions there cannot corrupt the provider result
 						// or cause the next resumption to re-upload (fixes #230, #233).
@@ -417,6 +557,26 @@ class StorageManager {
 						];
 						$completed_keys_to_clear[] = $completed_key;
 						$succeeded                 = true;
+
+						// Close the destination out with figures a reader can check the run
+						// against. Counts and bytes come from completed_set (job-cumulative), and
+						// the elapsed time from the started_* marker laid down on this
+						// destination's first slice — both survive resumption, unlike anything
+						// scoped to the current request (#607).
+						$provider_started = (int) ( $upload_state[ 'started_' . $provider_id ] ?? 0 );
+						\do_action(
+							'backupridge_upload_provider_completed',
+							$provider_id,
+							count( $completed_set ),
+							$archive_total,
+							$this->total_archive_size( $completed_set ),
+							[
+								'seconds'       => $provider_started > 0 ? max( 0, \time() - $provider_started ) : 0,
+								'provider_type' => (string) ( $config['type'] ?? '' ),
+								'job'           => $job,
+							]
+						);
+
 						if ( \function_exists( 'backupridge_debug_log' ) ) {
 							\backupridge_debug_log(
 								\sprintf(
@@ -445,36 +605,106 @@ class StorageManager {
 				}
 
 				if ( ! $succeeded ) {
+					$fail_state      = \get_option( $state_option, [] );
+					$parts_done      = count( (array) ( $fail_state[ $completed_key ] ?? [] ) );
+					$parts_total     = count( (array) ( $job['archives'] ?? [] ) );
+					$failure_message = $last_exception ? $last_exception->getMessage() : \__( 'Unknown error.', 'backupridge' );
+
 					// The final attempt's multipart upload (if any) is never aborted anywhere else:
 					// only the top of a *future* retry cleans up the *previous* attempt, and there is
 					// no future retry once the provider is marked terminally failed below. Without
 					// this, the last attempt's upload_id dangles as a billed, invisible multipart
-					// upload on the provider (#428).
+					// upload on the provider (#428). Scoped to the parts still outstanding so the
+					// ones that landed keep their completed_* entry (#600).
 					if ( null !== $last_provider ) {
-						$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job );
+						$still_pending = \array_values(
+							\array_filter(
+								(array) ( $job['archives'] ?? [] ),
+								static function ( $path ) use ( $fail_state, $completed_key ): bool {
+									return ! \in_array( $path, (array) ( $fail_state[ $completed_key ] ?? [] ), true );
+								}
+							)
+						);
+						$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job, $still_pending, $state_option );
+						$fail_state = \get_option( $state_option, [] );
 					}
 
-					$failure_message         = $last_exception ? $last_exception->getMessage() : \__( 'Unknown error.', 'backupridge' );
+					// Bounded retry across resumption slices (#600). A destination that has spent
+					// its in-slice attempts is not terminal yet: it gets up to
+					// provider_upload_max_rounds further rounds, each one slice later, which is
+					// both the retry and the backoff. Only when that budget is gone is failed_*
+					// written — the key that makes later segments skip the destination outright.
+					$rounds_key  = 'rounds_' . $provider_id;
+					$round       = (int) ( $fail_state[ $rounds_key ] ?? 0 ) + 1;
+					$max_rounds  = (int) ( $p_settings['provider_upload_max_rounds'] ?? self::DEFAULT_UPLOAD_MAX_ROUNDS );
+					$can_defer   = null !== $defer_retry && $round <= $max_rounds;
+
+					if ( $can_defer ) {
+						$fail_state[ $rounds_key ] = $round;
+						OptionPersistence::persist_with_retry( $state_option, $fail_state, false );
+
+						$results[ $provider_id ]           = [
+							'success'        => false,
+							'message'        => $failure_message,
+							'remote_paths'   => [],
+							'parts_uploaded' => $parts_done,
+							'parts_total'    => $parts_total,
+							'deferred'       => true,
+						];
+						$deferred_providers[ $provider_id ] = $round;
+
+						\do_action(
+							'backupridge_upload_provider_deferred',
+							$provider_id,
+							$round,
+							$max_rounds,
+							$failure_message,
+							[
+								'parts_uploaded' => $parts_done,
+								'parts_total'    => $parts_total,
+								'job'            => $job,
+							]
+						);
+						if ( \function_exists( 'backupridge_debug_log' ) ) {
+							\backupridge_debug_log(
+								\sprintf(
+									'StorageManager upload_all: provider %s deferred to round %d/%d (%d/%d parts uploaded): %s',
+									$provider_id,
+									$round,
+									$max_rounds,
+									$parts_done,
+									$parts_total,
+									$failure_message
+								)
+							);
+						}
+						continue;
+					}
+
 					$results[ $provider_id ] = [
-						'success'      => false,
-						'message'      => $failure_message,
-						'remote_paths' => [],
+						'success'        => false,
+						'message'        => $failure_message,
+						'remote_paths'   => [],
+						'parts_uploaded' => $parts_done,
+						'parts_total'    => $parts_total,
 					];
 					// Record the terminal failure so later resumption segments skip this provider
 					// instead of retrying it from scratch and re-consuming the slice (see skip check
 					// above). The failed_* key lives in the per-job upload_state and is cleared with
 					// the rest of the state when the job leaves the upload phase.
-					$fail_state                = \get_option( 'backupridge_upload_state_' . $job['id'], [] );
 					$fail_state[ $failed_key ] = $failure_message;
-					OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job['id'], $fail_state, false );
+					OptionPersistence::persist_with_retry( $state_option, $fail_state, false );
 					$this->mark_provider_status( $provider_id, 'unavailable' );
 					\do_action( 'backupridge_upload_provider_failed', $provider_id, $last_exception, $job );
 					if ( \function_exists( 'backupridge_debug_log' ) ) {
 						\backupridge_debug_log(
 							\sprintf(
-								'StorageManager upload_all: provider %s FAILED after %d attempts: %s',
+								'StorageManager upload_all: provider %s FAILED after %d rounds x %d attempts (%d/%d parts uploaded): %s',
 								$provider_id,
+								$round,
 								$p_max_retries + 1,
+								$parts_done,
+								$parts_total,
 								$last_exception ? $last_exception->getMessage() : 'unknown'
 							)
 						);
@@ -495,6 +725,30 @@ class StorageManager {
 				// BackupEngine::execute() (calls enforce_retention_for_job()) and the
 				// `backupridge_cleanup` cron fallback (enforce_retention_for_configured_providers()).
 			}
+
+			// Hand the deferred destinations back to the caller's resumption machinery (#600).
+			// $defer_retry is expected to throw ResumptionRequiredException, which leaves
+			// $loop_completed_cleanly false so completed_*/rounds_* survive into the next slice
+			// and the retry resumes from the parts that are actually missing. If it returns
+			// anyway (a caller that cannot resume after all), fall through and record the
+			// destinations as terminally failed rather than reporting a clean run.
+			if ( ! empty( $deferred_providers ) && null !== $defer_retry ) {
+				$round   = max( $deferred_providers );
+				$backoff = (int) min(
+					self::MAX_ROUND_BACKOFF_SECONDS,
+					max( 1, (int) ( \get_option( 'backupridge_settings', [] )['provider_upload_retry_delay'] ?? 5 ) ) * ( 2 ** $round )
+				);
+				$defer_retry( array_keys( $deferred_providers ), $round, $backoff );
+
+				$fallback_state = \get_option( $state_option, [] );
+				foreach ( array_keys( $deferred_providers ) as $deferred_id ) {
+					$fallback_state[ 'failed_' . $deferred_id ] = (string) ( $results[ $deferred_id ]['message'] ?? \__( 'Unknown error.', 'backupridge' ) );
+					unset( $results[ $deferred_id ]['deferred'] );
+					$this->mark_provider_status( $deferred_id, 'unavailable' );
+				}
+				OptionPersistence::persist_with_retry( $state_option, $fallback_state, false );
+			}
+
 			$loop_completed_cleanly = true;
 		} finally {
 			// Clean up completed_*/failed_* keys only when the loop exits without an unhandled
@@ -502,21 +756,22 @@ class StorageManager {
 			// keys remain so the next segment can skip providers that already finished or failed
 			// (fixes #228 Fix 2 and the upload resumption deadlock).
 			if ( $loop_completed_cleanly ) {
-				$final_state = \get_option( 'backupridge_upload_state_' . $job['id'], [] );
+				$final_state = \get_option( $state_option, [] );
 				foreach ( $completed_keys_to_clear as $key ) {
 					unset( $final_state[ $key ] );
 				}
 				foreach ( array_keys( $final_state ) as $key ) {
-					// Drop failed_* (terminal failures) and started_* (resume-vs-start markers,
-					// #273) on a clean run so a re-run begins fresh.
-					if ( is_string( $key ) && ( str_starts_with( $key, 'failed_' ) || str_starts_with( $key, 'started_' ) ) ) {
+					// Drop failed_* (terminal failures), started_* (resume-vs-start markers,
+					// #273) and rounds_* (cross-resumption retry budget, #600) on a clean run so
+					// a re-run begins fresh.
+					if ( is_string( $key ) && ( str_starts_with( $key, 'failed_' ) || str_starts_with( $key, 'started_' ) || str_starts_with( $key, 'rounds_' ) ) ) {
 						unset( $final_state[ $key ] );
 					}
 				}
 				if ( empty( $final_state ) ) {
-					\delete_option( 'backupridge_upload_state_' . $job['id'] );
+					\delete_option( $state_option );
 				} else {
-					OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job['id'], $final_state, false );
+					OptionPersistence::persist_with_retry( $state_option, $final_state, false );
 				}
 			}
 		}
@@ -1890,27 +2145,106 @@ class StorageManager {
 	}
 
 	/**
-	 * Delete local archive files after successful remote upload.
 	 *
-	 * Only deletes if the upload_delete_local setting is enabled.
+	 * Called from BackupEngine::phase_finalize() once every destination has been accounted for
+	 * and everything that reads the local archives (manifest checksums, the
+	 * `backupridge_backup_finalized` listeners) has run — deleting earlier, from the upload
+	 *
+	 * This is a destructive action driven by a single checkbox, so it is deliberately
+	 * conservative: the local copy is kept unless every configured destination reported success
+	 * and at least one of those is genuinely off-site. Specifically it does nothing when:
+	 *
+	 * - the `upload_delete_local` setting is off;
+	 * - any destination failed, or a configured destination never reported a result at all
+	 *   (a resumption segment that ended early, say) — a partial remote copy is not a copy;
+	 * - a local-filesystem destination succeeded: the built-in "local" destination stores the
+	 *   archive at the very path listed in `archives` (LocalProvider::upload_file() skips the
+	 *   copy when source and destination resolve to the same file), so deleting it would
+	 *   destroy the backup that was just "uploaded".
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<string, mixed> $job Job data with 'archives' key.
+	 * @param array<string, mixed> $job Job data with 'archives', 'remote_destinations',
+	 *                                  'remote_archives' and (on failure) 'upload_failures' keys.
+	 * @return int Number of archive files deleted.
 	 */
-	public function delete_local_after_upload( array $job ): void {
+	public function delete_local_after_upload( array $job ): int {
 		$settings = \get_option( 'backupridge_settings', [] );
 
 		if ( ! ( $settings['upload_delete_local'] ?? false ) ) {
-			return;
+			return 0;
 		}
 
-		foreach ( $job['archives'] ?? [] as $archive_path ) {
-			if ( file_exists( $archive_path ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Deleting local backup archives.
-				@unlink( $archive_path );
+		if ( ! $this->remote_copy_is_complete( $job ) ) {
+			return 0;
+		}
+
+		$deleted = 0;
+		foreach ( (array) ( $job['archives'] ?? [] ) as $archive_path ) {
+			if ( ! \is_string( $archive_path ) || '' === $archive_path ) {
+				continue;
+			}
+			\clearstatcache( true, $archive_path );
+			if ( ! file_exists( $archive_path ) ) {
+				continue;
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Deleting local backup archives.
+			if ( @unlink( $archive_path ) ) {
+				++$deleted;
 			}
 		}
+
+		if ( $deleted > 0 && \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'StorageManager delete_local_after_upload: job=%s deleted %d local archive(s) after successful remote upload',
+					(string) ( $job['id'] ?? '' ),
+					$deleted
+				)
+			);
+		}
+
+		return $deleted;
+	}
+
+	/**
+	 * Whether every configured destination for this job holds a complete remote copy, and at
+	 * least one of them is off-site — the precondition for discarding the local archives.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return bool True when the local copies are safe to delete.
+	 */
+	private function remote_copy_is_complete( array $job ): bool {
+		$destinations = (array) ( $job['remote_destinations'] ?? [] );
+		if ( empty( $destinations ) ) {
+			return false;
+		}
+
+		if ( ! empty( $job['upload_failures'] ) ) {
+			return false;
+		}
+
+		$succeeded = (array) ( $job['remote_archives'] ?? [] );
+		$providers = $this->get_configured_providers();
+
+		foreach ( $destinations as $provider_id ) {
+			$provider_id = (string) $provider_id;
+			if ( empty( $succeeded[ $provider_id ] ) ) {
+				// Configured but never reported a successful upload.
+				return false;
+			}
+
+			$type = (string) ( $providers[ $provider_id ]['type'] ?? ( 'local' === $provider_id ? 'local' : '' ) );
+			if ( 'local' === $type ) {
+				// The "remote" copy is the local file itself — nothing to fall back on.
+				return false;
+			}
+		}
+
+		// Non-empty destination list, every entry succeeded and none of them was local-only.
+		return true;
 	}
 
 	/**
@@ -1922,19 +2256,90 @@ class StorageManager {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param string               $job_id       Job ID.
+	 * @param string               $state_option Upload-state option name (job-wide or destination-scoped, #272).
 	 * @param string               $provider_id  Provider ID.
 	 * @param array<string, mixed> $upload_state Current upload state (by reference; the marker is added on first start).
 	 * @return bool True if the provider was already started (resuming); false on first start.
 	 */
-	private function provider_started_before( string $job_id, string $provider_id, array &$upload_state ): bool {
+	private function provider_started_before( string $state_option, string $provider_id, array &$upload_state ): bool {
 		$key = 'started_' . $provider_id;
 		if ( isset( $upload_state[ $key ] ) ) {
 			return true;
 		}
 		$upload_state[ $key ] = \time();
-		OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $upload_state, false );
+		OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
 		return false;
+	}
+
+	/**
+	 * Size of one archive on disk, or 0 when it is gone (delete-local-after-upload can
+	 * have removed it by the time a later slice reports totals).
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $archive_path Absolute path to the archive.
+	 * @return int Size in bytes.
+	 */
+	private function archive_size( string $archive_path ): int {
+		if ( ! \file_exists( $archive_path ) ) {
+			return 0;
+		}
+		$size = \filesize( $archive_path );
+		return false === $size ? 0 : (int) $size;
+	}
+
+	/**
+	 * Combined size of a set of archives.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param array<int, string> $archive_paths Absolute archive paths.
+	 * @return int Total size in bytes.
+	 */
+	private function total_archive_size( array $archive_paths ): int {
+		$total = 0;
+		foreach ( $archive_paths as $archive_path ) {
+			$total += $this->archive_size( (string) $archive_path );
+		}
+		return $total;
+	}
+
+	/**
+	 * Build a destination's failure message from the parts that failed in one attempt (#600).
+	 *
+	 * Leads with the count that answers the question a reader actually has -- how much of this
+	 * backup is offsite -- then names a sample of the failed parts and the first underlying
+	 * error. The old message quoted a single part name with no denominator, so "Failed to
+	 * complete multipart upload for: ..._001.zip" read identically whether 19 of 20 parts had
+	 * landed or none had.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param array<string, string> $part_failures Basename => error message.
+	 * @param int                   $uploaded      Parts uploaded so far for this destination.
+	 * @param int                   $total         Total parts in the job.
+	 * @return string
+	 */
+	private function format_part_failure_message( array $part_failures, int $uploaded, int $total ): string {
+		$names = \array_keys( $part_failures );
+		$shown = \array_slice( $names, 0, self::FAILURE_MESSAGE_PART_SAMPLE );
+		$list  = \implode( ', ', $shown );
+		if ( count( $names ) > count( $shown ) ) {
+			$list .= \sprintf(
+				/* translators: %d: number of further failed archive parts not listed by name */
+				\__( ' and %d more', 'backupridge' ),
+				count( $names ) - count( $shown )
+			);
+		}
+
+		return \sprintf(
+			/* translators: 1: parts uploaded, 2: total parts, 3: comma-separated failed part names, 4: first underlying error message */
+			\__( '%1$d of %2$d parts uploaded; failed parts: %3$s (%4$s)', 'backupridge' ),
+			$uploaded,
+			$total,
+			$list,
+			(string) \reset( $part_failures )
+		);
 	}
 
 	/**
@@ -1953,26 +2358,37 @@ class StorageManager {
 	 *
 	 * @since 1.30.0
 	 *
-	 * @param string               $job_id      Job ID.
-	 * @param string               $provider_id Provider ID (destination key); must match the
-	 *                                           provider_key ChunkedUploader was given so the
-	 *                                           checkpoint key hash matches.
-	 * @param AbstractProvider     $provider    Provider instance to abort against.
-	 * @param array<string, mixed> $job         Job data (used for its 'archives' list).
+	 * @param string                  $job_id       Job ID.
+	 * @param string                  $provider_id  Provider ID (destination key); must match the
+	 *                                              provider_key ChunkedUploader was given so the
+	 *                                              checkpoint key hash matches.
+	 * @param AbstractProvider        $provider     Provider instance to abort against.
+	 * @param array<string, mixed>    $job          Job data (used for its 'archives' list).
+	 * @param array<int, string>|null $limit_to     Optional. Restrict the abort to these archive
+	 *                                              paths. Callers pass the parts still outstanding
+	 *                                              so a part that already uploaded keeps its
+	 *                                              checkpoint state and is not re-sent (#600).
+	 *                                              Null aborts every archive in the job.
+	 * @param string                  $state_option Optional. Upload-state option name to operate on. Empty
+	 *                                              (default) = the shared per-job option; a parallel worker
+	 *                                              passes its destination-scoped option (#272).
 	 * @return void
 	 */
-	private function abort_provider_upload_checkpoints( string $job_id, string $provider_id, AbstractProvider $provider, array $job ): void {
+	private function abort_provider_upload_checkpoints( string $job_id, string $provider_id, AbstractProvider $provider, array $job, ?array $limit_to = null, string $state_option = '' ): void {
+		$state_option = '' !== $state_option ? $state_option : UploadState::option_name( $job_id );
 		if ( ! ( $provider instanceof \BackupRidge\Contracts\MultipartUploadInterface ) ) {
 			return;
 		}
 
-		$state = \get_option( 'backupridge_upload_state_' . $job_id, [] );
+		$state = \get_option( $state_option, [] );
 		if ( ! is_array( $state ) || empty( $state ) ) {
 			return;
 		}
 
+		$targets = null === $limit_to ? (array) ( $job['archives'] ?? [] ) : $limit_to;
+
 		$changed = false;
-		foreach ( (array) ( $job['archives'] ?? [] ) as $arch_path ) {
+		foreach ( $targets as $arch_path ) {
 			$remote_key = $provider->get_remote_path( \basename( (string) $arch_path ) );
 			// Must match ChunkedUploader's destination-scoped checkpoint key.
 			$cp_key = 'upload_' . \md5( $provider_id . '|' . $remote_key );
@@ -2004,9 +2420,9 @@ class StorageManager {
 		}
 
 		if ( empty( $state ) ) {
-			\delete_option( 'backupridge_upload_state_' . $job_id );
+			\delete_option( $state_option );
 		} else {
-			OptionPersistence::persist_with_retry( 'backupridge_upload_state_' . $job_id, $state, false );
+			OptionPersistence::persist_with_retry( $state_option, $state, false );
 		}
 	}
 
@@ -2130,12 +2546,40 @@ class StorageManager {
 	 * @return void
 	 */
 	public function abort_job_upload_state( string $job_id ): void {
-		$upload_state = \get_option( 'backupridge_upload_state_' . $job_id, [] );
-		if ( ! is_array( $upload_state ) || empty( $upload_state ) ) {
-			return;
+		// A parallel run (#272) keeps one scoped option per destination alongside (or instead of)
+		// the shared one, so every option belonging to this job has to be walked — an upload_id
+		// left in a scoped option would become unabortable the moment the options are deleted.
+		foreach ( $this->list_job_upload_state_option_names( $job_id ) as $option_name ) {
+			$upload_state = \get_option( $option_name, [] );
+			if ( ! is_array( $upload_state ) || empty( $upload_state ) ) {
+				continue;
+			}
+
+			$this->abort_all_upload_ids_in_state( $job_id, $upload_state );
+		}
+	}
+
+	/**
+	 * Every upload-state option name belonging to one job: the shared option plus any
+	 * destination-scoped worker options (#272).
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return string[] Option names (the shared one first).
+	 */
+	private function list_job_upload_state_option_names( string $job_id ): array {
+		$names  = [ UploadState::option_name( $job_id ) ];
+		$all    = $this->list_upload_state_option_names();
+		$prefix = UploadState::option_name( $job_id ) . UploadState::SCOPE_SEPARATOR;
+
+		foreach ( (array) $all as $option_name ) {
+			if ( is_string( $option_name ) && 0 === strpos( $option_name, $prefix ) ) {
+				$names[] = $option_name;
+			}
 		}
 
-		$this->abort_all_upload_ids_in_state( $job_id, $upload_state );
+		return $names;
 	}
 
 	/**
@@ -2205,6 +2649,14 @@ class StorageManager {
 				continue;
 			}
 			$job_id = substr( $option_name, strlen( $prefix ) );
+			// Destination-scoped options (#272) carry "<job_id>__<destination>"; the job id is the
+			// part before the separator. Without this the scoped options of a *running* job look
+			// like they belong to a job that does not exist, and the reaper aborts live multipart
+			// uploads out from under it.
+			$separator_at = strpos( $job_id, UploadState::SCOPE_SEPARATOR );
+			if ( false !== $separator_at ) {
+				$job_id = substr( $job_id, 0, $separator_at );
+			}
 			if ( '' === $job_id || isset( $existing_job_ids[ $job_id ] ) ) {
 				continue; // Job still exists; not abandoned.
 			}
@@ -2301,6 +2753,16 @@ class StorageManager {
 	/**
 	 * Update a provider's status in settings (e.g. available, unavailable).
 	 *
+	 * Reads the whole settings option, edits one nested field, and writes the whole thing
+	 * back. Guarded by a short, non-blocking lock (#658) so two callers of this method
+	 * cannot lose one another's edit — most acutely when two parallel destination uploads
+	 * (#272) each report their own provider's status at the same instant. When the lock is
+	 * already held, this call is skipped rather than racing it: the field is advisory
+	 * (cosmetic admin-UI availability marker) and gets refreshed on the next test or upload
+	 * attempt for this provider. This does not protect against a concurrent settings save
+	 * (e.g. the admin Save button) clobbering or being clobbered by this write — that window
+	 * remains open.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $provider_id Provider ID.
@@ -2308,14 +2770,31 @@ class StorageManager {
 	 * @return void
 	 */
 	public function mark_provider_status( string $provider_id, string $status ): void {
-		$settings  = \get_option( 'backupridge_settings', [] );
-		$providers = $settings['storage_providers'] ?? [];
-		if ( ! isset( $providers[ $provider_id ] ) ) {
+		$lock_dir = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
+		if ( '' === $lock_dir ) {
 			return;
 		}
-		$providers[ $provider_id ]['status'] = $status;
-		$settings['storage_providers']       = $providers;
-		\BackupRidge\Utils\OptionPersistence::persist_with_retry( 'backupridge_settings', $settings, true );
+		$lock_dir .= '/locks';
+		if ( \function_exists( 'wp_mkdir_p' ) ) {
+			\wp_mkdir_p( $lock_dir );
+		}
+
+		$lock = new \BackupRidge\Utils\LockManager( $lock_dir );
+		if ( ! $lock->acquire( self::PROVIDER_STATUS_LOCK_ID, 5 ) ) {
+			return;
+		}
+		try {
+			$settings  = \get_option( 'backupridge_settings', [] );
+			$providers = $settings['storage_providers'] ?? [];
+			if ( ! isset( $providers[ $provider_id ] ) ) {
+				return;
+			}
+			$providers[ $provider_id ]['status'] = $status;
+			$settings['storage_providers']       = $providers;
+			\BackupRidge\Utils\OptionPersistence::persist_with_retry( 'backupridge_settings', $settings, true );
+		} finally {
+			$lock->release( self::PROVIDER_STATUS_LOCK_ID );
+		}
 	}
 
 	/**
@@ -2338,6 +2817,42 @@ class StorageManager {
 			$result = $this->test_provider_connection( $config );
 			$this->mark_provider_status( $provider_id, $result['success'] ? 'available' : 'unavailable' );
 		}
+	}
+
+	/**
+	 * Re-key upload failures by human-readable destination label (#597).
+	 *
+	 * `upload_failures` is keyed by provider id, which for configured cloud destinations
+	 * is a UUID — useless in a log line, an email, or a status panel a site owner has to
+	 * act on. Resolve each id to its configured name (falling back to the provider type,
+	 * then the raw id) so "which destination missed out" is answerable without opening
+	 * Settings.
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param array<string, mixed> $upload_failures Failure messages keyed by provider id.
+	 * @param array<string, mixed> $providers       storage_providers config keyed by provider id.
+	 * @return array<string, string> Failure messages keyed by destination label.
+	 */
+	public static function describe_upload_failures( array $upload_failures, array $providers ): array {
+		$described = [];
+		foreach ( $upload_failures as $provider_id => $message ) {
+			$config = \is_array( $providers[ $provider_id ] ?? null ) ? $providers[ $provider_id ] : [];
+			$label  = \trim( (string) ( $config['name'] ?? '' ) );
+			if ( '' === $label ) {
+				$label = \trim( (string) ( $config['type'] ?? '' ) );
+			}
+			if ( '' === $label ) {
+				$label = (string) $provider_id;
+			}
+			// Two destinations can share a name; keep both rather than silently collapsing.
+			if ( isset( $described[ $label ] ) ) {
+				$label .= ' (' . $provider_id . ')';
+			}
+			$described[ $label ] = (string) $message;
+		}
+
+		return $described;
 	}
 
 	/**

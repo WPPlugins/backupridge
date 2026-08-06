@@ -23,9 +23,11 @@ use BackupRidge\Database\DatabaseBackup;
 use BackupRidge\Files\FileBackup;
 use BackupRidge\Files\ExclusionManager;
 use BackupRidge\Archive\ArchiveManager;
+use BackupRidge\Storage\ParallelUploadCoordinator;
 use BackupRidge\Storage\StorageManager;
 use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Utils\HostEnvironmentSnapshot;
+use BackupRidge\Utils\DurationFormatter;
 
 // phpcs:disable WordPress.WP.AlternativeFunctions -- Backup staging dir and temp file cleanup require direct mkdir/unlink/rmdir.
 
@@ -60,6 +62,17 @@ class BackupEngine {
 	 * @var int
 	 */
 	private const ARCHIVE_TRANSFER_MAX_RETRIES = 3;
+
+	/**
+	 * Max slices that may attempt to hash a single archive part in finalize (#601).
+	 *
+	 * An attempt is recorded before hashing starts, so a slice killed mid-hash burns one. Past
+	 * this limit the part is left out of the manifest (flagged there as unverified) instead of
+	 * being retried until the stall guard fails an otherwise finished backup.
+	 *
+	 * @var int
+	 */
+	private const CHECKSUM_MAX_ATTEMPTS = 2;
 
 	/**
 	 * Delay in seconds between transfer retries (slow/unreliable hosts).
@@ -285,6 +298,12 @@ class BackupEngine {
 		if ( empty( $job['backup_components'] ) || ! array_filter( $job['backup_components'] ) ) {
 			throw new \InvalidArgumentException( 'No backup components selected.' );
 		}
+
+		// Sweep unclaimed temp dirs from earlier runs before this job starts filling the same
+		// tree. A job that is about to write several GB is the ideal moment to reclaim debris
+		// a hard-killed predecessor left behind; Scheduler protects any dir a live job claims
+		// and anything written recently (#605).
+		\do_action( 'backupridge_sweep_orphaned_temp_dirs' );
 
 		// Create temp directory.
 		$temp_dir = $this->get_temp_dir( $job );
@@ -572,7 +591,7 @@ class BackupEngine {
 			}
 			return sprintf(
 				/* translators: 1: component name, 2: path, 3: reason (e.g. Permission denied) */
-				\__( 'Size estimation skipped for %1$s — %3$s (path: %2$s). Progress bar may be approximate.', 'backupridge' ),
+				\__( 'Size estimation skipped for %1$s -- %3$s (path: %2$s). Progress bar may be approximate.', 'backupridge' ),
 				$component,
 				$path,
 				$reason
@@ -773,6 +792,11 @@ class BackupEngine {
 		$this->status->init_for_job( $job );
 		$this->memory->attempt_increase_limit();
 
+		// Record when this slice's budget runs below the configured
+		// resumption_slice_seconds, so the manifest and Support Bundle can explain
+		// short slices the same way #640 explains narrowed batch/part-size knobs (#652).
+		$this->record_slice_narrowing( $job_id );
+
 		$phases  = $this->get_effective_phases( $job );
 		$weights = $this->get_effective_weights( $job, $phases );
 		$this->status->set_phase_weights( $weights );
@@ -812,14 +836,21 @@ class BackupEngine {
 			}
 
 			// Step 9: Complete. Use complete_with_warnings when any upload destination failed.
-			$final_status = ! empty( $job['upload_failures'] ) ? 'complete_with_warnings' : 'complete';
+			$upload_failures = \is_array( $job['upload_failures'] ?? null ) ? $job['upload_failures'] : [];
+			$final_status    = ! empty( $upload_failures ) ? 'complete_with_warnings' : 'complete';
 			$this->task_manager->transition_status( $job_id, $final_status );
+			// Pass the failures through so the job log's terminal line and the status
+			// payload reflect the same outcome as the job status and the notification
+			// email, instead of an unqualified "completed successfully" (#597).
 			$this->status->set_complete(
 				[
-					'resumption_count'      => (int) ( $job['resumption_count'] ?? 0 ),
-					'archive_count'         => count( $job['archives'] ?? [] ),
-					'archive_total_bytes'   => (int) ( $job['archive_total_bytes'] ?? 0 ),
-				]
+					'resumption_count'          => (int) ( $job['resumption_count'] ?? 0 ),
+					'unscheduled_restart_count' => (int) ( $job['unscheduled_restart_count'] ?? 0 ),
+					'archive_count'             => count( $job['archives'] ?? [] ),
+					'archive_total_bytes'       => (int) ( $job['archive_total_bytes'] ?? 0 ),
+				],
+				$this->describe_upload_failures( $job ),
+				$this->count_upload_destinations( $job )
 			);
 
 			// Enforce retention now that the job has reached its terminal status. Moved here
@@ -1034,7 +1065,7 @@ class BackupEngine {
 		$msg = $e->getMessage();
 		if ( $e instanceof \Error && ( strpos( $msg, 'memory' ) !== false || strpos( $msg, 'exhausted' ) !== false ) ) {
 			if ( 'upload' === $current_phase ) {
-				return \__( 'Backup ran out of memory during upload. Try reducing the maximum archive size (Settings → Archive) so each part fits within the PHP memory limit.', 'backupridge' );
+				return \__( 'Backup ran out of memory during upload. Try reducing the maximum archive size (Settings > Archive) so each part fits within the PHP memory limit.', 'backupridge' );
 			}
 			return \__( 'Backup ran out of memory. Try reducing the file batch size in Settings (Resumption & Reliability) or excluding large files.', 'backupridge' );
 		}
@@ -1092,6 +1123,18 @@ class BackupEngine {
 		$status  = \is_array( $current ) ? ( $current['status'] ?? '' ) : '';
 		if ( 'aborted' !== $status ) {
 			$this->task_manager->transition_status( $job['id'], 'aborted', 'User requested abort.' );
+		}
+
+		// An abort is terminal: nothing resumes afterwards, so the partially built archive
+		// and DB dump have no further use — exactly the rationale the failure path already
+		// applies (#534). Without this the tmp dir waits for purge_old_failed_jobs(), which
+		// is keyed to log_retention_days (30 by default), so every abort left hundreds of MB
+		// on disk for up to a month (#605).
+		$job_for_cleanup = \is_array( $current ) && ! empty( $current ) ? $current : $job;
+		try {
+			$this->cleanup_temp_files( $job_for_cleanup );
+		} catch ( \Throwable $cleanup_error ) {
+			\do_action( 'backupridge_temp_cleanup_error', $cleanup_error->getMessage() );
 		}
 	}
 
@@ -1392,6 +1435,47 @@ class BackupEngine {
 	}
 
 	/**
+	 * Re-key a job's upload failures by human-readable destination label (#597).
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return array<string, string> Failure messages keyed by destination label.
+	 */
+	private function describe_upload_failures( array $job ): array {
+		$failures = \is_array( $job['upload_failures'] ?? null ) ? $job['upload_failures'] : [];
+		if ( empty( $failures ) ) {
+			return [];
+		}
+
+		$settings  = $job['settings_snapshot'] ?? [];
+		$providers = \is_array( $settings['storage_providers'] ?? null ) ? $settings['storage_providers'] : [];
+
+		return StorageManager::describe_upload_failures( $failures, $providers );
+	}
+
+	/**
+	 * Count the upload destinations this job attempted, for the "N of M destinations
+	 * failed" wording on the terminal log line (#597).
+	 *
+	 * Prefers the configured destination list; falls back to what the upload phase
+	 * actually reported when the list is missing (e.g. an older job resumed across an
+	 * upgrade), so the denominator is never smaller than the failure count.
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return int
+	 */
+	private function count_upload_destinations( array $job ): int {
+		$configured = $job['remote_destinations'] ?? null;
+		if ( \is_array( $configured ) && count( $configured ) > 0 ) {
+			return count( $configured );
+		}
+
+		$succeeded = \is_array( $job['remote_archives'] ?? null ) ? count( $job['remote_archives'] ) : 0;
+		$failed    = \is_array( $job['upload_failures'] ?? null ) ? count( $job['upload_failures'] ) : 0;
+
+		return $succeeded + $failed;
+	}
+
+	/**
 	 * Execute upload phase
 	 *
 	 *
@@ -1408,7 +1492,15 @@ class BackupEngine {
 			return; // Shouldn't reach here, but defensive.
 		}
 
-		$this->status->log( $job['id'], 'info', sprintf( 'Upload phase: Uploading to %d destination(s)', count( $job['remote_destinations'] ) ) );
+		// Phase boilerplate goes through log_if_changed (#539): the 2026-08-04 field run
+		// spent 19 minutes over 5 resumption slices and the *only* thing it logged was these
+		// lines, repeated verbatim once per slice (#607).
+		$this->status->log_if_changed(
+			$job['id'],
+			'info',
+			'upload_phase_start',
+			sprintf( 'Upload phase: Uploading to %d destination(s)', count( $job['remote_destinations'] ) )
+		);
 		$abort_check      = function () use ( $job ): bool {
 			return $this->lock->is_abort_requested( $job['id'] );
 		};
@@ -1433,7 +1525,12 @@ class BackupEngine {
 			'backupridge_upload_provider_start',
 			static function ( string $provider_id, string $provider_type, array $provider_job = [], bool $resuming = false ) use ( $status, $job_id ): void {
 				$verb = $resuming ? 'Resuming' : 'Starting';
-				$status->log( $job_id, 'info', sprintf( 'Upload phase: %s provider %s (%s)', $verb, $provider_id, $provider_type ) );
+				$status->log_if_changed(
+					$job_id,
+					'info',
+					'upload_provider_' . $provider_id,
+					sprintf( 'Upload phase: %s provider %s (%s)', $verb, $provider_id, $provider_type )
+				);
 			},
 			10,
 			4
@@ -1441,11 +1538,138 @@ class BackupEngine {
 		\add_action(
 			'backupridge_upload_provider_skipped',
 			static function ( string $provider_id ) use ( $status, $job_id ): void {
-				$status->log( $job_id, 'info', sprintf( 'Upload phase: Provider %s already completed, skipping', $provider_id ) );
+				$status->log_if_changed(
+					$job_id,
+					'info',
+					'upload_provider_' . $provider_id,
+					sprintf( 'Upload phase: Provider %s already completed, skipping', $provider_id )
+				);
 			}
 		);
 
-		$upload_results = $this->storage_manager->upload_all( $job, $abort_check, $resumption_check );
+		// Per-part and per-destination progress (#607). Before this, 65 archive parts and
+		// 2.74 GB could go to a destination without a single one being named, so a log
+		// reader could not tell how far a failed upload had got — the exact question #598
+		// left unanswerable.
+		\add_action(
+			'backupridge_upload_archive_completed',
+			static function ( string $provider_id, string $archive_name, int $index, int $total, array $meta = [] ) use ( $status, $job_id ): void {
+				$status->log(
+					$job_id,
+					'info',
+					sprintf(
+						/* translators: 1: part number, 2: total parts, 3: archive part name, 4: destination id, 5: size, 6: duration */
+						__( 'Upload: part %1$d/%2$d %3$s -> %4$s (%5$s, %6$s)', 'backupridge' ),
+						$index,
+						$total,
+						$archive_name,
+						$provider_id,
+						size_format( (int) ( $meta['bytes'] ?? 0 ), 2 ),
+						DurationFormatter::format_seconds( (int) ( $meta['seconds'] ?? 0 ) )
+					)
+				);
+			},
+			10,
+			5
+		);
+		\add_action(
+			'backupridge_upload_provider_completed',
+			static function ( string $provider_id, int $uploaded, int $total, int $bytes, array $meta = [] ) use ( $status, $job_id ): void {
+				$status->log(
+					$job_id,
+					'info',
+					sprintf(
+						/* translators: 1: destination id, 2: parts uploaded, 3: total parts, 4: total size, 5: duration */
+						__( 'Upload: %1$s completed -- %2$d/%3$d parts, %4$s in %5$s', 'backupridge' ),
+						$provider_id,
+						$uploaded,
+						$total,
+						size_format( $bytes, 2 ),
+						DurationFormatter::format_seconds( (int) ( $meta['seconds'] ?? 0 ) )
+					)
+				);
+			},
+			10,
+			5
+		);
+
+		// A part that failed is now named and counted rather than silently taking its whole
+		// destination down with it (#600).
+		\add_action(
+			'backupridge_upload_archive_failed',
+			static function ( string $provider_id, string $archive_name, int $index, int $total, array $meta = [] ) use ( $status, $job_id ): void {
+				$status->log(
+					$job_id,
+					'warning',
+					sprintf(
+						/* translators: 1: part number, 2: total parts, 3: archive part name, 4: destination id, 5: error message */
+						__( 'Upload: part %1$d/%2$d %3$s -> %4$s failed, continuing with remaining parts -- %5$s', 'backupridge' ),
+						$index,
+						$total,
+						$archive_name,
+						$provider_id,
+						(string) ( $meta['message'] ?? '' )
+					)
+				);
+			},
+			10,
+			5
+		);
+
+		// A destination that failed but still has rounds left is announced as a scheduled retry,
+		// not as a loss. Before #600 the first failure was the last word (#600).
+		\add_action(
+			'backupridge_upload_provider_deferred',
+			static function ( string $provider_id, int $round, int $max_rounds, string $message, array $meta = [] ) use ( $status, $job_id ): void {
+				$status->log(
+					$job_id,
+					'warning',
+					sprintf(
+						/* translators: 1: destination id, 2: parts uploaded, 3: total parts, 4: retry round, 5: maximum rounds, 6: error message */
+						__( 'Upload: %1$s incomplete -- %2$d/%3$d parts; retry %4$d of %5$d scheduled for the next slice -- %6$s', 'backupridge' ),
+						$provider_id,
+						(int) ( $meta['parts_uploaded'] ?? 0 ),
+						(int) ( $meta['parts_total'] ?? 0 ),
+						$round,
+						$max_rounds,
+						$message
+					)
+				);
+			},
+			10,
+			5
+		);
+
+		// Hand a destination that has spent its in-slice attempts to the resumption machinery
+		// for another round, one slice later. schedule_resumption() throws
+		// ResumptionRequiredException to unwind, so upload_state keeps the parts that already
+		// landed and the next slice resumes from what is missing (#600).
+		$defer_retry = function ( array $provider_ids, int $round, int $backoff_seconds ) use ( $job ): void {
+			$this->status->log(
+				$job['id'],
+				'info',
+				sprintf(
+					/* translators: 1: comma-separated destination ids, 2: backoff duration */
+					__( 'Upload phase: Retrying %1$s after %2$s.', 'backupridge' ),
+					implode( ', ', $provider_ids ),
+					DurationFormatter::format_seconds( $backoff_seconds )
+				)
+			);
+			$this->resumption->schedule_resumption( $job['id'], (float) $backoff_seconds );
+		};
+
+		// Multi-destination jobs may fan the destinations out to one background worker each so
+		// their uploads overlap (#272). Opt-in, capped, and self-limiting: run() returns null when
+		// no worker could be started on this host, and the sequential path below runs instead.
+		$upload_results = null;
+		if ( ParallelUploadCoordinator::applies_to( $job ) ) {
+			$coordinator    = new ParallelUploadCoordinator( $this->status, $this->resumption );
+			$upload_results = $coordinator->run( $job, $abort_check, $resumption_check );
+		}
+
+		if ( null === $upload_results ) {
+			$upload_results = $this->storage_manager->upload_all( $job, $abort_check, $resumption_check, $defer_retry );
+		}
 
 		// Separate successes from failures; log each failure.
 		$remote_archives = [];
@@ -1460,7 +1684,7 @@ class BackupEngine {
 					'warning',
 					sprintf(
 						/* translators: 1: provider id, 2: error message */
-						__( 'Upload phase: Provider %1$s failed — %2$s', 'backupridge' ),
+						__( 'Upload phase: Provider %1$s failed -- %2$s', 'backupridge' ),
 						$provider_id,
 						$result['message'] ?? __( 'Unknown error.', 'backupridge' )
 					)
@@ -1472,12 +1696,12 @@ class BackupEngine {
 		if ( ! empty( $remote_archives ) ) {
 			$updates['remote_archives'] = $remote_archives;
 		}
-		if ( ! empty( $upload_failures ) ) {
-			$updates['upload_failures'] = $upload_failures;
-		}
-		if ( ! empty( $updates ) ) {
-			$this->task_manager->update_job( $job['id'], $updates );
-		}
+		// Written unconditionally, including empty. A re-run of the upload phase over a job that
+		// previously recorded failures -- the post-job push path (#600) -- must be able to clear
+		// them, otherwise the job stays complete_with_warnings after its offsite copy has
+		// actually landed.
+		$updates['upload_failures'] = $upload_failures;
+		$this->task_manager->update_job( $job['id'], $updates );
 
 		if ( ! empty( $upload_failures ) ) {
 			$failure_count = count( $upload_failures );
@@ -1504,9 +1728,12 @@ class BackupEngine {
 	 * @return void
 	 */
 	private function phase_finalize( array $job ): void {
-		$this->status->log( $job['id'], 'info', 'Finalize phase: Creating manifest and sending notifications' );
+		// Deduped (#539): finalize re-runs from the top on every checksum resumption (#601), and
+		// this header line carries no per-slice information.
+		$this->status->log_if_changed( $job['id'], 'info', 'finalize_start', 'Finalize phase: Creating manifest and sending notifications' );
 
-		// Create manifest (checksums are time-bounded to avoid finalize timeout).
+		// Create manifest. Checksum hashing may hand off for resumption here (#601); everything
+		// below (notifications, finalized hook, cleanup) runs only once hashing is done.
 		$manifest = $this->create_manifest( $job );
 		$this->task_manager->update_job( $job['id'], [ 'manifest' => $manifest ] );
 
@@ -1524,7 +1751,63 @@ class BackupEngine {
 		$this->status->log( $job['id'], 'info', 'Finalize phase: Cleaning up temporary files' );
 		$this->cleanup_temp_files( $job );
 
+		// Honour the "Delete local after upload" setting (#627). This runs here, not at the end
+		// of phase_upload, because the manifest checksums and the backupridge_backup_finalized
+		// listeners above all read the local archive files. StorageManager keeps the local copy
+		// unless every destination succeeded and at least one is off-site.
+		$deleted_local = $this->storage_manager->delete_local_after_upload( $job );
+		if ( $deleted_local > 0 ) {
+			$this->status->log(
+				$job['id'],
+				'info',
+				sprintf(
+					/* translators: %d: number of local archive files deleted */
+					_n(
+						'Finalize phase: Deleted %d local archive after upload (Delete local after upload is enabled).',
+						'Finalize phase: Deleted %d local archives after upload (Delete local after upload is enabled).',
+						$deleted_local,
+						'backupridge'
+					),
+					$deleted_local
+				)
+			);
+		}
+
 		$this->status->log( $job['id'], 'info', 'Finalize phase: Completed' );
+	}
+
+	/**
+	 * Record this slice's resumption_slice_seconds narrowing into the job's
+	 * checkpoints under effective_limits (#652), merging with the knobs
+	 * FileBackup::backup() records there (#640).
+	 *
+	 * Keeps the narrowest slice observed across segments: the adaptive interval grows
+	 * as a job proceeds, so a later, wider slice would otherwise mask how tight the
+	 * budget was when it actually bound. Writes nothing when the slice ran at its
+	 * configured budget — effective_limits lists only knobs that actually differed.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	private function record_slice_narrowing( string $job_id ): void {
+		$narrowing = $this->resumption->describe_slice_narrowing();
+		if ( null === $narrowing ) {
+			return;
+		}
+
+		$checkpoints = \get_option( 'backupridge_checkpoints_' . $job_id, [] );
+		if ( ! \is_array( $checkpoints ) ) {
+			$checkpoints = [];
+		}
+		$existing = $checkpoints['effective_limits']['resumption_slice_seconds'] ?? null;
+		if ( \is_array( $existing ) && (int) ( $existing['effective'] ?? PHP_INT_MAX ) <= $narrowing['effective'] ) {
+			return;
+		}
+
+		$checkpoints['effective_limits']['resumption_slice_seconds'] = $narrowing;
+		\update_option( 'backupridge_checkpoints_' . $job_id, $checkpoints, false );
 	}
 
 	/**
@@ -1542,56 +1825,152 @@ class BackupEngine {
 			$db_file   = $this->get_temp_dir( $job ) . '/' . $base_name . '_database.sql';
 		}
 
+		$checksums = $this->calculate_checksums( $job );
+		$missing   = $this->unchecksummed_parts( $job, $checksums );
+
+		// Narrowing recorded live in FileBackup::backup() and carried across resumption
+		// segments in the job's checkpoints option (#640); read here rather than recomputed,
+		// since by finalize the checkpoints option reflects every slice's narrowing decisions.
+		$checkpoints      = \get_option( 'backupridge_checkpoints_' . $job['id'], [] );
+		$effective_limits = ( \is_array( $checkpoints ) && \is_array( $checkpoints['effective_limits'] ?? null ) )
+			? $checkpoints['effective_limits']
+			: [];
+
 		return [
-			'version'          => defined( 'BACKUPRIDGE_VERSION' ) ? BACKUPRIDGE_VERSION : '1.0.0',
-			'job_id'           => $job['id'],
-			'created_at'       => $job['created_at'] ?? time(),
-			'completed_at'     => time(),
-			'components'       => $job['backup_components'] ?? [],
-			'archives'         => $job['archives'] ?? [],
-			'database_file'    => $db_file,
-			'checksums'        => $this->calculate_checksums( $job ),
-			'host_environment' => HostEnvironmentSnapshot::capture(),
+			'version'            => defined( 'BACKUPRIDGE_VERSION' ) ? BACKUPRIDGE_VERSION : '1.0.0',
+			'job_id'             => $job['id'],
+			'created_at'         => $job['created_at'] ?? time(),
+			'completed_at'       => time(),
+			'components'         => $job['backup_components'] ?? [],
+			'archives'           => $job['archives'] ?? [],
+			'database_file'      => $db_file,
+			'checksums'          => $checksums,
+			// Restore (RemoteArchiveDownloader) verifies only the parts present in the map, so a
+			// partial map is otherwise indistinguishable from a complete one (#601). These two
+			// keys make the difference explicit for restore and verification tooling.
+			'checksums_complete' => empty( $missing ),
+			'checksums_missing'  => $missing,
+			'host_environment'   => HostEnvironmentSnapshot::capture(),
+			'effective_limits'   => $effective_limits,
 		];
 	}
 
 	/**
-	 * Calculate SHA-256 checksums for all archives (time-bounded to avoid finalize timeout).
-	 *
-	 * On large backups (many or large parts), hashing can exceed PHP max_execution_time and
-	 * cause the process to exit before "Completed phase: finalize", leaving the job stuck.
-	 * This method stops after a time budget and returns partial checksums so finalize can complete.
+	 * List archive parts that ended up without a checksum in the manifest.
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<string, mixed> $job           Job data.
-	 * @param int                  $time_budget_sec Maximum seconds to spend hashing (default 90).
-	 * @return array<string, string> Filename => checksum map (may be partial if budget exceeded).
+	 * @param array<string, mixed>  $job       Job data.
+	 * @param array<string, string> $checksums Filename => checksum map.
+	 * @return string[] Filenames of parts with no checksum.
 	 */
-	private function calculate_checksums( array $job, int $time_budget_sec = 90 ): array {
-		$checksums = [];
-		$deadline  = time() + $time_budget_sec;
-		$archives  = $job['archives'] ?? [];
-
-		foreach ( $archives as $path ) {
-			if ( time() >= $deadline ) {
+	private function unchecksummed_parts( array $job, array $checksums ): array {
+		$missing = [];
+		foreach ( (array) ( $job['archives'] ?? [] ) as $path ) {
+			if ( ! is_string( $path ) ) {
 				continue;
 			}
-			if ( file_exists( $path ) ) {
-				$checksums[ basename( $path ) ] = hash_file( 'sha256', $path );
+			$name = basename( $path );
+			if ( ! isset( $checksums[ $name ] ) ) {
+				$missing[] = $name;
 			}
 		}
 
-		$total = count( $archives );
-		if ( count( $checksums ) < $total ) {
+		return array_values( array_unique( $missing ) );
+	}
+
+	/**
+	 * Calculate SHA-256 checksums for all archives, resuming across slices as needed.
+	 *
+	 * Hashing many (or large) parts can outlast the slice budget on a slow-IO host. Rather than
+	 * abandoning the remaining parts — which shipped a manifest covering as little as 3 of 20
+	 * parts while its mere presence implied verification had happened (#601) — this checkpoints
+	 * every checksum into the job record and hands off through ResumptionManager, so the next
+	 * slice picks up exactly where this one stopped.
+	 *
+	 * Two properties keep the hand-off safe:
+	 *
+	 * - At least one part is hashed per slice before yielding, so the job always makes forward
+	 *   progress and cannot ping-pong through resumptions into the stall guard.
+	 * - Each part's attempt is recorded *before* hashing starts, so a part whose hashing outlives
+	 *   the slice (host kill, no checkpoint written) is retried once and then given up on rather
+	 *   than retried forever. A part that cannot be hashed leaves the manifest flagged incomplete
+	 *   (see create_manifest()); it never fails an otherwise finished backup.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return array<string, string> Filename => checksum map (partial only when a part exhausted its attempts).
+	 */
+	private function calculate_checksums( array $job ): array {
+		$job_id    = (string) ( $job['id'] ?? '' );
+		$archives  = (array) ( $job['archives'] ?? [] );
+		$checksums = is_array( $job['manifest_checksums'] ?? null ) ? $job['manifest_checksums'] : [];
+		$attempts  = is_array( $job['checksum_attempts'] ?? null ) ? $job['checksum_attempts'] : [];
+		$hashed    = 0;
+
+		foreach ( $archives as $path ) {
+			if ( ! is_string( $path ) ) {
+				continue;
+			}
+			$name = basename( $path );
+
+			if ( isset( $checksums[ $name ] ) ) {
+				continue; // Hashed in an earlier slice.
+			}
+			if ( (int) ( $attempts[ $name ] ?? 0 ) >= self::CHECKSUM_MAX_ATTEMPTS ) {
+				continue; // Hashing this part has already outlived two slices; stop retrying it.
+			}
+			if ( ! file_exists( $path ) ) {
+				continue;
+			}
+
+			// Hand off rather than start another part with the budget spent — but only once this
+			// slice has hashed something, so a single part that outlasts a whole slice still
+			// advances instead of yielding forever.
+			if ( $hashed > 0 && $this->resumption->should_resume() ) {
+				$this->status->log(
+					$job_id,
+					'info',
+					sprintf(
+						/* translators: 1: number of archive parts with checksums, 2: total parts */
+						__( 'Finalize: checksums computed for %1$d of %2$d parts; resuming to hash the rest.', 'backupridge' ),
+						count( $checksums ),
+						count( $archives )
+					)
+				);
+				$this->resumption->schedule_resumption( $job_id ); // Throws ResumptionRequiredException.
+				return $checksums; // Unreachable: schedule_resumption() throws.
+			}
+
+			// Record the attempt before hashing so a slice killed mid-hash is visible next time.
+			$attempts[ $name ] = (int) ( $attempts[ $name ] ?? 0 ) + 1;
+			$this->task_manager->update_job( $job_id, [ 'checksum_attempts' => $attempts ] );
+
+			$hash = hash_file( 'sha256', $path );
+			if ( false === $hash ) {
+				continue;
+			}
+
+			$checksums[ $name ] = $hash;
+			++$hashed;
+			$this->task_manager->update_job( $job_id, [ 'manifest_checksums' => $checksums ] );
+			// A completed part is genuine forward progress for the stall guard (#490) — recorded
+			// only after the checksum is persisted, never before hashing.
+			$this->resumption->record_activity();
+		}
+
+		$missing = $this->unchecksummed_parts( $job, $checksums );
+		if ( ! empty( $missing ) ) {
 			$this->status->log(
-				$job['id'],
-				'info',
+				$job_id,
+				'warning',
 				sprintf(
-					/* translators: 1: number of archive parts with checksums, 2: total parts */
-					__( 'Finalize: checksums computed for %1$d of %2$d parts (time budget reached).', 'backupridge' ),
-					count( $checksums ),
-					$total
+					/* translators: 1: number of archive parts without checksums, 2: total parts, 3: comma-separated filenames */
+					__( 'Finalize: %1$d of %2$d archive parts could not be checksummed (%3$s). The manifest records them as unverified.', 'backupridge' ),
+					count( $missing ),
+					count( $archives ),
+					implode( ', ', $missing )
 				)
 			);
 		}
@@ -1696,11 +2075,13 @@ class BackupEngine {
 			function_exists( 'size_format' ) ? size_format( $size ) : ( $size / 1024 / 1024 ) . ' MB'
 		);
 
-		$upload_failures = $job['upload_failures'] ?? [];
+		// Labelled rather than raw provider ids (#597) so the recipient can tell which
+		// destination missed out without cross-referencing Settings.
+		$upload_failures = $this->describe_upload_failures( $job );
 		if ( ! empty( $upload_failures ) ) {
 			$body .= "\n" . __( 'Upload Failures:', 'backupridge' ) . "\n";
-			foreach ( $upload_failures as $provider_id => $message ) {
-				$body .= sprintf( "  - %s: %s\n", $provider_id, $message );
+			foreach ( $upload_failures as $destination => $message ) {
+				$body .= sprintf( "  - %s: %s\n", $destination, $message );
 			}
 		}
 
@@ -1710,6 +2091,11 @@ class BackupEngine {
 	/**
 	 * Clean up temporary files
 	 *
+	 * Debris is never silent: whatever survives the delete (permission error, NFS lock, a
+	 * handle still open) is reported to the job log and to the `backupridge_temp_cleanup_incomplete`
+	 * action with the path and the byte count left behind, so leftover GB can be attributed
+	 * to a cause instead of being discovered by hand months later (#605).
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param array<string, mixed> $job Job data.
@@ -1717,34 +2103,82 @@ class BackupEngine {
 	 */
 	private function cleanup_temp_files( array $job ): void {
 		$temp_dir = $this->get_temp_dir( $job );
-		if ( is_dir( $temp_dir ) ) {
-			$this->recursive_delete( $temp_dir );
+		if ( ! is_dir( $temp_dir ) ) {
+			return;
 		}
+
+		$residue = $this->recursive_delete( $temp_dir );
+		if ( $residue['failed'] < 1 ) {
+			return;
+		}
+
+		$size    = \function_exists( 'size_format' ) ? (string) \size_format( $residue['bytes'] ) : $residue['bytes'] . ' B';
+		$message = \sprintf(
+			/* translators: 1: number of files or directories, 2: formatted size, 3: directory path */
+			\__( 'Temp cleanup incomplete: %1$d item(s) (%2$s) could not be removed from %3$s. Check permissions on that directory -- the space stays used until it is cleared.', 'backupridge' ),
+			$residue['failed'],
+			$size,
+			$temp_dir
+		);
+
+		$job_id = (string) ( $job['id'] ?? '' );
+		if ( '' !== $job_id ) {
+			$this->status->log( $job_id, 'warning', $message );
+		}
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log( $message );
+		}
+
+		\do_action( 'backupridge_temp_cleanup_incomplete', $temp_dir, $residue['failed'], $residue['bytes'] );
 	}
 
 	/**
-	 * Recursively delete directory
+	 * Recursively delete directory, reporting anything it could not remove.
 	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $dir Directory path.
-	 * @return void
+	 * @return array{failed: int, bytes: int} Count of entries left behind and their total size in bytes.
 	 */
-	private function recursive_delete( string $dir ): void {
+	private function recursive_delete( string $dir ): array {
+		$residue = [
+			'failed' => 0,
+			'bytes'  => 0,
+		];
+
 		if ( ! is_dir( $dir ) ) {
-			return;
+			return $residue;
 		}
+
 		$files = glob( $dir . '/*', GLOB_MARK );
 		if ( false === $files ) {
-			return;
+			// The directory exists but cannot be listed — it stays on disk, so report it.
+			$residue['failed'] = 1;
+			return $residue;
 		}
+
 		foreach ( $files as $file ) {
+			$file = rtrim( $file, '/' );
 			if ( is_dir( $file ) ) {
-				$this->recursive_delete( $file );
-			} else {
-				unlink( $file );
+				$child              = $this->recursive_delete( $file );
+				$residue['failed'] += $child['failed'];
+				$residue['bytes']  += $child['bytes'];
+				continue;
+			}
+
+			$size = (int) @filesize( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Generic.PHP.NoSilencedErrors.Discouraged -- Size is diagnostic only; a vanished file simply reports 0.
+			if ( ! @unlink( $file ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Generic.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.unlink_unlink -- Plugin-owned temp file; the return value is checked and reported below.
+				++$residue['failed'];
+				$residue['bytes'] += $size;
 			}
 		}
-		rmdir( $dir );
+
+		// A directory that still holds undeletable children cannot be removed either; count
+		// it only when nothing under it failed, so the tally stays a count of real debris.
+		if ( ! @rmdir( $dir ) && is_dir( $dir ) && $residue['failed'] < 1 ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, Generic.PHP.NoSilencedErrors.Discouraged -- Return value is checked; failure is reported by the caller.
+			$residue['failed'] = 1;
+		}
+
+		return $residue;
 	}
 }

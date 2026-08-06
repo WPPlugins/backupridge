@@ -54,12 +54,72 @@ class TimeoutManager {
 	private $effective_php_limit = 0;
 
 	/**
+	 * The host's own max_execution_time, captured before any plugin code overwrote it
+	 * in this request (#611).
+	 *
+	 * Every set_time_limit() call rewrites the ini value, so a plain ini_get() taken
+	 * later in a backup request reports the plugin's own setting -- which the job log
+	 * then presented as host configuration, hiding the real constraint.
+	 *
+	 * @var string|null
+	 */
+	private static $host_max_execution_time = null;
+
+	/**
+	 * Execution limit the plugin last applied in init(), or null when the host refused
+	 * every attempt (set_time_limit() disabled) (#611).
+	 *
+	 * @var int|null
+	 */
+	private static $applied_time_limit = null;
+
+	/**
 	 * Constructor
 	 *
 	 * @param ClockInterface $clock Clock instance.
 	 */
 	public function __construct( ClockInterface $clock ) {
 		$this->clock = $clock;
+	}
+
+	/**
+	 * Capture the host's max_execution_time before the plugin changes it (#611).
+	 *
+	 * Idempotent: the first call in a request wins, so a later call from a code path
+	 * that already ran set_time_limit() (e.g. the AJAX handler's set_time_limit( 0 )
+	 * before the engine runs in-process) cannot overwrite the pristine value. Called
+	 * from Plugin::init() on every request, and defensively from init() below.
+	 *
+	 * @since 1.0.0
+	 * @return void
+	 */
+	public static function snapshot_host_execution_limits(): void {
+		if ( null === self::$host_max_execution_time ) {
+			self::$host_max_execution_time = (string) \ini_get( 'max_execution_time' );
+		}
+	}
+
+	/**
+	 * Get the host's own max_execution_time as a string, e.g. "0" or "30" (#611).
+	 *
+	 * @since 1.0.0
+	 * @return string Host-reported value; falls back to the current ini value when no
+	 *                snapshot was taken this request.
+	 */
+	public static function get_host_max_execution_time(): string {
+		self::snapshot_host_execution_limits();
+		return (string) self::$host_max_execution_time;
+	}
+
+	/**
+	 * Get the execution limit the plugin applied in init() (#611).
+	 *
+	 * @since 1.0.0
+	 * @return int|null Applied seconds, or null when init() has not run or the host
+	 *                  refused set_time_limit() entirely.
+	 */
+	public static function get_applied_time_limit(): ?int {
+		return self::$applied_time_limit;
 	}
 
 	/**
@@ -77,11 +137,18 @@ class TimeoutManager {
 		$this->execution_start     = $this->clock->microtime();
 		$this->effective_php_limit = 0;
 
-		// Attempt to extend time limit.
+		// Capture what the host itself reports before the calls below overwrite it (#611).
+		self::snapshot_host_execution_limits();
+
+		// Attempt to extend time limit, remembering what actually took effect so the
+		// job log can attribute the value to the plugin instead of to the host (#611).
+		self::$applied_time_limit = null;
 		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Intentional error suppression for timeout management.
-		if ( ! @set_time_limit( 900 ) ) {
+		if ( @set_time_limit( 900 ) ) {
+			self::$applied_time_limit = 900;
 			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Intentional: set_time_limit is often restricted on shared hosts; failure is expected and handled by conservative deadline logic below.
-			@set_time_limit( 300 );
+		} elseif ( @set_time_limit( 300 ) ) {
+			self::$applied_time_limit = 300;
 		}
 		// On shared hosts set_time_limit is often disabled. Use a conservative deadline
 		// so we stop and resume before PHP kills the process with no chance to log.
@@ -98,17 +165,22 @@ class TimeoutManager {
 	}
 
 	/**
-	 * Get the safety deadline timestamp
+	 * Get the duration (seconds) a fresh slice is granted before the deadline gate
+	 * (is_approaching_timeout()/get_remaining()) will stop it.
 	 *
-	 * Deadline = execution_start + (resume_interval - 30s buffer).
-	 * When slice_seconds is set, cap at slice so we hand off before host timeout.
-	 * When PHP max_execution_time is restricted (e.g. shared hosting), use the
-	 * shorter of (resume_interval - 30) or (effective_php_limit - 15) so we
-	 * stop and resume before the process is killed.
+	 * Deadline = execution_start + (resume_interval - 30s buffer), further capped by
+	 * slice_seconds and effective_php_limit when set — see get_deadline(). Callers
+	 * that size or gate work against "how big is a slice's budget" (e.g.
+	 * ArchiveOperationEstimator sizing a part-size cap, #661) must use this, the same
+	 * window the deadline itself enforces, rather than the raw resume_interval:
+	 * resume_interval grows unboundedly across slices (adjust_interval()) while
+	 * resumption_slice_seconds/effective_php_limit stay fixed, so budgeting against
+	 * resume_interval alone can size work well past what the deadline gate ever grants.
 	 *
-	 * @return float Deadline timestamp.
+	 * @since 1.0.0
+	 * @return float Slice budget in seconds.
 	 */
-	public function get_deadline(): float {
+	public function get_slice_budget_seconds(): float {
 		$safety_seconds = $this->resume_interval - 30;
 		if ( $this->slice_seconds > 0 ) {
 			$safety_seconds = (int) min( $safety_seconds, $this->slice_seconds );
@@ -117,7 +189,59 @@ class TimeoutManager {
 			$php_safety     = $this->effective_php_limit - 15;
 			$safety_seconds = (int) min( $safety_seconds, max( 15, $php_safety ) );
 		}
-		return $this->execution_start + $safety_seconds;
+		return (float) $safety_seconds;
+	}
+
+	/**
+	 * Describe how far below the configured resumption_slice_seconds this slice's
+	 * budget was narrowed, in #640's effective_limits shape (#652).
+	 *
+	 * Of the tuning knobs, resumption_slice_seconds is the one whose live narrowing
+	 * happens here rather than in FileBackup::backup(): get_slice_budget_seconds() takes the
+	 * minimum of the adaptive resume interval's safety window, the configured slice,
+	 * and the host's effective PHP limit. When one of the other two terms wins, the
+	 * slices a job actually ran bear no resemblance to the saved setting, and until
+	 * now nothing recorded why.
+	 *
+	 * Returns null when the knob is disabled (0) or ran at its configured value —
+	 * effective_limits lists only knobs that actually differ from their configured
+	 * values.
+	 *
+	 * @since 1.0.0
+	 * @return array{configured: int, effective: int, bound_by: string}|null Narrowing
+	 *                 record, bound_by 'host_php_limit' or 'resume_interval', or null.
+	 */
+	public function describe_slice_narrowing(): ?array {
+		if ( $this->slice_seconds <= 0 ) {
+			return null;
+		}
+		$budget = (int) $this->get_slice_budget_seconds();
+		if ( $budget >= $this->slice_seconds ) {
+			return null;
+		}
+
+		// Attribute the bound to whichever competing term produced the minimum; on a
+		// tie the host limit wins the label, since it is the constraint the operator
+		// cannot lift from the plugin's settings screen.
+		$interval_term = $this->resume_interval - 30;
+		$php_term      = $this->effective_php_limit > 0 ? max( 15, $this->effective_php_limit - 15 ) : PHP_INT_MAX;
+
+		return [
+			'configured' => $this->slice_seconds,
+			'effective'  => $budget,
+			'bound_by'   => $php_term <= $interval_term ? 'host_php_limit' : 'resume_interval',
+		];
+	}
+
+	/**
+	 * Get the safety deadline timestamp
+	 *
+	 * Deadline = execution_start + get_slice_budget_seconds().
+	 *
+	 * @return float Deadline timestamp.
+	 */
+	public function get_deadline(): float {
+		return $this->execution_start + $this->get_slice_budget_seconds();
 	}
 
 	/**

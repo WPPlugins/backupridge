@@ -56,6 +56,7 @@ class SupportBundle {
 		'upload_retry_delay',
 		'provider_upload_max_retries',
 		'provider_upload_retry_delay',
+		'provider_upload_max_rounds',
 		'upload_delete_local',
 		'retention_count',
 		'log_retention_days',
@@ -102,13 +103,17 @@ class SupportBundle {
 	 * @param array<string, mixed> $host_snapshot     Host environment snapshot (HostEnvironmentSnapshot::capture()).
 	 * @param array<string, mixed> $host_capabilities Host capabilities (HostCapabilityDetector::detect()).
 	 * @param array<string, mixed> $cron_diagnostics  Cron diagnostics (Scheduler::test_cron()), or empty if unavailable.
+	 * @param array<string, mixed> $effective_limits  Tuning knobs narrowed below their configured value on the
+	 *                                                 most recently completed job, keyed by knob name (#640), or
+	 *                                                 empty if no job has completed yet or none were narrowed.
 	 * @return string Plain-text support bundle.
 	 */
 	public static function generate(
 		array $settings,
 		array $host_snapshot,
 		array $host_capabilities,
-		array $cron_diagnostics = []
+		array $cron_diagnostics = [],
+		array $effective_limits = []
 	): string {
 		$lines = [];
 
@@ -134,6 +139,12 @@ class SupportBundle {
 
 		$lines[] = '--- Settings (redacted) ---';
 		$lines[] = (string) \wp_json_encode( self::redact_settings( $settings ), \JSON_PRETTY_PRINT );
+		$lines[] = '';
+
+		$lines[] = '--- Effective Limits (most recently completed backup) ---';
+		$lines[] = ! empty( $effective_limits )
+			? (string) \wp_json_encode( $effective_limits, \JSON_PRETTY_PRINT )
+			: \__( 'No tuning knobs were narrowed below their configured value on the most recently completed backup.', 'backupridge' );
 		$lines[] = '';
 
 		return \implode( "\n", $lines );

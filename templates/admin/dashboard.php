@@ -29,6 +29,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 		</h1>
 		<?php backupridge_render_header_cta(); ?>
 	</header>
+	<hr class="wp-header-end">
 	<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/tab-navigation.php'; ?>
 
 	<dialog id="backupridge-shortcuts-help-dialog" class="backupridge-command-palette" aria-labelledby="backupridge-shortcuts-help-title">

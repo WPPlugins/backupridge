@@ -27,7 +27,9 @@ class TaskManager {
 		'running'                 => [ 'complete', 'complete_with_warnings', 'failed', 'aborted' ],
 		'failed'                  => [ 'running', 'queued' ],
 		'complete'                => [],
-		'complete_with_warnings'  => [],
+		// Not terminal: a backup whose offsite copy failed can be pushed to the destination that
+		// failed without re-running the whole backup, which re-enters the upload phase (#600).
+		'complete_with_warnings'  => [ 'running', 'queued' ],
 		'aborted'                 => [],
 	];
 
@@ -107,6 +109,10 @@ class TaskManager {
 			'created_at'            => \time(),
 			'updated_at'            => \time(),
 			'resumption_count'      => 0,
+			// Restarts forced by the watchdog after a host kill, i.e. slices that never
+			// reached a scheduled hand-off (#700). Kept separate from resumption_count
+			// so the completion summary can report both.
+			'unscheduled_restart_count' => 0,
 			'resume_interval'       => $initial_interval,
 			'settings_snapshot'    => $snapshot,
 			'backup_name_stem'     => $backup_name_stem,
@@ -676,7 +682,14 @@ class TaskManager {
 		\delete_option( 'backupridge_job_' . $job_id );
 		\delete_option( 'backupridge_checkpoints_' . $job_id );
 		\delete_option( 'backupridge_status_' . $job_id );
-		\delete_option( 'backupridge_upload_state_' . $job_id );
+		// Removes the shared upload-state option and, for a parallel run (#272), the
+		// destination-scoped option and status record each worker kept.
+		$destinations = [];
+		if ( is_array( $job ) && is_array( $job['remote_destinations'] ?? null ) ) {
+			$destinations = $job['remote_destinations'];
+		}
+		\BackupRidge\Storage\UploadState::delete_for_job( $job_id, $destinations );
+		\BackupRidge\Storage\ParallelUploadCoordinator::delete_worker_records( $job_id, $destinations );
 
 		// Remove from the pinned-backups registry (#421) so a permanently deleted job's stem
 		// does not linger forever in the option. Safe even if remote copies of this stem still

@@ -72,6 +72,69 @@ class HostPerformanceProfile {
 	private const FILES_PER_MINUTE_UPDATED_OPTION_KEY = 'backupridge_host_files_per_minute_updated';
 
 	/**
+	 * Option key for the learned archive-part close throughput (seconds per MB).
+	 *
+	 * A descriptive copy of ArchiveOperationEstimator's own persisted rate, kept here
+	 * so this class's summary (support bundle, job log environment line, dashboard)
+	 * can surface it without every consumer having to know about the estimator (#665).
+	 * ArchiveOperationEstimator::get_close_seconds_per_mb() remains the sole authority
+	 * the part-size cap math itself reads from.
+	 *
+	 * @var string
+	 */
+	private const CLOSE_SECONDS_PER_MB_OPTION_KEY = 'backupridge_host_close_seconds_per_mb';
+
+	/**
+	 * Option key for the close-throughput rate's last-updated timestamp.
+	 *
+	 * @var string
+	 */
+	private const CLOSE_SECONDS_PER_MB_UPDATED_OPTION_KEY = 'backupridge_host_close_seconds_per_mb_updated';
+
+	/**
+	 * Option key for the last observed loopback (self-request) probe outcome, as
+	 * returned by HostCapabilityDetector::detect() (#659). Unlike the metrics above
+	 * this is a status string, not a blended number: the latest probe simply
+	 * replaces the previous one.
+	 *
+	 * @var string
+	 */
+	private const LOOPBACK_STATUS_OPTION_KEY = 'backupridge_host_loopback_status';
+
+	/**
+	 * Option key for the loopback status's last-updated timestamp.
+	 *
+	 * @var string
+	 */
+	private const LOOPBACK_STATUS_UPDATED_OPTION_KEY = 'backupridge_host_loopback_status_updated';
+
+	/**
+	 * Loopback statuses (see HostCapabilityDetector::test_loopback()) that count as
+	 * "known-good" for callers deciding whether to rely on loopback dispatch.
+	 *
+	 * @var string[]
+	 */
+	private const LOOPBACK_GOOD_STATUSES = [ 'ok', 'reachable' ];
+
+	/**
+	 * Option key for the archive_max_size_mb value the most recent completed job's
+	 * measured close throughput actually supported, when that narrowed the part-size
+	 * cap below the saved setting (#664's effective_limits, disclosed via #668).
+	 * Latest-wins, like loopback status -- a job-specific fact, not something to blend
+	 * across runs the way a throughput rate is.
+	 *
+	 * @var string
+	 */
+	private const EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY = 'backupridge_host_effective_archive_max_size_mb';
+
+	/**
+	 * Option key for the effective archive_max_size_mb's last-updated timestamp.
+	 *
+	 * @var string
+	 */
+	private const EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY = 'backupridge_host_effective_archive_max_size_mb_updated';
+
+	/**
 	 * Weight given to the existing (previously blended) value when a new sample
 	 * arrives. Matches ArchiveOperationEstimator::record_duration() so a single
 	 * outlier run does not destabilize the estimate.
@@ -149,6 +212,57 @@ class HostPerformanceProfile {
 	}
 
 	/**
+	 * Record an observed archive-part close throughput sample (#665).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $seconds_per_mb Observed seconds per MB for one close.
+	 * @return void
+	 */
+	public static function record_close_throughput_sample( float $seconds_per_mb ): void {
+		if ( $seconds_per_mb <= 0.0 ) {
+			return;
+		}
+		self::blend( self::CLOSE_SECONDS_PER_MB_OPTION_KEY, self::CLOSE_SECONDS_PER_MB_UPDATED_OPTION_KEY, $seconds_per_mb );
+	}
+
+	/**
+	 * Record the outcome of a loopback (self-request) probe (#659).
+	 *
+	 * @since 1.33.0
+	 *
+	 * @param string $status One of HostCapabilityDetector::test_loopback()'s return values ('ok'|'reachable'|'error'|'unknown').
+	 * @return void
+	 */
+	public static function record_loopback_status( string $status ): void {
+		if ( '' === $status ) {
+			return;
+		}
+		\update_option( self::LOOPBACK_STATUS_OPTION_KEY, $status, false );
+		\update_option( self::LOOPBACK_STATUS_UPDATED_OPTION_KEY, \time(), false );
+	}
+
+	/**
+	 * Record the archive_max_size_mb value a completed job's measured close
+	 * throughput actually supported, when that narrowed the part-size cap below the
+	 * saved setting (#668). SettingsDriftAdvisor calls this so
+	 * HostCapabilityDetector::suggest_settings() -- and therefore "Apply recommended
+	 * settings" -- can offer it without a live probe having to rediscover it.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $mb Effective archive_max_size_mb in MB.
+	 * @return void
+	 */
+	public static function record_effective_archive_max_size_mb( int $mb ): void {
+		if ( $mb <= 0 ) {
+			return;
+		}
+		\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY, $mb, false );
+		\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY, \time(), false );
+	}
+
+	/**
 	 * Get the learned kill window in seconds, regardless of staleness.
 	 *
 	 * @since 1.0.0
@@ -197,6 +311,59 @@ class HostPerformanceProfile {
 	}
 
 	/**
+	 * Get the learned archive-part close throughput in seconds per MB.
+	 *
+	 * @since 1.0.0
+	 * @return float|null Seconds per MB, or null if never recorded.
+	 */
+	public static function get_close_seconds_per_mb(): ?float {
+		return self::read( self::CLOSE_SECONDS_PER_MB_OPTION_KEY );
+	}
+
+	/**
+	 * Get the archive_max_size_mb value the most recent completed job's measured
+	 * close throughput supported, only when that measurement is still fresh (#668).
+	 * A stale value means "defer to your own default" -- same precedence rule as
+	 * get_fresh_kill_window_seconds().
+	 *
+	 * @since 1.0.0
+	 * @return int|null Effective archive_max_size_mb in MB, or null when absent/stale.
+	 */
+	public static function get_fresh_effective_archive_max_size_mb(): ?int {
+		if ( ! self::is_fresh( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY ) ) {
+			return null;
+		}
+		$value = \get_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY, null );
+		return \is_numeric( $value ) && (int) $value > 0 ? (int) $value : null;
+	}
+
+	/**
+	 * Get the last observed loopback probe status, regardless of staleness.
+	 *
+	 * @since 1.33.0
+	 * @return string|null Status string, or null if never recorded.
+	 */
+	public static function get_loopback_status(): ?string {
+		$value = \get_option( self::LOOPBACK_STATUS_OPTION_KEY, null );
+		return \is_string( $value ) && '' !== $value ? $value : null;
+	}
+
+	/**
+	 * Whether loopback is known-good: the last probe succeeded ('ok' or 'reachable')
+	 * and is still fresh. The single check callers (e.g. AdminPage's parallel-uploads
+	 * nudge, #659) should use instead of reading the raw status themselves.
+	 *
+	 * @since 1.33.0
+	 * @return bool True when a fresh, successful loopback probe is on record.
+	 */
+	public static function is_loopback_known_good(): bool {
+		if ( ! self::is_fresh( self::LOOPBACK_STATUS_UPDATED_OPTION_KEY ) ) {
+			return false;
+		}
+		return \in_array( self::get_loopback_status(), self::LOOPBACK_GOOD_STATUSES, true );
+	}
+
+	/**
 	 * Build a summary of the whole profile for display (support bundle, future
 	 * "explain yourself" UI in #521).
 	 *
@@ -205,13 +372,20 @@ class HostPerformanceProfile {
 	 */
 	public static function get_summary(): array {
 		return [
-			'kill_window_seconds'         => self::get_kill_window_seconds(),
-			'kill_window_fresh'           => self::is_fresh( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
-			'kill_window_updated'         => self::updated_at_iso( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
-			'slice_survival_rate'         => self::get_slice_survival_rate(),
-			'slice_survival_rate_updated' => self::updated_at_iso( self::SURVIVAL_RATE_UPDATED_OPTION_KEY ),
-			'files_per_minute'            => self::get_files_per_minute(),
-			'files_per_minute_updated'    => self::updated_at_iso( self::FILES_PER_MINUTE_UPDATED_OPTION_KEY ),
+			'kill_window_seconds'                   => self::get_kill_window_seconds(),
+			'kill_window_fresh'                     => self::is_fresh( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
+			'kill_window_updated'                    => self::updated_at_iso( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
+			'slice_survival_rate'                    => self::get_slice_survival_rate(),
+			'slice_survival_rate_updated'            => self::updated_at_iso( self::SURVIVAL_RATE_UPDATED_OPTION_KEY ),
+			'files_per_minute'                       => self::get_files_per_minute(),
+			'files_per_minute_updated'               => self::updated_at_iso( self::FILES_PER_MINUTE_UPDATED_OPTION_KEY ),
+			'close_seconds_per_mb'                   => self::get_close_seconds_per_mb(),
+			'close_seconds_per_mb_updated'           => self::updated_at_iso( self::CLOSE_SECONDS_PER_MB_UPDATED_OPTION_KEY ),
+			'loopback_status'                        => self::get_loopback_status(),
+			'loopback_known_good'                    => self::is_loopback_known_good(),
+			'loopback_status_updated'                => self::updated_at_iso( self::LOOPBACK_STATUS_UPDATED_OPTION_KEY ),
+			'effective_archive_max_size_mb'          => self::get_fresh_effective_archive_max_size_mb(),
+			'effective_archive_max_size_mb_updated'  => self::updated_at_iso( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY ),
 		];
 	}
 

@@ -47,35 +47,60 @@ class HostEnvironmentSnapshot {
 	 *
 	 * @since 1.0.0
 	 *
+	 * @param array<string, mixed>|null $capabilities Optional `HostCapabilityDetector::detect()`
+	 *                                                result the caller already has, so the io
+	 *                                                section reports the same measurement the
+	 *                                                caller does instead of reading a cache the
+	 *                                                probe has not written yet (#612). Backup
+	 *                                                callers pass null -- capture() must never
+	 *                                                trigger a probe.
 	 * @return array<string, mixed> Environment snapshot (JSON-serializable, no secrets).
 	 */
-	public static function capture(): array {
+	public static function capture( ?array $capabilities = null ): array {
 		return [
 			'php'       => self::capture_php(),
 			'wordpress' => self::capture_wordpress(),
 			'database'  => self::capture_database(),
 			'server'    => self::capture_server(),
-			'io'        => self::capture_io(),
+			'io'        => self::capture_io( $capabilities ),
 		];
 	}
 
 	/**
 	 * Capture PHP runtime information.
 	 *
+	 * `max_execution_time` comes from the snapshot TimeoutManager takes in
+	 * Plugin::init(), not from a bare ini_get() (#633). Three of the four callers of
+	 * capture() run mid-backup, after TimeoutManager::init() has already called
+	 * set_time_limit( 900 ), so reading ini here wrote the plugin's own setting into
+	 * the manifest under a key that reads as host configuration -- the same defect
+	 * #611 fixed in the job log, and the reason #582's support bundle reported
+	 * `max_execution_time: 0` while the job log for the same host reported 900.
+	 *
+	 * The plugin's own limit is still recorded, under `plugin_time_limit`, alongside
+	 * the measured kill window -- which is what actually governs the run on hosts that
+	 * terminate requests regardless of PHP's limits. A manifest is the durable record
+	 * inside the user's archive and what a restore compares environments against, so
+	 * all three belong in it, each attributed to whoever set it.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @return array<string, mixed> PHP configuration snapshot.
 	 */
 	private static function capture_php(): array {
+		$kill_window = HostPerformanceProfile::get_kill_window_seconds();
+
 		return [
-			'version'             => PHP_VERSION,
-			'sapi'                => PHP_SAPI,
-			'memory_limit'        => (string) \ini_get( 'memory_limit' ),
-			'max_execution_time'  => (string) \ini_get( 'max_execution_time' ),
-			'upload_max_filesize' => (string) \ini_get( 'upload_max_filesize' ),
-			'post_max_size'       => (string) \ini_get( 'post_max_size' ),
-			'max_input_vars'      => (string) \ini_get( 'max_input_vars' ),
-			'extensions'          => self::capture_extensions(),
+			'version'                      => PHP_VERSION,
+			'sapi'                         => PHP_SAPI,
+			'memory_limit'                 => (string) \ini_get( 'memory_limit' ),
+			'max_execution_time'           => TimeoutManager::get_host_max_execution_time(),
+			'plugin_time_limit'            => TimeoutManager::get_applied_time_limit(),
+			'measured_kill_window_seconds' => null !== $kill_window ? (int) \round( $kill_window ) : null,
+			'upload_max_filesize'          => (string) \ini_get( 'upload_max_filesize' ),
+			'post_max_size'                => (string) \ini_get( 'post_max_size' ),
+			'max_input_vars'               => (string) \ini_get( 'max_input_vars' ),
+			'extensions'                   => self::capture_extensions(),
 		];
 	}
 
@@ -158,13 +183,23 @@ class HostEnvironmentSnapshot {
 	}
 
 	/**
-	 * Capture the last measured disk I/O tier, if any (#449/#591).
+	 * Capture the host's I/O tier and the evidence behind it (#449/#591/#610).
 	 *
-	 * Reads the cached result of the bounded write+read microbenchmark that
-	 * `HostCapabilityDetector::test_disk_io()` runs on the manual "Auto-detect"
-	 * AJAX action -- never re-probes here, since `capture()` runs during a backup
-	 * and the probe must never run during a backup. If the host has never run
-	 * Auto-detect, all values are null.
+	 * Reads options only -- the cached burst-write probe from the manual "Auto-detect"
+	 * AJAX action, layered under the sustained archive throughput measured across real
+	 * backups. Never probes here, since `capture()` runs during a backup. If the host
+	 * has neither signal yet, the values are null and `io_tier_source` records
+	 * `never_measured` so the manifest states why (#660).
+	 *
+	 * `io_tier_source` and `probe_io_tier` are recorded alongside the tier so a
+	 * manifest or support bundle shows which number the engine acted on when the two
+	 * disagree, instead of leaving a bare `io_tier: fast` next to an IO-constrained
+	 * configuration to be reconciled by hand (#610).
+	 *
+	 * When the caller has already run `detect()` in this request it passes that result
+	 * in, and the probe figures from it win over the option read: the support bundle
+	 * printed a null io block beside a fully populated Host Capabilities block, because
+	 * `test_disk_io()` persists its cache one line *after* the snapshot read it (#612).
 	 *
 	 * Visible-to-user only (backup manifest inside the user's own archive, and a
 	 * support bundle the admin downloads on demand) -- not telemetry, no outbound
@@ -172,29 +207,66 @@ class HostEnvironmentSnapshot {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @return array<string, mixed> io_tier, disk_write_mbps, disk_read_mbps, measured_at
-	 *                               (string|null, float|null, float|null, string|null).
+	 * @param array<string, mixed>|null $capabilities Live detector result, or null to read options.
+	 * @return array<string, mixed> io_tier, io_tier_source, measured_io_mbps,
+	 *                              disk_write_mbps, probe_io_tier, measured_at.
 	 */
-	private static function capture_io(): array {
-		$cached = HostCapabilityDetector::get_cached_io_probe();
+	private static function capture_io( ?array $capabilities = null ): array {
+		$effective = HostCapabilityDetector::get_effective_io_tier();
 
-		if ( null === $cached ) {
-			return [
-				'io_tier'         => null,
-				'disk_write_mbps' => null,
-				'disk_read_mbps'  => null,
-				'measured_at'     => null,
+		if ( null !== $capabilities && isset( $capabilities['io_tier'] ) ) {
+			$effective = [
+				'io_tier'          => $capabilities['io_tier'],
+				'io_tier_source'   => $capabilities['io_tier_source'] ?? $effective['io_tier_source'],
+				'measured_io_mbps' => $capabilities['measured_io_mbps'] ?? $effective['measured_io_mbps'],
+				'disk_write_mbps'  => $capabilities['disk_write_mbps'] ?? $effective['disk_write_mbps'],
+				'probe_io_tier'    => $capabilities['probe_io_tier'] ?? $effective['probe_io_tier'],
+				'measured_at'      => self::live_measured_at( $capabilities, $effective ),
 			];
 		}
 
+		// A host with no evidence of any kind (Auto-detect never run, no timed
+		// archive-part close) would otherwise record six bare nulls, which read as a
+		// capture failure to anyone diagnosing a slow host from the manifest. Say why
+		// instead (#660). Snapshot-only: get_effective_io_tier() keeps returning a
+		// null source, so no tuning path can ever match on this value.
+		$source = $effective['io_tier_source'];
+		if ( null === $source && null === $effective['io_tier'] ) {
+			$source = HostCapabilityDetector::IO_TIER_SOURCE_NEVER_MEASURED;
+		}
+
 		return [
-			'io_tier'         => $cached['io_tier'] ?? null,
-			'disk_write_mbps' => $cached['disk_write_mbps'] ?? null,
-			'disk_read_mbps'  => $cached['disk_read_mbps'] ?? null,
-			'measured_at'     => isset( $cached['measured_at'] )
-				? \gmdate( 'Y-m-d\TH:i:s\Z', (int) $cached['measured_at'] )
+			'io_tier'          => $effective['io_tier'],
+			'io_tier_source'   => $source,
+			'measured_io_mbps' => $effective['measured_io_mbps'],
+			'disk_write_mbps'  => $effective['disk_write_mbps'],
+			'probe_io_tier'    => $effective['probe_io_tier'],
+			'measured_at'      => null !== $effective['measured_at']
+				? \gmdate( 'Y-m-d\TH:i:s\Z', (int) $effective['measured_at'] )
 				: null,
 		];
+	}
+
+	/**
+	 * Resolve the measurement timestamp for a live detector result (#612).
+	 *
+	 * A live result means the probe ran in this request, so the persisted cache
+	 * normally holds its timestamp. Only trust that timestamp when it belongs to the
+	 * same burst measurement -- if the cache write was skipped or failed, the cached
+	 * entry is an older probe, and reporting its time next to fresh numbers would be
+	 * worse than reporting now.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $capabilities Live detector result.
+	 * @param array<string, mixed> $effective    Option-derived tier from get_effective_io_tier().
+	 * @return int Measurement time as a Unix timestamp.
+	 */
+	private static function live_measured_at( array $capabilities, array $effective ): int {
+		$is_same_measurement = null !== $effective['measured_at']
+			&& ( $effective['disk_write_mbps'] ?? null ) === ( $capabilities['disk_write_mbps'] ?? null );
+
+		return $is_same_measurement ? (int) $effective['measured_at'] : \time();
 	}
 
 	/**

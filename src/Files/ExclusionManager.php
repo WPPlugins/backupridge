@@ -53,6 +53,16 @@ class ExclusionManager {
 	private array $own_storage_patterns = [];
 
 	/**
+	 * Map of own-storage pattern to the directory prefix it was compiled from (normalized,
+	 * trailing slash). Kept so an excluded file can be attributed to the subtree it came
+	 * from — retained backups/, leftover tmp/, logs/ — instead of being reported as one
+	 * undifferentiated own-storage total (#606).
+	 *
+	 * @var array<string, string>
+	 */
+	private array $own_storage_roots_by_pattern = [];
+
+	/**
 	 * Maximum file size in bytes for exclusion (0 = disabled)
 	 *
 	 * @var int
@@ -165,6 +175,31 @@ class ExclusionManager {
 	}
 
 	/**
+	 * Get the directory prefixes the own-storage exclusions were compiled from — the
+	 * effective local backup base and the legacy uploads/backupridge/ location — limited to
+	 * those whose pattern survived the backupridge_exclusion_patterns filter, exactly as
+	 * is_excluded_by_own_storage() is.
+	 *
+	 * Callers use these to attribute an excluded file to the subtree it came from
+	 * (backups/, tmp/, logs/) so the log can break the own-storage tally down by category
+	 * instead of reporting one figure that mixes retained backups with real debris (#606).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return string[] Normalized directory prefixes, each with a trailing slash.
+	 */
+	public function get_own_storage_roots(): array {
+		$roots = [];
+		foreach ( $this->own_storage_patterns as $pattern ) {
+			if ( isset( $this->own_storage_roots_by_pattern[ $pattern ] ) ) {
+				$roots[] = $this->own_storage_roots_by_pattern[ $pattern ];
+			}
+		}
+
+		return array_values( array_unique( $roots ) );
+	}
+
+	/**
 	 * Check whether a path is excluded specifically because it lives inside BackupRidge's
 	 * own backup/temp storage (the effective local backup base, or the legacy
 	 * uploads/backupridge/ location) — as opposed to generic cache/node_modules/other-plugin
@@ -211,18 +246,32 @@ class ExclusionManager {
 	 */
 	private function load_builtin_patterns(): void {
 		$backup_base        = $this->get_backup_base_for_exclusion();
-		$own_backup_pattern = ( '' !== $backup_base )
-			? '#' . preg_quote( wp_normalize_path( $backup_base ) . '/', '#' ) . '#'
+		$own_backup_root    = ( '' !== $backup_base ) ? wp_normalize_path( $backup_base ) . '/' : null;
+		$own_backup_pattern = ( null !== $own_backup_root )
+			? '#' . preg_quote( $own_backup_root, '#' ) . '#'
 			: null;
 
 		$upload              = wp_upload_dir();
-		$uploads_backupridge = ( isset( $upload['basedir'] ) && '' !== $upload['basedir'] )
-			? '#' . preg_quote( wp_normalize_path( $upload['basedir'] . '/backupridge/' ), '#' ) . '#'
+		$uploads_root        = ( isset( $upload['basedir'] ) && '' !== $upload['basedir'] )
+			? wp_normalize_path( $upload['basedir'] . '/backupridge/' )
+			: null;
+		$uploads_backupridge = ( null !== $uploads_root )
+			? '#' . preg_quote( $uploads_root, '#' ) . '#'
 			: null;
 
 		// BackupRidge's own backup/temp storage, as opposed to generic cache/junk (#534)
 		// — re-intersected against $this->patterns after filters run, same as $builtin_patterns.
 		$this->own_storage_patterns = array_values( array_filter( [ $own_backup_pattern, $uploads_backupridge ] ) );
+
+		// Keep the directory each pattern was compiled from, so excluded files can be
+		// attributed to backups/ vs tmp/ vs logs/ within it (#606).
+		$this->own_storage_roots_by_pattern = [];
+		if ( null !== $own_backup_pattern ) {
+			$this->own_storage_roots_by_pattern[ $own_backup_pattern ] = $own_backup_root;
+		}
+		if ( null !== $uploads_backupridge ) {
+			$this->own_storage_roots_by_pattern[ $uploads_backupridge ] = $uploads_root;
+		}
 
 		$this->patterns = array_filter(
 			[

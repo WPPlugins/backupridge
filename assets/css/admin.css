@@ -3447,6 +3447,43 @@ input[type="range"].backupridge-input::-moz-range-thumb {
   margin: 0;
 }
 
+/* ── Local Temporary Files (#621) ── */
+.backupridge-temp-dirs {
+  background: var(--backupridge-bg-card);
+  border: 1px solid var(--backupridge-border-light);
+  border-radius: var(--backupridge-radius-md);
+  padding: var(--backupridge-space-lg);
+  margin-bottom: var(--backupridge-space-xl);
+}
+
+.backupridge-temp-dirs__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--backupridge-space-md);
+  flex-wrap: wrap;
+}
+
+.backupridge-temp-dirs__title {
+  margin: 0 0 var(--backupridge-space-xs);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--backupridge-text);
+}
+
+.backupridge-temp-dirs__description {
+  margin: 0;
+  max-width: 70ch;
+}
+
+.backupridge-temp-dirs__results {
+  margin-top: var(--backupridge-space-md);
+}
+
+.backupridge-temp-dirs__results .backupridge-table-container {
+  margin: 0;
+}
+
 /* ────────────────────────────────────────────────────────────────────────────
    Modal Component
    ──────────────────────────────────────────────────────────────────────────── */
