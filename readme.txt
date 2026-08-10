@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.34.0
+Stable tag: 1.34.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -25,7 +25,7 @@ Every backup can upload to one or more destinations:
 * **Cloudflare R2 backup**
 * **FTP backup** and **SFTP backup** to your own server
 * **Local backup** on the web server, protected from direct web access
-* **Google Drive backup**, **Dropbox backup**, **OneDrive backup**, and **Backblaze B2 backup** with [BackupRidge Advanced](https://backupridge.com/pricing)
+* **Google Drive backup**, **Dropbox backup**, **OneDrive backup**, and **Backblaze B2 backup** with [BackupRidge Pro](https://backupridge.com/pricing)
 
 Your archives live in accounts *you* own. There is no vendor cloud in the middle, and nothing about restore depends on our servers.
 
@@ -43,7 +43,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Per-destination truth.** If a backup reaches two destinations and fails a third, the job says exactly that — no false green checkmarks.
 * **Real logs.** Every job writes a readable log you can view and download, plus a one-click diagnostics bundle for support.
 
-= Standard Features =
+= Free Features =
 
 * **Resumable backups** — Long-running backups save progress and resume from the last checkpoint so they finish on any host, including shared hosting with 30-second limits.
 * **Database backup** — MySQL/MariaDB export via mysqldump (when available) or native PHP streaming with optional table filtering and row-level resumption.
@@ -52,7 +52,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Remote storage** — Add multiple destinations and upload completed backups to Amazon S3, Cloudflare R2, FTP, or SFTP.
 * **Scheduled backups** — Run backups automatically on a daily, weekly, or custom schedule via WP-Cron, with a REST endpoint available for triggering from an external system cron.
 * **Restore** — Restore from a local backup, remote storage, or an uploaded archive, with component-level selection (database, themes, plugins, uploads, core) so you only restore what you need.
-* **Site migration (receive)** — Bring another WordPress site into this one: upload its backup archive via Import Backup on the Dashboard (split/multi-part archives supported) and restore it — old domain URLs are replaced with this site's URL automatically. The Migrate admin page handles live site-to-site transfer (receiving a push sent from BackupRidge Advanced, plus history).
+* **Site migration (receive)** — Bring another WordPress site into this one: upload its backup archive via Import Backup on the Dashboard (split/multi-part archives supported) and restore it — old domain URLs are replaced with this site's URL automatically. The Migrate admin page handles live site-to-site transfer (receiving a push sent from BackupRidge Pro, plus history).
 * **WP-CLI discover/import** — `wp backupridge discover` scans for archives already placed under `wp-content/uploads/backupridge/backups/` (e.g. copied over via `scp`) and registers them in Backup History; `wp backupridge import <path>` does the same for a single archive file anywhere on disk. Both are the scriptable equivalent of the Dashboard's "Discover local backups" / "Import Backup" buttons — useful for disaster-recovery runbooks that rebuild a site entirely from the command line.
 * **Dashboard** — View backup status, history, progress, and logs. Start, stop, continue, or retry backups from the admin UI.
 * **Backup watchdog** — A cron-based watchdog recovers backups that stall due to missed cron events or loopback failures.
@@ -62,7 +62,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Webhook notifications** — Optional HTTP POST after a successful and/or failed backup (you choose): generic JSON, Slack incoming webhook, or Discord webhook format; URL, format, and which outcomes to notify are in Settings.
 * **Update-screen warning** — See a notice on WordPress update screens when no backup has been created in the last 24 hours.
 
-= Advanced Features =
+= Pro Features =
 
 * **More cloud providers + OAuth** — Connect Google Drive, Dropbox, OneDrive, and Backblaze B2 with easy OAuth sign-in—no manual API keys required.
 * **Incremental backups** — Only back up files that changed since the last run, reducing time and storage.
@@ -97,11 +97,11 @@ Restore ships in this plugin at no cost, with no nags in the middle of it: full-
 
 = Where are backups stored? =
 
-By default, backups are stored in `wp-content/uploads/backupridge/backups`. In Settings, you can optionally set a subfolder under `wp-content/uploads/backupridge/` (for example `staging/site-a`), but absolute custom paths are not allowed. You can also configure remote storage — Amazon S3, Cloudflare R2, FTP, SFTP, and more with BackupRidge Advanced — to upload completed backups off-site. Archives always land in storage accounts you own.
+By default, backups are stored in `wp-content/uploads/backupridge/backups`. In Settings, you can optionally set a subfolder under `wp-content/uploads/backupridge/` (for example `staging/site-a`), but absolute custom paths are not allowed. You can also configure remote storage — Amazon S3, Cloudflare R2, FTP, SFTP, and more with BackupRidge Pro — to upload completed backups off-site. Archives always land in storage accounts you own.
 
 = Can I back up to Google Drive, Dropbox, or OneDrive? =
 
-Yes, with [BackupRidge Advanced](https://backupridge.com/pricing), which adds Google Drive backup, Dropbox backup, OneDrive backup, and Backblaze B2 backup with OAuth sign-in. The base plugin includes Amazon S3, Cloudflare R2 (and any S3-compatible service), FTP, SFTP, and local storage.
+Yes, with [BackupRidge Pro](https://backupridge.com/pricing), which adds Google Drive backup, Dropbox backup, OneDrive backup, and Backblaze B2 backup with OAuth sign-in. The base plugin includes Amazon S3, Cloudflare R2 (and any S3-compatible service), FTP, SFTP, and local storage.
 
 = Can I resume a backup if it stops? =
 
@@ -125,7 +125,7 @@ Yes. The restore dialog lets you choose which components to restore: database, t
 
 = Can I migrate a site to this one? =
 
-Yes, at no cost. Upload the backup archive exported from the other site via Import Backup on the Dashboard, then restore it — split (multi-part) archives are supported, and old domain URLs are replaced with this site's URL automatically during restore. The Migrate admin page is for live site-to-site transfer: it can receive a push from another BackupRidge install, and BackupRidge Advanced adds pushing a migration directly to another site (including staging clones).
+Yes, at no cost. Upload the backup archive exported from the other site via Import Backup on the Dashboard, then restore it — split (multi-part) archives are supported, and old domain URLs are replaced with this site's URL automatically during restore. The Migrate admin page is for live site-to-site transfer: it can receive a push from another BackupRidge install, and BackupRidge Pro adds pushing a migration directly to another site (including staging clones).
 
 = How do I restore to a new server after the old one is gone? =
 
@@ -133,7 +133,7 @@ Install WordPress and BackupRidge on the new host, then get the backup archive o
 
 = I'm switching from BackWPup — what do I need to know? =
 
-Scheduled backups, restore, and uploading each backup to several destinations at once are all included in the Standard version. S3, R2, FTP, SFTP, and local storage need no upgrade; Google Drive, Dropbox, and OneDrive require Advanced — the same split BackWPup applies in its paid plans. Keep the backup archives made by your old plugin until BackupRidge has completed a few scheduled runs and you have verified a restore. Releases are incremental and changelog-driven: every version ships with a full changelog entry (see below), and settings are migrated automatically on update.
+Scheduled backups, restore, and uploading each backup to several destinations at once are all included in the free version. S3, R2, FTP, SFTP, and local storage need no upgrade; Google Drive, Dropbox, and OneDrive require Pro — the same split BackWPup applies in its paid plans. Keep the backup archives made by your old plugin until BackupRidge has completed a few scheduled runs and you have verified a restore. Releases are incremental and changelog-driven: every version ships with a full changelog entry (see below), and settings are migrated automatically on update.
 
 = I'm switching from All-in-One WP Migration — is there a size limit? =
 
@@ -159,9 +159,9 @@ If uploads fail above a certain chunk size (for example above 8 MB), increase PH
 
 Then set **Settings → Upload → Upload chunk size** to a value below those limits (8 MB in this example). Keep `post_max_size` higher than `upload_max_filesize`.
 
-= What is the difference between this plugin and BackupRidge Advanced? =
+= What is the difference between this plugin and BackupRidge Pro? =
 
-This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Advanced](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, and push migration/staging.
+This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Pro](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, and push migration/staging.
 
 = What happens to my backups if BackupRidge disappears? =
 
@@ -183,7 +183,7 @@ Deleting BackupRidge from Plugins → Installed Plugins removes its settings, sc
 
 **Without a license:** please open a thread in BackupRidge's support forum — the Support tab on this plugin's directory page. We read every thread.
 
-**Advanced license holders** get a priority support channel: use the **Support** link in the plugin footer (Dashboard, Settings, Log Viewer, etc.) or go directly to [backupridge.com/contact](https://backupridge.com/contact). When your license is active, the in-plugin link automatically carries your license key and plan so your ticket is prioritised at intake.
+**Pro license holders** get a priority support channel: use the **Support** link in the plugin footer (Dashboard, Settings, Log Viewer, etc.) or go directly to [backupridge.com/contact](https://backupridge.com/contact). When your license is active, the in-plugin link automatically carries your license key and plan so your ticket is prioritised at intake.
 
 Whichever channel you use, attaching diagnostics up front avoids back-and-forth over "what PHP version / what host / is cron working?":
 
@@ -226,30 +226,30 @@ This connection targets a user-selected server endpoint (self-hosted or third-pa
 Used to upload backup archives over SSH file transfer to a host, port, and credentials (or key) supplied by the site administrator. Data is transmitted only when the user configures SFTP storage.
 This connection targets a user-selected server endpoint (self-hosted or third-party chosen by the site owner), so no single provider Terms or Privacy policy applies.
 
-= Google Drive (BackupRidge Advanced only) =
+= Google Drive (BackupRidge Pro only) =
 
-Not included in the WordPress download. When installed separately, BackupRidge Advanced can upload backups via the Google Drive API using OAuth and user-granted access. Backup file data and metadata needed for the upload are sent to Google when the user configures this provider and runs a backup. Setup requires enabling the Google Drive API on your Google Cloud project (not only OAuth credentials). See https://backupridge.com/docs/cloud-storage#google-drive
+Not included in the WordPress.org download. When installed separately, BackupRidge Pro can upload backups via the Google Drive API using OAuth and user-granted access. Backup file data and metadata needed for the upload are sent to Google when the user configures this provider and runs a backup. Setup requires enabling the Google Drive API on your Google Cloud project (not only OAuth credentials). See https://backupridge.com/docs/cloud-storage#google-drive
 
 * [Google Terms of Service](https://policies.google.com/terms)
 * [Google Privacy Policy](https://policies.google.com/privacy)
 
-= Dropbox (BackupRidge Advanced only) =
+= Dropbox (BackupRidge Pro only) =
 
-Not included in the WordPress download. When installed separately, BackupRidge Advanced can upload backups via the Dropbox API using OAuth. Backup file data is sent to Dropbox when the user configures this provider and runs a backup. Setup requires enabling file permissions on your Dropbox app and clicking Submit in the Permissions tab before OAuth. See https://backupridge.com/docs/cloud-storage#dropbox
+Not included in the WordPress.org download. When installed separately, BackupRidge Pro can upload backups via the Dropbox API using OAuth. Backup file data is sent to Dropbox when the user configures this provider and runs a backup. Setup requires enabling file permissions on your Dropbox app and clicking Submit in the Permissions tab before OAuth. See https://backupridge.com/docs/cloud-storage#dropbox
 
 * [Dropbox Terms](https://www.dropbox.com/terms)
 * [Dropbox Privacy Policy](https://www.dropbox.com/privacy)
 
-= Microsoft OneDrive (BackupRidge Advanced only) =
+= Microsoft OneDrive (BackupRidge Pro only) =
 
-Not included in the WordPress download. When installed separately, BackupRidge Advanced can upload backups via Microsoft Graph / OneDrive using OAuth. Backup file data is sent to Microsoft when the user configures this provider and runs a backup. Setup requires an Azure app registration with a redirect URI of wp-admin/admin.php (no query string) and account types matching your Microsoft sign-in. See https://backupridge.com/docs/cloud-storage#onedrive
+Not included in the WordPress.org download. When installed separately, BackupRidge Pro can upload backups via Microsoft Graph / OneDrive using OAuth. Backup file data is sent to Microsoft when the user configures this provider and runs a backup. Setup requires an Azure app registration with a redirect URI of wp-admin/admin.php (no query string) and account types matching your Microsoft sign-in. See https://backupridge.com/docs/cloud-storage#onedrive
 
 * [Microsoft Services Agreement](https://www.microsoft.com/servicesagreement)
 * [Microsoft Privacy Statement](https://privacy.microsoft.com/privacystatement)
 
-= Backblaze B2 (BackupRidge Advanced only) =
+= Backblaze B2 (BackupRidge Pro only) =
 
-Not included in the WordPress download. When installed separately, BackupRidge Advanced can upload backups to Backblaze B2 via the Backblaze B2 Native API. It calls `https://api.backblazeb2.com` to authorize the session with the user-provided Key ID and Application Key, then uploads the backup archive parts. Backup file data is sent to Backblaze only when the user configures this provider and runs a backup.
+Not included in the WordPress.org download. When installed separately, BackupRidge Pro can upload backups to Backblaze B2 via the Backblaze B2 Native API. It calls `https://api.backblazeb2.com` to authorize the session with the user-provided Key ID and Application Key, then uploads the backup archive parts. Backup file data is sent to Backblaze only when the user configures this provider and runs a backup.
 
 * [Backblaze Terms of Service](https://www.backblaze.com/company/policy/terms-of-service)
 * [Backblaze Privacy Policy](https://www.backblaze.com/company/policy/privacy)
@@ -278,11 +278,19 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.34.1 =
+**Bugfix release.**
+
+* Fix: The WordPress.org listing correctly shows "BackupRidge Pro" again (a packaging bug had rewritten it to "BackupRidge Advanced").
+* Fix: Pinning or unpinning a completed backup no longer corrupts its displayed Duration.
+* Fix: The "leftover job temp" advisory no longer counts a running job's own working files as debris from a failed job.
+* Fix: The "throughput is decaying" health advisory no longer false-fires during the upload phase on a steady, bursty multipart transfer.
+
 = 1.34.0 =
 **Pre-update snapshots with one-click rollback, cross-site adopt/restore, encryption key export, and a ZIP-only archive format.**
 
 * Feature: Pre-update snapshots -- before a plugin, theme, or core update runs (including unattended WP-Cron auto-updates), the plugin takes an automatic snapshot; a new Restore Points widget lets you roll back to it in one click.
-* Feature: (Advanced) Export and back up the archive-encryption key on its own, so encrypted archives stay restorable even after a fresh WordPress install.
+* Feature: (Premium) Export and back up the archive-encryption key on its own, so encrypted archives stay restorable even after a fresh WordPress install.
 * Feature: New `wp backupridge discover`/`import` WP-CLI commands register existing archive files already on disk as restorable jobs.
 * Feature: The adopt flow now recognizes and can restore backups authored by another site or domain -- a rebuilt site, a host move, or a custom filename prefix.
 * Feature: Onboarding wizard adds a dedicated "I'm restoring or moving an existing site" branch alongside the fresh-setup path.
@@ -301,7 +309,7 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Feature: A completed backup that failed to reach one destination can now be pushed to that destination again afterward, without re-running the whole backup.
 * Feature: A "Local temporary files" panel on the Storage page lets you view and remove leftover backup working files immediately.
 * Feature: A new notice lets you know when your saved settings no longer match what the plugin has measured about your server, with a one-click way to apply the recommended values.
-* Feature: (Advanced) Backup verification results are now viewable from the backup history via a "Verify" action.
+* Feature: (Premium) Backup verification results are now viewable from the backup history via a "Verify" action.
 * Changed: Archive part sizing, restore import pacing, and the measured I/O tier used for tuning are now derived from real backup performance rather than fixed defaults, improving speed most noticeably on fast hosts and remote/S3-type destinations.
 * Changed: Database export now writes larger, more efficient statements, reducing export and restore time on large sites.
 * Changed: Job log messages label file/entry counts more clearly and report upload progress per part and per destination.
@@ -309,7 +317,7 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: A backup that finished but failed to reach one of its destinations could be reported as fully successful instead of naming the affected destination.
 * Fix: Backup checksum verification could stop partway through a large backup instead of covering every archive part.
 * Fix: "Delete local backup after upload" did not delete the local copy.
-* Fix: (Advanced) Backup verification could report a backup as fully checked even when only part of it was actually checksummed.
+* Fix: (Premium) Backup verification could report a backup as fully checked even when only part of it was actually checksummed.
 * Fix: Clicking "Continue" on a manually stopped backup produced an error page; stopped backups now offer "Retry" instead.
 * Fix: Archive part sizing could occasionally run past its time budget and be interrupted by the host mid-write.
 * Fix: The backup-health advisor could raise a false slowdown warning during the upload phase.
@@ -366,7 +374,7 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: If the database export file became unavailable partway through a backup (for example, a disk cleanup timing issue), the backup could complete without including a database export. This condition is now detected and retried automatically, and the backup fails with a clear message if the file never becomes available again.
 * Compatibility: Restores now support backups whose database was split into multiple pieces (see above); backups made before this update continue to restore exactly as before.
 * Feature: Added a "detected remote orphans" view to find and clean up files left behind in remote storage from interrupted or superseded backups, with per-group delete and dismiss options.
-* Fix: The Advanced license reactivation prompt now appears correctly when a Advanced build has an inactive license.
+* Fix: The Pro license reactivation prompt now appears correctly when a Pro build has an inactive license.
 * Fix: Remote storage retention cleanup now runs before local job-record cleanup, closing a race that could leave orphaned files in remote storage.
 
 = 1.29.2 =
@@ -386,7 +394,7 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 * New: Pin a backup to exclude it from automatic retention cleanup, so it stays in place even as older backups are cleaned up.
 * New: One-click Support Bundle — export a diagnostics bundle (settings, logs, environment info) to share when contacting support.
-* New: Support links now route Standard users to the wordpress support forum and licensed users to direct support, based on your plan.
+* New: Support links now route Free users to the WP.org support forum and licensed users to direct support, based on your plan.
 * Fix: Backups now verify the completed archive's file count before marking the job successful, so an incomplete archive is caught immediately.
 * Fix: Hardened the backup watchdog against starting a duplicate continuation of a job that was still running, on hosts with slow or irregular cron timing.
 * Fix: Backup lock handling now checks whether the process holding the lock is still alive, rather than elapsed time alone, on hosts under heavy load.
@@ -399,25 +407,25 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Change: The backup log now records built-in exclusion counts and plugin/WordPress/PHP versions, to make diagnosing issues easier.
 
 = 1.29.0 =
-**Major update: redesigned incremental backups, Advanced push migration & staging, safer restores, and license/security hardening.**
+**Major update: redesigned incremental backups, Pro push migration & staging, safer restores, and license/security hardening.**
 
-* New (Advanced): Direct push migration & staging — push a full site to another WordPress install with pre-flight checks, chunked resumable transfer, automatic URL search-replace, and a post-migration health check. Staging mode clones to a staging target behind a typed production-push confirmation.
-* New (Advanced): Incremental backups now use a differential model (delta since the last full/baseline) instead of a forward chain. A restore needs only two archives — the baseline plus the chosen differential — removing the old dependency on an unbroken chain of every prior run.
-* New: Each archive now embeds a self-describing file manifest (paths, hashes, baseline reference), so restores are deletion-correct and portable — an archive can be restored on a new site, or after a license lapse, without depending on stored site state. Restore remains a Standard feature.
+* New (Pro): Direct push migration & staging — push a full site to another WordPress install with pre-flight checks, chunked resumable transfer, automatic URL search-replace, and a post-migration health check. Staging mode clones to a staging target behind a typed production-push confirmation.
+* New (Pro): Incremental backups now use a differential model (delta since the last full/baseline) instead of a forward chain. A restore needs only two archives — the baseline plus the chosen differential — removing the old dependency on an unbroken chain of every prior run.
+* New: Each archive now embeds a self-describing file manifest (paths, hashes, baseline reference), so restores are deletion-correct and portable — an archive can be restored on a new site, or after a license lapse, without depending on stored site state. Restore remains a free feature.
 * New: Backup history now labels each backup as Full or Differential so you can identify the baseline at a glance.
 * Fix: Restoring a standalone differential without its baseline is now blocked with a clear explanation instead of silently producing an incomplete site.
 * Fix: Retention never prunes a baseline that a later differential still depends on, and manually deleting a depended-on baseline now requires confirmation.
 * Fix: Incremental change detection compares file size alongside modification time, so content changes that preserve the original mtime are no longer skipped. Incremental backups also re-baseline automatically on a configurable cadence.
 * New: Site migration now performs serialization-safe search-replace across plugin tables (not only core WordPress tables) on the destination.
 * Security: Hardened the migration chunk assembler against path traversal via unvalidated identifiers, confining all archive writes and deletes to the migration work area.
-* Security (Advanced): License plan tiers are now enforced, so a Personal license no longer unlocks Business-tier features. License validation adds a 14-day offline grace period so a license-server outage no longer disables Advanced features for paying customers, sends a site-ownership proof on license detail and transfer calls, and includes the license key when connecting cloud storage via Quick Connect.
+* Security (Pro): License plan tiers are now enforced, so a Personal license no longer unlocks Business-tier features. License validation adds a 14-day offline grace period so a license-server outage no longer disables Pro features for paying customers, sends a site-ownership proof on license detail and transfer calls, and includes the license key when connecting cloud storage via Quick Connect.
 * Change: Clearer upgrade information — accurate plan names and pricing on the in-plugin upgrade screens, and the readme now documents site migration and the WP-Cron vs. system-cron scheduling split.
 * Fix: On a slow or contended host, a batch of many small files during file backup could go long enough without a heartbeat that a background watchdog started a duplicate resumption while the original was still running, silently dropping archive entries while the backup still reported success. The heartbeat now refreshes throughout the batch, not only once it finishes.
 * Fix: Uninstalling no longer leaves job-scheduled cron events behind.
 * Fix: Removed the "use custom database tables" setting, which never had a backing implementation.
 
 = 1.28.8 =
-* Fix: On a Advanced install, the "Go Advanced" upgrade link in the page header kept showing even after successfully activating a license, and the header never showed a badge for the active plan. Advanced now shows an "Activate License" prompt only while unlicensed, and the plan's badge once a license is active.
+* Fix: On a Pro install, the "Go Pro" upgrade link in the page header kept showing even after successfully activating a license, and the header never showed a badge for the active plan. Pro now shows an "Activate License" prompt only while unlicensed, and the plan's badge once a license is active.
 
 = 1.28.7 =
 * Fix: During restore, a brief window existed where a concurrent status check could see the source backup's job as still "running" and start it again, overwriting the backup archive while it was being restored from. Restore now holds the source job's lock for its full duration so this can't happen.
@@ -485,7 +493,7 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 = 1.26.1 =
 * Fixed: Removed unnecessary `ini_set('memory_limit')` fallback — `wp_raise_memory_limit()` is always available on supported WordPress versions.
 * Fixed: Replaced `strip_tags()` with `wp_strip_all_tags()` per WordPress coding standards.
-* Improved: Added inline code comments explaining SQL identifier escaping, dynamic IN() list patterns, cron interval necessity, base64 encoding usage, and standalone download gateway patterns — making the codebase easier to audit and reducing false-positive flags during WordPress review.
+* Improved: Added inline code comments explaining SQL identifier escaping, dynamic IN() list patterns, cron interval necessity, base64 encoding usage, and standalone download gateway patterns — making the codebase easier to audit and reducing false-positive flags during WordPress.org review.
 * Improved: Log file download now applies `wp_strip_all_tags()` before output.
 * Improved: Input sanitization applied at the point of read for array parameters in AJAX handlers.
 

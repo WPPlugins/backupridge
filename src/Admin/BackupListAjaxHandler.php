@@ -444,8 +444,12 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 */
 	private function format_job_for_display( array $job ): array {
 		$created = (int) ( $job['created_at'] ?? 0 );
-		$updated = (int) ( $job['updated_at'] ?? $created );
-		$status  = $job['status'] ?? '';
+		// completed_at is the immutable status-transition timestamp; updated_at is also
+		// bumped by metadata-only edits (e.g. pin/unpin) and would make duration drift
+		// on every such edit (#800). Older jobs persisted before completed_at existed
+		// fall back to updated_at.
+		$completed = (int) ( $job['completed_at'] ?? ( $job['updated_at'] ?? $created ) );
+		$status    = $job['status'] ?? '';
 		// For running jobs, use elapsed time so the table does not show a stale duration.
 		if ( 'running' === $status ) {
 			$duration = \time() - $created;
@@ -455,7 +459,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 				$job['queue_position'] = $this->job_queue_manager->get_queue_position( $job['id'] ?? '' );
 			}
 		} else {
-			$duration = $updated - $created;
+			$duration = $completed - $created;
 		}
 
 		$size          = 0;

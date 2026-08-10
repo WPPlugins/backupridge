@@ -3,7 +3,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: BackupRidge 1.23.15\n"
-"Report-Msgid-Bugs-To: https://WordPress/support/plugin/backupridge\n"
+"Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/backupridge\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
 "MIME-Version: 1.0\n"
@@ -84,7 +84,7 @@ msgstr ""
 
 #: src/functions.php:412
 
-msgid "Go Advanced"
+msgid "Go Pro"
 
 msgstr ""
 
@@ -96,7 +96,7 @@ msgstr ""
 
 #: src/Admin/AdminPage.php:101
 
-#: templates/admin/Advanced.php:174
+#: templates/admin/premium.php:174
 
 msgid "Backup on solid ground."
 
@@ -222,23 +222,23 @@ msgstr ""
 
 #: templates/admin/partials/tab-navigation.php:26
 
-#: templates/admin/Advanced.php:26
+#: templates/admin/premium.php:26
 
 #: templates/admin/storage.php:228
 
-msgid "Advanced"
+msgid "Pro"
 
 msgstr ""
 
 #: src/Admin/AdminPage.php:385
 
-msgid "BackupRidge Advanced"
+msgid "BackupRidge Pro"
 
 msgstr ""
 
 #: src/Admin/AdminPage.php:387
 
-msgid "BackupRidge Advanced is available on our site with multiple schedules, incremental backups, archive encryption, extra storage connectors, and more. This WordPress edition is fully functional for local and supported remote backups."
+msgid "BackupRidge Pro is available on our site with multiple schedules, incremental backups, archive encryption, extra storage connectors, and more. This WordPress.org edition is fully functional for local and supported remote backups."
 
 msgstr ""
 
@@ -248,7 +248,7 @@ msgstr ""
 
 #: templates/admin/storage.php:210
 
-msgid "View BackupRidge Advanced"
+msgid "View BackupRidge Pro"
 
 msgstr ""
 
@@ -648,9 +648,9 @@ msgstr ""
 
 #: templates/admin/dashboard.php:929
 
-#: templates/admin/Advanced.php:139
+#: templates/admin/premium.php:139
 
-#: templates/admin/Advanced.php:192
+#: templates/admin/premium.php:192
 
 #: templates/admin/settings.php:353
 
@@ -678,7 +678,7 @@ msgstr ""
 
 #: templates/admin/partials/tab-navigation.php:56
 
-#: templates/admin/Advanced.php:184
+#: templates/admin/premium.php:184
 
 #: templates/admin/settings.php:296
 
@@ -1634,7 +1634,7 @@ msgstr ""
 
 #: src/Admin/AdminPage.php:1395
 
-#: templates/admin/Advanced.php:136
+#: templates/admin/premium.php:136
 
 msgid "Transfer and activate"
 
@@ -2292,10 +2292,6 @@ msgstr ""
 
 #: src/Admin/AjaxHandler.php:4033
 
-#: src/Advanced/Cron/WpCliScheduleCommand.php:85
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:179
-
 msgid "Scheduler not available."
 
 msgstr ""
@@ -2363,8 +2359,6 @@ msgid "Schedule not found or disabled."
 msgstr ""
 
 #: src/Admin/AjaxHandler.php:4047
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:121
 
 msgid "Failed to start backup."
 
@@ -2552,15 +2546,11 @@ msgstr ""
 
 #: src/Admin/SettingsManager.php:495
 
-#: src/Advanced/Scheduling/ScheduleValidator.php:230
-
 msgid "Archive max size must be at least 25 MB."
 
 msgstr ""
 
 #: src/Admin/SettingsManager.php:519
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:129
 
 msgid "Invalid schedule frequency."
 
@@ -3180,330 +3170,6 @@ msgid "Memory limit approaching; stopping and scheduling resumption."
 
 msgstr ""
 
-#: src/Advanced/Cron/SystemCronManager.php:80
-
-msgid "WP-Cron has not run recently. System cron may not be configured."
-
-msgstr ""
-
-#: src/Advanced/Cron/SystemCronManager.php:93
-
-msgid "System cron appears to be triggering WP-Cron."
-
-msgstr ""
-
-#. translators: %d: seconds since last run
-
-#: src/Advanced/Cron/SystemCronManager.php:96
-
-#, php-format
-
-msgid "WP-Cron last ran %d seconds ago. System cron may not be configured or may be running less often than expected."
-
-msgstr ""
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:46
-
-msgid "Run a backup (optionally for a Advanced schedule)."
-
-msgstr ""
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:51
-
-msgid "Schedule ID to run (Advanced). If omitted, runs the main scheduled backup."
-
-msgstr ""
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:61
-
-msgid "List all Advanced backup schedules."
-
-msgstr ""
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:68
-
-msgid "Run all Advanced schedules that are due now."
-
-msgstr ""
-
-#. translators: %s: schedule ID
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:96
-
-#, php-format
-
-msgid "Schedule not found or disabled: %s"
-
-msgstr ""
-
-#. translators: %s: job ID
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:126
-
-#, php-format
-
-msgid "Backup started: %s"
-
-msgstr ""
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:145
-
-msgid "No schedules found."
-
-msgstr ""
-
-#. translators: 1: schedule ID, 2: job ID
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:206
-
-#, php-format
-
-msgid "Started schedule %1$s → job %2$s"
-
-msgstr ""
-
-#. translators: %d: number of schedules run
-
-#: src/Advanced/Cron/WpCliScheduleCommand.php:216
-
-#, php-format
-
-msgid "%d schedule run."
-
-msgid_plural "%d schedules run."
-
-msgstr[0] ""
-
-msgstr[1] ""
-
-#: src/Advanced/License/LicenseManager.php:132
-
-#: src/Advanced/License/LicenseManager.php:174
-
-#: src/Advanced/License/LicenseManager.php:250
-
-#: src/Advanced/License/LicenseManager.php:283
-
-msgid "License key is required."
-
-msgstr ""
-
-#: src/Advanced/License/LicenseManager.php:135
-
-msgid "License could not be validated."
-
-msgstr ""
-
-#: src/Advanced/License/LicenseManager.php:178
-
-#: src/Advanced/License/LicenseManager.php:212
-
-msgid "License could not be activated."
-
-msgstr ""
-
-#: src/Advanced/License/LicenseManager.php:211
-
-msgid "License activated successfully."
-
-msgstr ""
-
-#: src/Advanced/License/LicenseManager.php:256
-
-msgid "Could not retrieve license details."
-
-msgstr ""
-
-#: src/Advanced/License/LicenseManager.php:292
-
-#: src/Advanced/License/RemoteLicenseConnector.php:439
-
-msgid "License transfer failed."
-
-msgstr ""
-
-#: src/Advanced/License/RemoteLicenseConnector.php:351
-
-msgid "License details could not be retrieved."
-
-msgstr ""
-
-#: src/Advanced/License/RemoteLicenseConnector.php:409
-
-msgid "Network error during transfer."
-
-msgstr ""
-
-#: src/Advanced/License/RemoteLicenseConnector.php:418
-
-msgid "Transfer failed."
-
-msgstr ""
-
-#: src/Advanced/License/RemoteLicenseConnector.php:426
-
-msgid "Invalid response from server."
-
-msgstr ""
-
-#: src/Advanced/License/RemoteLicenseConnector.php:438
-
-msgid "License transferred successfully."
-
-msgstr ""
-
-#. translators: %d: max number of schedules
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:101
-
-#, php-format
-
-msgid "Maximum number of schedules (%d) reached."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:108
-
-msgid "Schedule name is required."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:111
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:119
-
-msgid "Schedule name must be 100 characters or less."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:116
-
-msgid "Schedule name cannot be empty."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:126
-
-msgid "Frequency is required."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:134
-
-msgid "A valid 5-field cron expression is required when frequency is custom."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:142
-
-msgid "Invalid cron expression. Use 5 fields: minute hour day month weekday."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:150
-
-msgid "Time of day must be HH:MM (00:00 to 23:59)."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:160
-
-msgid "Day of week must be 0 (Sunday) through 6 (Saturday)."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:168
-
-msgid "Backup type is required."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:171
-
-msgid "Backup type must be files+db, files, or db."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:178
-
-msgid "At least one storage destination is required."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:187
-
-msgid "Retention count must be between 1 and 100."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:215
-
-msgid "Invalid settings override."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:223
-
-msgid "Archive format must be zip or tar.gz."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:237
-
-msgid "Exclude files larger than must be 0 or greater."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:252
-
-msgid "Invalid exclusion pattern."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:266
-
-msgid "Invalid database table name in exclusions."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:273
-
-msgid "Incremental backup is not available."
-
-msgstr ""
-
-#: src/Advanced/Scheduling/ScheduleValidator.php:279
-
-msgid "Encryption is not available."
-
-msgstr ""
-
-#: src/Advanced/Verification/IntegrityChecker.php:79
-
-msgid "No checksums stored for this job."
-
-msgstr ""
-
-#. translators: %s: file path
-
-#: src/Advanced/Verification/IntegrityChecker.php:84
-
-#, php-format
-
-msgid "File missing: %s"
-
-msgstr ""
-
-#. translators: %s: file path
-
-#: src/Advanced/Verification/IntegrityChecker.php:89
-
-#, php-format
-
-msgid "Checksum mismatch: %s"
-
-msgstr ""
-
 #. translators: %s: file path
 
 #: src/Restore/ArchiveExtractor.php:88
@@ -4094,7 +3760,7 @@ msgstr ""
 
 #: templates/admin/logs.php:12
 
-#: templates/admin/Advanced.php:22
+#: templates/admin/premium.php:22
 
 #: templates/admin/settings.php:12
 
@@ -4176,7 +3842,7 @@ msgstr ""
 
 #: templates/admin/dashboard.php:97
 
-#: templates/admin/Advanced.php:96
+#: templates/admin/premium.php:96
 
 msgid "Status:"
 
@@ -5528,13 +5194,13 @@ msgstr ""
 
 #: templates/admin/partials/feature-offer.php:56
 
-msgid "Planned for BackupRidge Advanced"
+msgid "Planned for BackupRidge Pro"
 
 msgstr ""
 
 #: templates/admin/partials/feature-offer.php:56
 
-msgid "Included with Advanced"
+msgid "Included with Pro"
 
 msgstr ""
 
@@ -5602,59 +5268,59 @@ msgid "No matching commands."
 
 msgstr ""
 
-#: templates/admin/Advanced.php:36
+#: templates/admin/premium.php:36
 
 msgid "Ready for more?"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:37
+#: templates/admin/premium.php:37
 
-msgid "Compare Advanced and Agency for multiple schedules, incremental backups, encryption, extra destinations, and cloud connectors."
-
-msgstr ""
-
-#: templates/admin/Advanced.php:40
-
-msgid "Standard"
+msgid "Compare Pro and Agency for multiple schedules, incremental backups, encryption, extra destinations, and cloud connectors."
 
 msgstr ""
 
-#. translators: Shown as the price for the Standard plan in the in-plugin comparison table.
+#: templates/admin/premium.php:40
 
-#: templates/admin/Advanced.php:44
+msgid "Free"
+
+msgstr ""
+
+#. translators: Shown as the price for the Free plan in the in-plugin comparison table.
+
+#: templates/admin/premium.php:44
 
 msgid "$0"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:48
+#: templates/admin/premium.php:48
 
 msgid "Full site backups"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:49
+#: templates/admin/premium.php:49
 
 msgid "Scheduled backups"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:50
+#: templates/admin/premium.php:50
 
 msgid "One-click restore"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:51
+#: templates/admin/premium.php:51
 
 msgid "1 cloud destination"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:52
+#: templates/admin/premium.php:52
 
-#: templates/admin/Advanced.php:67
+#: templates/admin/premium.php:67
 
 #: templates/admin/settings.php:465
 
@@ -5662,197 +5328,197 @@ msgid "Incremental backups"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:53
+#: templates/admin/premium.php:53
 
 msgid "Encryption"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:54
+#: templates/admin/premium.php:54
 
 msgid "Advanced scheduling"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:58
+#: templates/admin/premium.php:58
 
-msgid "Advanced / Agency"
-
-msgstr ""
-
-#: templates/admin/Advanced.php:66
-
-msgid "Everything in Standard"
+msgid "Pro / Agency"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:68
+#: templates/admin/premium.php:66
+
+msgid "Everything in Free"
+
+msgstr ""
+
+#: templates/admin/premium.php:68
 
 msgid "Unlimited destinations"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:69
+#: templates/admin/premium.php:69
 
 msgid "Backup encryption"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:70
+#: templates/admin/premium.php:70
 
 msgid "Custom cron"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:71
+#: templates/admin/premium.php:71
 
 msgid "Verification & reporting"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:72
+#: templates/admin/premium.php:72
 
 msgid "Priority support"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:77
+#: templates/admin/premium.php:77
 
 msgid "View Plans & Pricing"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:84
+#: templates/admin/premium.php:84
 
 msgid "License"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:86
+#: templates/admin/premium.php:86
 
-msgid "Enter your license key to enable Advanced features: incremental backups, advanced scheduling, cloud storage (Google Drive, Dropbox, OneDrive, Backblaze B2), backup encryption, verification, reporting, and server-side cron triggers."
+msgid "Enter your license key to enable premium features: incremental backups, advanced scheduling, cloud storage (Google Drive, Dropbox, OneDrive, Backblaze B2), backup encryption, verification, reporting, and server-side cron triggers."
 
 msgstr ""
 
-#: templates/admin/Advanced.php:91
+#: templates/admin/premium.php:91
 
 msgid "Plan:"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:99
+#: templates/admin/premium.php:99
 
 msgid "Active"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:100
+#: templates/admin/premium.php:100
 
 msgid "Expired"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:100
+#: templates/admin/premium.php:100
 
 msgid "Inactive"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:112
+#: templates/admin/premium.php:112
 
 msgid "License key"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:114
+#: templates/admin/premium.php:114
 
 msgid "Enter your license key"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:117
+#: templates/admin/premium.php:117
 
 msgid "Activate"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:123
+#: templates/admin/premium.php:123
 
 msgid "License is at site limit"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:124
+#: templates/admin/premium.php:124
 
 msgid "This license is already active on the maximum number of sites. Select a site to transfer from:"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:128
+#: templates/admin/premium.php:128
 
 msgid "Transfer from site:"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:131
+#: templates/admin/premium.php:131
 
 msgid "Select a site..."
 
 msgstr ""
 
-#: templates/admin/Advanced.php:147
+#: templates/admin/premium.php:147
 
-#: templates/admin/Advanced.php:162
+#: templates/admin/premium.php:162
 
 msgid "Transfer License"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:149
+#: templates/admin/premium.php:149
 
 msgid "Transfer this license to another site. The license will be deactivated on this site and activated on the new site."
 
 msgstr ""
 
-#: templates/admin/Advanced.php:154
+#: templates/admin/premium.php:154
 
 msgid "New Site URL"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:156
+#: templates/admin/premium.php:156
 
 msgid "https://example.com"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:158
+#: templates/admin/premium.php:158
 
 msgid "Enter the full URL of the site where you want to activate this license."
 
 msgstr ""
 
-#: templates/admin/Advanced.php:167
+#: templates/admin/premium.php:167
 
-#: templates/admin/Advanced.php:193
+#: templates/admin/premium.php:193
 
 msgid "Deactivate"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:175
+#: templates/admin/premium.php:175
 
 msgid "Built in Norway by Stava Tech."
 
 msgstr ""
 
-#: templates/admin/Advanced.php:183
+#: templates/admin/premium.php:183
 
 msgid "Deactivate License"
 
 msgstr ""
 
-#: templates/admin/Advanced.php:189
+#: templates/admin/premium.php:189
 
 msgid "Deactivate your license on this site? You can reactivate it later."
 
@@ -6492,7 +6158,7 @@ msgstr ""
 
 #: templates/admin/settings.php:665
 
-msgid "Use placeholders: {site}, {date}, {time}, {datetime}, {id} (required for uniqueness). Advanced: {type}, {wp-version}, {seq}, {schedule}, {weekday}."
+msgid "Use placeholders: {site}, {date}, {time}, {datetime}, {id} (required for uniqueness). Premium: {type}, {wp-version}, {seq}, {schedule}, {weekday}."
 
 msgstr ""
 
@@ -6572,7 +6238,7 @@ msgstr ""
 
 #: templates/admin/settings.php:708
 
-msgid "Unlock Advanced tokens like {type}, {wp-version}, {seq}, {schedule}, and {weekday} on Advanced."
+msgid "Unlock Premium tokens like {type}, {wp-version}, {seq}, {schedule}, and {weekday} on Pro."
 
 msgstr ""
 
@@ -7360,7 +7026,7 @@ msgstr ""
 
 #: templates/admin/storage.php:60
 
-msgid "Unlimited remote destinations are available in BackupRidge Advanced—mirror or diversify off-site copies."
+msgid "Unlimited remote destinations are available in BackupRidge Pro—mirror or diversify off-site copies."
 
 msgstr ""
 
@@ -7378,7 +7044,7 @@ msgstr ""
 
 #: templates/admin/storage.php:64
 
-msgid "Combine with Advanced scheduling and encryption when you need them."
+msgid "Combine with Pro scheduling and encryption when you need them."
 
 msgstr ""
 
@@ -7408,49 +7074,49 @@ msgstr ""
 
 #: templates/admin/storage.php:154
 
-msgid "Advanced feature: Google Drive — not available in Standard; opens pricing in a new tab"
+msgid "Pro feature: Google Drive — not available in Free; opens pricing in a new tab"
 
 msgstr ""
 
 #: templates/admin/storage.php:159
 
-msgid "Advanced feature: Dropbox — not available in Standard; opens pricing in a new tab"
+msgid "Pro feature: Dropbox — not available in Free; opens pricing in a new tab"
 
 msgstr ""
 
 #: templates/admin/storage.php:164
 
-msgid "Advanced feature: OneDrive — not available in Standard; opens pricing in a new tab"
+msgid "Pro feature: OneDrive — not available in Free; opens pricing in a new tab"
 
 msgstr ""
 
 #: templates/admin/storage.php:169
 
-msgid "Advanced feature: Backblaze B2 — not available in Standard; opens pricing in a new tab"
+msgid "Pro feature: Backblaze B2 — not available in Free; opens pricing in a new tab"
 
 msgstr ""
 
 #: templates/admin/storage.php:198
 
-msgid "Cloud connectors in Advanced"
+msgid "Cloud connectors in Pro"
 
 msgstr ""
 
 #: templates/admin/storage.php:200
 
-msgid "OAuth sign-in for Google Drive, Dropbox, and OneDrive requires BackupRidge Advanced with an active license. The Standard plugin includes Amazon S3-compatible storage, Cloudflare R2, FTP, and SFTP."
+msgid "OAuth sign-in for Google Drive, Dropbox, and OneDrive requires BackupRidge Pro with an active license. The free plugin includes Amazon S3-compatible storage, Cloudflare R2, FTP, and SFTP."
 
 msgstr ""
 
 #: templates/admin/storage.php:203
 
-msgid "Backblaze B2 is also a Advanced connector. All of these help when your files already live in those ecosystems."
+msgid "Backblaze B2 is also a Pro connector. All of these help when your files already live in those ecosystems."
 
 msgstr ""
 
 #: templates/admin/storage.php:205
 
-msgid "Advanced storage providers"
+msgid "Pro storage providers"
 
 msgstr ""
 

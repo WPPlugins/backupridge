@@ -162,6 +162,31 @@ class StatusManager {
 	private const ARCHIVE_CLOSE_ABSOLUTE_FLOOR_SECONDS_PER_MB = 0.2;
 
 	/**
+	 * Maximum number of upload-part samples retained for degradation detection (#804).
+	 * Mirrors ARCHIVE_CLOSE_HISTORY_MAX_SAMPLES.
+	 *
+	 * @var int
+	 */
+	private const UPLOAD_PART_HISTORY_MAX_SAMPLES = 10;
+
+	/**
+	 * Minimum total wall-clock seconds the upload-part series must span before it is
+	 * trusted to drive a degradation verdict (#804). Chunked multipart uploads complete
+	 * in bursts -- several parts finish within a couple of seconds, then a fixed
+	 * wall-clock sample window contains mostly in-flight progress -- so the
+	 * time-windowed bytes/min series the upload phase otherwise falls back to can read
+	 * that cadence as a throughput collapse within the first couple of minutes. Sampling
+	 * per completed part instead compares like with like (bytes actually transferred per
+	 * second that part took) and is immune to the artifact, but still wants enough
+	 * accumulated evidence before a verdict is trusted, mirroring the evidence-duration
+	 * guard used for archive closes, {@see ARCHIVE_CLOSE_MIN_DURATION_FOR_DECAY_SECONDS}
+	 * (#713).
+	 *
+	 * @var float
+	 */
+	private const UPLOAD_PART_MIN_DURATION_FOR_DECAY_SECONDS = 30.0;
+
+	/**
 	 * Log manager instance
 	 *
 	 * @var LogManager
@@ -405,6 +430,12 @@ class StatusManager {
 		if ( isset( $existing['archive_close_history'] ) && is_array( $existing['archive_close_history'] ) ) {
 			$this->status['archive_close_history'] = $existing['archive_close_history'];
 		}
+		// Preserve the upload-part sample history (#804) the same way and for the same
+		// reason: it feeds the upload phase's degradation signal and must accumulate
+		// across resumption slices of the same phase.
+		if ( isset( $existing['upload_part_history'] ) && is_array( $existing['upload_part_history'] ) ) {
+			$this->status['upload_part_history'] = $existing['upload_part_history'];
+		}
 		if ( isset( $existing['last_sample_time'] ) ) {
 			$this->status['last_sample_time'] = (int) $existing['last_sample_time'];
 		}
@@ -519,6 +550,7 @@ class StatusManager {
 		// meaningless. A fresh phase starts its own rolling window and its own advisory.
 		$this->status['throughput_history']               = [];
 		$this->status['archive_close_history']            = [];
+		$this->status['upload_part_history']              = [];
 		$this->status['last_sample_time']                 = 0;
 		$this->status['last_sample_items_processed']      = 0;
 		$this->status['last_sample_bytes_processed']      = 0;
@@ -695,6 +727,49 @@ class StatusManager {
 			$history = array_slice( $history, -self::ARCHIVE_CLOSE_HISTORY_MAX_SAMPLES );
 		}
 		$this->status['archive_close_history'] = $history;
+
+		$this->persist( true );
+	}
+
+	/**
+	 * Record an upload-part sample for degradation detection (#804).
+	 *
+	 * Mirrors {@see record_archive_close_sample()} for the upload phase: the periodic
+	 * bytes-per-minute sampling in update_health_metrics() is a fixed wall-clock-time
+	 * signal, and chunked multipart uploads complete in bursts (several parts finish
+	 * within a couple of seconds, then a sample window contains mostly in-flight
+	 * progress), so a window that lands across that cadence reads as a throughput
+	 * collapse with no real slowdown behind it. ChunkedUploader already times each part
+	 * upload for retry bookkeeping; recording it here keeps a short chronological series
+	 * of per-part throughput (MB/s) that update_health_metrics() prefers over the
+	 * time-windowed series while in the upload phase, because it compares like with like
+	 * (bytes actually transferred per second that part took) instead of being shaped by
+	 * how the sampling window happened to land relative to part completions.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int   $bytes    Size of the completed part, in bytes.
+	 * @param float $duration Wall-clock seconds the part upload took.
+	 * @return void
+	 */
+	public function record_upload_part_sample( int $bytes, float $duration ): void {
+		if ( $bytes <= 0 || $duration <= 0.0 ) {
+			return;
+		}
+
+		$megabytes = $bytes / ( 1024 * 1024 );
+
+		$history   = $this->status['upload_part_history'] ?? [];
+		$history[] = [
+			'bytes'            => $bytes,
+			'duration_seconds' => $duration,
+			'mb_per_second'    => $megabytes / $duration,
+			'ts'               => \time(),
+		];
+		if ( count( $history ) > self::UPLOAD_PART_HISTORY_MAX_SAMPLES ) {
+			$history = array_slice( $history, -self::UPLOAD_PART_HISTORY_MAX_SAMPLES );
+		}
+		$this->status['upload_part_history'] = $history;
 
 		$this->persist( true );
 	}
@@ -1135,6 +1210,33 @@ class StatusManager {
 	}
 
 	/**
+	 * Whether the upload-part series carries enough evidence to drive a degradation
+	 * verdict on its own (#804).
+	 *
+	 * Unlike the archive-close guard this needs only the evidence-duration check, not an
+	 * absolute-floor check: the floor on the archive-close side exists to tell a genuine
+	 * host-speed measurement apart from sub-second, overhead-dominated closes, which has
+	 * no equivalent artifact here -- network throughput legitimately spans orders of
+	 * magnitude across sites/providers, so there is no single seconds/MB value that is
+	 * "too fast to be real" the way there is for a local archive write. Requiring enough
+	 * accumulated evidence duration is sufficient because sampling per completed part
+	 * (rather than per fixed wall-clock window) already removes the burst-cadence
+	 * artifact this exists to guard against.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, array{duration_seconds?: float}> $upload_part_history Chronological upload-part samples.
+	 * @return bool
+	 */
+	private function upload_part_series_has_decay_evidence( array $upload_part_history ): bool {
+		if ( count( $upload_part_history ) < DegradationDetector::DEFAULT_MIN_SAMPLES ) {
+			return false;
+		}
+
+		return ThroughputProjector::has_sufficient_evidence( $upload_part_history, DegradationDetector::DEFAULT_MIN_SAMPLES, self::UPLOAD_PART_MIN_DURATION_FOR_DECAY_SECONDS );
+	}
+
+	/**
 	 * Update rolling throughput, ETA projection, degradation detection and the
 	 * early advisory (#522).
 	 *
@@ -1221,8 +1323,16 @@ class StatusManager {
 		// that artifact. Below the evidence threshold, or outside the files phase (e.g.
 		// upload, where no archive closes happen), fall back to the original signal.
 		$close_history = $this->status['archive_close_history'] ?? [];
+		// Same idea in the upload phase, but against ChunkedUploader's per-part timings
+		// (#804): chunked multipart uploads complete in bursts, so a fixed wall-clock
+		// window can read that cadence as a throughput collapse within the first couple
+		// of minutes of an otherwise steady transfer. Below the evidence threshold, fall
+		// back to the time-windowed signal same as the files phase does.
+		$upload_part_history = $this->status['upload_part_history'] ?? [];
 		if ( 'files' === $phase && $this->close_series_has_decay_evidence( $close_history ) ) {
 			$rate_series = array_column( $close_history, 'mb_per_second' );
+		} elseif ( 'upload' === $phase && $this->upload_part_series_has_decay_evidence( $upload_part_history ) ) {
+			$rate_series = array_column( $upload_part_history, 'mb_per_second' );
 		} else {
 			// Files/min is the primary decay signal (matches the field case); fall back to
 			// bytes/min for phases where item counts aren't meaningful (e.g. upload, which
@@ -1387,6 +1497,7 @@ class StatusManager {
 			'estimated_completion'     => null,
 			'throughput_history'         => [],
 			'archive_close_history'      => [],
+			'upload_part_history'        => [],
 			'last_sample_time'           => 0,
 			'last_sample_items_processed' => 0,
 			'last_sample_bytes_processed' => 0,

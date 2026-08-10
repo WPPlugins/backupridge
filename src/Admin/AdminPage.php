@@ -1185,11 +1185,13 @@ class AdminPage {
 
 		$last_backup = null;
 		if ( $last_job && 'complete' === ( $last_job['status'] ?? '' ) ) {
-			$created  = (int) ( $last_job['created_at'] ?? 0 );
-			$updated  = (int) ( $last_job['updated_at'] ?? $created );
-			$size     = 0;
-			$count    = 0;
-			$archives = $last_job['archives'] ?? [];
+			$created = (int) ( $last_job['created_at'] ?? 0 );
+			// See BackupListAjaxHandler::format_job_for_display() (#800): completed_at is
+			// immune to metadata-only updates (e.g. pin/unpin) that also bump updated_at.
+			$completed = (int) ( $last_job['completed_at'] ?? ( $last_job['updated_at'] ?? $created ) );
+			$size      = 0;
+			$count     = 0;
+			$archives  = $last_job['archives'] ?? [];
 			if ( empty( $archives ) && ! empty( $last_job['archive_path'] ) && \is_string( $last_job['archive_path'] ) ) {
 				$archives = [ $last_job['archive_path'] ];
 			}
@@ -1205,7 +1207,7 @@ class AdminPage {
 				'status'         => 'complete',
 				'size_bytes'     => $size,
 				'archive_count'  => $count,
-				'duration_sec'   => $updated - $created,
+				'duration_sec'   => $completed - $created,
 			];
 		}
 

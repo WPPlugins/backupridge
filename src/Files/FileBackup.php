@@ -679,7 +679,7 @@ class FileBackup {
 				);
 			};
 			add_action( 'backupridge_file_scan_progress', $scan_progress_listener, 10, 2 );
-			$scan_and_filter_result = $this->scan_and_filter_component( $component, $root, $exclusion_override );
+			$scan_and_filter_result = $this->scan_and_filter_component( $component, $root, $exclusion_override, $this->resolve_temp_dir( $job ) );
 			remove_action( 'backupridge_file_scan_progress', $scan_progress_listener, 10 );
 			$files = $scan_and_filter_result['files'];
 			$this->status->log( $job_id, 'info', sprintf( 'Starting backup of component: %s (root: %s)', $component, $root ) );
@@ -2764,9 +2764,11 @@ class FileBackup {
 	/**
 	 * Subdirectories of BackupRidge's own storage reported as their own category in the
 	 * exclusion disclosure, in display order. Anything else under a storage root (or in a
-	 * root the plugin can no longer resolve) is tallied as 'other' (#606).
+	 * root the plugin can no longer resolve) is tallied as 'other' (#606). 'current_job_tmp'
+	 * is never a real path segment -- it's assigned in categorize_own_storage_exclusions()
+	 * to files under 'tmp' that belong to the currently running job, not a filesystem name (#803).
 	 */
-	private const OWN_STORAGE_CATEGORIES = [ 'backups', 'tmp', 'logs' ];
+	private const OWN_STORAGE_CATEGORIES = [ 'backups', 'tmp', 'current_job_tmp', 'logs' ];
 
 	/**
 	 * Log how many files a component's scan excluded via built-in (plugin-shipped)
@@ -2880,8 +2882,10 @@ class FileBackup {
 			)
 		);
 
-		// Retained backups matching the configured retention, and log files, are not
-		// warnings — only leftover temp data is, so the advice rides on that row alone.
+		// Retained backups matching the configured retention, log files, and the running
+		// job's own working data (categorized separately, #803) are not warnings — only
+		// leftover temp data from a *different*, failed or interrupted job is, so the
+		// advice rides on that row alone.
 		if ( empty( $breakdown['tmp'] ) ) {
 			return;
 		}
@@ -2913,6 +2917,8 @@ class FileBackup {
 				return __( 'retained backups', 'backupridge' );
 			case 'tmp':
 				return __( 'leftover job temp', 'backupridge' );
+			case 'current_job_tmp':
+				return __( 'current job working data', 'backupridge' );
 			case 'logs':
 				return __( 'logs', 'backupridge' );
 			default:
@@ -2929,16 +2935,29 @@ class FileBackup {
 	 * Files under a root but not in a recognised subdirectory, and files matching no root
 	 * at all, land in 'other' so the per-category counts always sum to the reported total.
 	 *
+	 * The currently running job's own temp directory (its DB dump, in-progress archive
+	 * parts) lives under 'tmp/' too, but it isn't debris from a *failed* job -- it's this
+	 * run's own working data, growing as the run proceeds. Without a carve-out it lands in
+	 * 'tmp' alongside genuine orphaned temp dirs and triggers the "check recent job
+	 * failures" advice on every healthy run with a sizeable DB export. When
+	 * $current_job_temp_dir is given, files under it are tallied as 'current_job_tmp'
+	 * instead of 'tmp' (#803).
+	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<int, array{path: string, size: int}> $files Own-storage-excluded files.
-	 * @param string[]                                   $roots Own-storage directory prefixes, each with a trailing slash.
+	 * @param array<int, array{path: string, size: int}> $files                Own-storage-excluded files.
+	 * @param string[]                                   $roots                Own-storage directory prefixes, each with a trailing slash.
+	 * @param string                                     $current_job_temp_dir Optional. Absolute path to the running job's own temp directory.
 	 * @return array<string, array{count: int, bytes: int}> Non-empty categories keyed by name, in display order.
 	 */
-	public static function categorize_own_storage_exclusions( array $files, array $roots ): array {
+	public static function categorize_own_storage_exclusions( array $files, array $roots, string $current_job_temp_dir = '' ): array {
 		// Longest root first, so a custom local backup base nested inside the legacy
 		// uploads/backupridge/ root is categorised against its own subtree.
 		usort( $roots, static fn( string $a, string $b ) => strlen( $b ) <=> strlen( $a ) );
+
+		$current_job_temp_dir = '' !== $current_job_temp_dir
+			? rtrim( wp_normalize_path( $current_job_temp_dir ), '/' ) . '/'
+			: '';
 
 		$totals = [];
 		foreach ( $files as $file ) {
@@ -2956,6 +2975,10 @@ class FileBackup {
 					$category = $segment;
 				}
 				break;
+			}
+
+			if ( 'tmp' === $category && '' !== $current_job_temp_dir && str_starts_with( $path, $current_job_temp_dir ) ) {
+				$category = 'current_job_tmp';
 			}
 
 			if ( ! isset( $totals[ $category ] ) ) {
@@ -3055,9 +3078,10 @@ class FileBackup {
 	 * @param string                $component            Component name.
 	 * @param string                $root                 Component root directory.
 	 * @param ExclusionManager|null $exclusion_override   Optional. Exclusion rules override for this scan.
+	 * @param string                $current_job_temp_dir Optional. Absolute path to the running job's own temp directory (#803).
 	 * @return array{files: array<int, array{path: string, size: int}>, excluded_builtin_count: int, excluded_builtin_bytes: int, excluded_own_storage_count: int, excluded_own_storage_bytes: int, excluded_own_storage_breakdown: array<string, array{count: int, bytes: int}>} Filtered file list plus built-in-exclusion stats (#404, #474, #534, #606).
 	 */
-	private function scan_and_filter_component( string $component, string $root, ?ExclusionManager $exclusion_override = null ): array {
+	private function scan_and_filter_component( string $component, string $root, ?ExclusionManager $exclusion_override = null, string $current_job_temp_dir = '' ): array {
 		$scan_result = $this->scanner->scan( $root, $exclusion_override );
 		$keep        = $this->component_scope_predicate( $component );
 
@@ -3091,7 +3115,8 @@ class FileBackup {
 			// Split by subtree so the log can tell retained backups from real debris (#606).
 			'excluded_own_storage_breakdown' => self::categorize_own_storage_exclusions(
 				$excluded_own_storage_files,
-				$scan_result['own_storage_roots']
+				$scan_result['own_storage_roots'],
+				$current_job_temp_dir
 			),
 		];
 	}

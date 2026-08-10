@@ -470,7 +470,13 @@ class ChunkedUploader {
 		}
 		for ( $attempt = 1; $attempt <= $max_retries; ++$attempt ) {
 			try {
+				$started = \microtime( true );
 				$etag    = $provider->upload_part( $remote_path, $upload_id, $part_number, $chunk, $total_size );
+				// Feeds the upload-phase health-advisory degradation signal (#804) with a
+				// per-part timing that compares like with like, instead of the
+				// time-windowed sampling the advisor falls back to when there isn't yet
+				// enough part history.
+				$this->status->record_upload_part_sample( strlen( $chunk ), \microtime( true ) - $started );
 				$parts[] = [ 'PartNumber' => $part_number, 'ETag' => $etag ];
 				return; // Success.
 			} catch ( \Throwable $e ) {

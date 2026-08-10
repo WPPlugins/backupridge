@@ -300,6 +300,11 @@ class TaskManager {
 
 		$job['status']     = $new_status;
 		$job['updated_at'] = \time();
+		// Distinct from updated_at (#800): updated_at is also bumped by metadata-only
+		// changes routed through update_job() (e.g. pin/unpin), so it cannot be trusted
+		// as "when the job's status last changed." completed_at only moves here, on an
+		// actual status transition, giving duration displays a stable reference point.
+		$job['completed_at'] = \time();
 		if ( 'failed' === $new_status && null !== $error_message ) {
 			$job['error_message'] = $error_message;
 		}
