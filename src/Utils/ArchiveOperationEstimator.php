@@ -445,6 +445,24 @@ class ArchiveOperationEstimator {
 	}
 
 	/**
+	 * Whether an effective part-size ceiling is pinned to MIN_PART_CAP_BYTES (#742).
+	 *
+	 * Combined with part_size_bound_by() returning 'safety_cap' or
+	 * 'throughput_objective_floor', this tells a caller that auto-detect has already
+	 * narrowed the part size as far as it will go for this host -- a health-advisory
+	 * remedy that points back at "Auto-detect host capabilities" would be misleading
+	 * in that case, since there is nothing left for auto-detect to reduce.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $effective_max_size_bytes The effective ceiling compute_max_part_bytes() returned.
+	 * @return bool
+	 */
+	public static function is_part_size_at_floor( int $effective_max_size_bytes ): bool {
+		return $effective_max_size_bytes <= self::MIN_PART_CAP_BYTES;
+	}
+
+	/**
 	 * Throughput_target_bytes(), gated by the #714 materiality check: when the raw
 	 * target would undercut $user_max_bytes but closing a part at $user_max_bytes
 	 * itself costs no more than MATERIALITY_MIN_CLOSE_SECONDS, the user's own max is

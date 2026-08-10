@@ -120,6 +120,17 @@ class StatusManager {
 	private const THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS = 300.0;
 
 	/**
+	 * Maximum phase-progress percentage at which the health advisory may still
+	 * (re-)log (#742). A warning that fires with only a sliver of the phase left
+	 * arrives too late to act on -- e.g. the field case where the decay warning fired
+	 * at 92% of the upload phase, 8 minutes before it finished. Filterable via
+	 * `backupridge_health_advisory_max_phase_progress_percent`.
+	 *
+	 * @var float
+	 */
+	private const DEFAULT_HEALTH_ADVISORY_MAX_PHASE_PROGRESS_PERCENT = 90.0;
+
+	/**
 	 * Maximum number of archive-close samples retained for degradation detection
 	 * (#608). Mirrors THROUGHPUT_HISTORY_MAX_SAMPLES.
 	 *
@@ -445,6 +456,12 @@ class StatusManager {
 		if ( isset( $existing['last_sample_bytes_processed'] ) ) {
 			$this->status['last_sample_bytes_processed'] = (int) $existing['last_sample_bytes_processed'];
 		}
+		if ( isset( $existing['last_sample_items_total'] ) ) {
+			$this->status['last_sample_items_total'] = (int) $existing['last_sample_items_total'];
+		}
+		if ( isset( $existing['part_size_at_floor'] ) ) {
+			$this->status['part_size_at_floor'] = (bool) $existing['part_size_at_floor'];
+		}
 		if ( isset( $existing['degradation_detected'] ) ) {
 			$this->status['degradation_detected'] = (bool) $existing['degradation_detected'];
 		}
@@ -554,6 +571,8 @@ class StatusManager {
 		$this->status['last_sample_time']                 = 0;
 		$this->status['last_sample_items_processed']      = 0;
 		$this->status['last_sample_bytes_processed']      = 0;
+		$this->status['last_sample_items_total']          = 0;
+		$this->status['part_size_at_floor']               = false;
 		$this->status['degradation_detected']             = false;
 		$this->status['rolling_files_per_minute']         = 0.0;
 		$this->status['rolling_bytes_per_minute']         = 0.0;
@@ -681,6 +700,25 @@ class StatusManager {
 	 */
 	public function set_bytes_total( int $bytes ): void {
 		$this->status['bytes_total'] = $bytes;
+	}
+
+	/**
+	 * Record whether the effective archive part-size ceiling is currently pinned to
+	 * the ArchiveOperationEstimator floor rather than a value auto-detect can still
+	 * narrow further (#742).
+	 *
+	 * Lets the health advisory's remedy text say what is actually binding instead of
+	 * always pointing at "Auto-detect host capabilities", even on a run where
+	 * auto-detect has already done everything it can and the host's own disk/CPU
+	 * speed is the real constraint.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param bool $at_floor Whether this slice's effective part-size ceiling is pinned to the floor.
+	 * @return void
+	 */
+	public function set_part_size_at_floor( bool $at_floor ): void {
+		$this->status['part_size_at_floor'] = $at_floor;
 	}
 
 	/**
@@ -1262,28 +1300,43 @@ class StatusManager {
 		$last_sample_time = (int) ( $this->status['last_sample_time'] ?? 0 );
 		$items_processed  = (int) ( $this->status['items_processed'] ?? 0 );
 		$bytes_processed  = (int) ( $this->status['bytes_processed'] ?? 0 );
+		$items_total      = (int) ( $this->status['items_total'] ?? 0 );
 
 		if ( $last_sample_time > 0 && ( $now - $last_sample_time ) >= self::THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS ) {
 			$duration    = $now - $last_sample_time;
 			$files_delta = max( 0, $items_processed - (int) ( $this->status['last_sample_items_processed'] ?? 0 ) );
 			$bytes_delta = max( 0, $bytes_processed - (int) ( $this->status['last_sample_bytes_processed'] ?? 0 ) );
+			$total_delta = max( 0, $items_total - (int) ( $this->status['last_sample_items_total'] ?? 0 ) );
 
-			$history   = $this->status['throughput_history'] ?? [];
-			$history[] = [
-				'files_delta'      => $files_delta,
-				'bytes_delta'      => $bytes_delta,
-				'duration_seconds' => (float) $duration,
-				'files_per_minute' => ( $files_delta / $duration ) * 60.0,
-				'bytes_per_minute' => ( $bytes_delta / $duration ) * 60.0,
-				'ts'               => $now,
-			];
-			if ( count( $history ) > self::THROUGHPUT_HISTORY_MAX_SAMPLES ) {
-				$history = array_slice( $history, -self::THROUGHPUT_HISTORY_MAX_SAMPLES );
+			// A slice with zero files/bytes progress while items_total grew is the files
+			// phase's scan pass discovering more work, not a slow/stalled archiving rate
+			// (#742): update_phase_progress(0, ...) is called as each component's file
+			// count is found, before anything is actually archived. Recording that
+			// wall-clock time as a near-zero throughput sample anchors the rolling
+			// window -- and the ETA it drives -- on scan overhead rather than the real
+			// archiving rate once it starts, so skip recording a sample for it and only
+			// refresh the baseline, the same as the very first observation below.
+			$is_scan_dominated = ( 0 === $files_delta && 0 === $bytes_delta && $total_delta > 0 );
+
+			if ( ! $is_scan_dominated ) {
+				$history   = $this->status['throughput_history'] ?? [];
+				$history[] = [
+					'files_delta'      => $files_delta,
+					'bytes_delta'      => $bytes_delta,
+					'duration_seconds' => (float) $duration,
+					'files_per_minute' => ( $files_delta / $duration ) * 60.0,
+					'bytes_per_minute' => ( $bytes_delta / $duration ) * 60.0,
+					'ts'               => $now,
+				];
+				if ( count( $history ) > self::THROUGHPUT_HISTORY_MAX_SAMPLES ) {
+					$history = array_slice( $history, -self::THROUGHPUT_HISTORY_MAX_SAMPLES );
+				}
+				$this->status['throughput_history'] = $history;
 			}
-			$this->status['throughput_history']          = $history;
 			$this->status['last_sample_time']            = $now;
 			$this->status['last_sample_items_processed'] = $items_processed;
 			$this->status['last_sample_bytes_processed'] = $bytes_processed;
+			$this->status['last_sample_items_total']     = $items_total;
 		} elseif ( 0 === $last_sample_time ) {
 			// First observation for this phase: establish the baseline only, no sample yet.
 			// Deliberately NOT updated on every call (only here and in the branch above) —
@@ -1292,6 +1345,7 @@ class StatusManager {
 			$this->status['last_sample_time']            = $now;
 			$this->status['last_sample_items_processed'] = $items_processed;
 			$this->status['last_sample_bytes_processed'] = $bytes_processed;
+			$this->status['last_sample_items_total']     = $items_total;
 		}
 
 		$history                                  = $this->status['throughput_history'] ?? [];
@@ -1348,7 +1402,19 @@ class StatusManager {
 		$threshold_hours       = (float) \apply_filters( 'backupridge_eta_warning_threshold_hours', self::DEFAULT_ETA_WARNING_THRESHOLD_HOURS );
 		$eta_exceeds_threshold = null !== $eta_seconds && $eta_seconds > ( $threshold_hours * HOUR_IN_SECONDS );
 
-		if ( ( $degraded || $eta_exceeds_threshold ) && $this->should_log_health_advisory( $eta_seconds ) ) {
+		$phase_progress_percent = (float) ( $this->status['phase_progress'] ?? 0.0 );
+		$max_advisory_percent   = (float) \apply_filters(
+			'backupridge_health_advisory_max_phase_progress_percent',
+			self::DEFAULT_HEALTH_ADVISORY_MAX_PHASE_PROGRESS_PERCENT
+		);
+		// A warning this close to the phase finishing cannot be acted on -- the field
+		// case fired the decay warning at 92% of the upload phase, 8 minutes before it
+		// finished (#742). Gating here (rather than only inside
+		// should_log_health_advisory()) also blocks the very first fire, not just
+		// re-logs of an advisory that tripped earlier while still actionable.
+		$still_actionable = $phase_progress_percent < $max_advisory_percent;
+
+		if ( $still_actionable && ( $degraded || $eta_exceeds_threshold ) && $this->should_log_health_advisory( $eta_seconds ) ) {
 			$message                                        = $this->build_health_advisory_message( $degraded, $eta_exceeds_threshold, $eta_seconds, $phase );
 			$this->status['health_advisory']                = $message;
 			$this->status['health_advisory_logged']         = true;
@@ -1426,9 +1492,16 @@ class StatusManager {
 				self::format_duration_seconds( $eta_seconds )
 			);
 		}
-		$parts[] = 'files' === $phase
-			? __( 'Review the resumption and performance settings (Settings > Performance & delivery > Auto-detect host capabilities) for a recommended configuration.', 'backupridge' )
-			: __( 'Review your network connection and remote storage provider status; the resumption and performance settings (Settings > Performance & delivery) affect archive building, not the upload transfer.', 'backupridge' );
+		if ( 'files' === $phase && ! empty( $this->status['part_size_at_floor'] ) ) {
+			// Auto-detect has already narrowed the part size as far as it goes (#742) --
+			// pointing the operator back at the setting that produced this run's
+			// configuration would not change the outcome.
+			$parts[] = __( 'The archive part size is already at the minimum this host\'s measured close speed allows, so Auto-detect host capabilities cannot reduce it further; the host\'s disk/CPU speed is what is limiting this run.', 'backupridge' );
+		} else {
+			$parts[] = 'files' === $phase
+				? __( 'Review the resumption and performance settings (Settings > Performance & delivery > Auto-detect host capabilities) for a recommended configuration.', 'backupridge' )
+				: __( 'Review your network connection and remote storage provider status; the resumption and performance settings (Settings > Performance & delivery) affect archive building, not the upload transfer.', 'backupridge' );
+		}
 
 		return __( 'Backup health warning: ', 'backupridge' ) . implode( ' ', $parts );
 	}
@@ -1501,6 +1574,8 @@ class StatusManager {
 			'last_sample_time'           => 0,
 			'last_sample_items_processed' => 0,
 			'last_sample_bytes_processed' => 0,
+			'last_sample_items_total'    => 0,
+			'part_size_at_floor'         => false,
 			'rolling_files_per_minute'   => 0.0,
 			'rolling_bytes_per_minute'   => 0.0,
 			'rolling_eta_seconds'        => null,

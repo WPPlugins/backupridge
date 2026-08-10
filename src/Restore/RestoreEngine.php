@@ -1678,10 +1678,15 @@ class RestoreEngine {
 				}
 				// Keep restore writes granular: ignore mysqldump transaction wrappers
 				// so large imports do not run as a single redo-heavy transaction.
-				if ( preg_match( '/^\s*SET\s+autocommit\s*=\s*0\s*;?\s*$/i', $sql ) ) {
+				// MariaDB's mysqldump emits per-table wrappers using the compound
+				// "SET @OLD_AUTOCOMMIT=@@AUTOCOMMIT, @@AUTOCOMMIT=0;" / "SET AUTOCOMMIT=@OLD_AUTOCOMMIT;"
+				// form rather than a bare "SET autocommit = 0;" -- match any statement that
+				// touches the AUTOCOMMIT session var so it can never be left disabled by a
+				// skipped COMMIT below, silently rolling back the last table imported (#811).
+				if ( preg_match( '/^\s*SET\s+(?:@\w+\s*=\s*@@\w+\s*,\s*)?@{0,2}AUTOCOMMIT\s*=/i', $sql ) ) {
 					continue;
 				}
-				if ( preg_match( '/^\s*START\s+TRANSACTION\s*;?\s*$/i', $sql ) ) {
+				if ( preg_match( '/^\s*START\s+TRANSACTION\b/i', $sql ) ) {
 					continue;
 				}
 				if ( preg_match( '/^\s*COMMIT\s*;?\s*$/i', $sql ) ) {

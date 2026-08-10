@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.34.1
+Stable tag: 1.34.2
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -277,6 +277,12 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.34.2 =
+**Bugfix release.**
+
+* Fix: Database restores on MariaDB hosts now commit the final imported table reliably; previously the last table in the dump could fail to persist even though the restore reported success.
+* Fix: Backup time-remaining estimates no longer turn far too pessimistic while files are still being scanned, the "throughput is decaying" advisory is no longer raised when a phase is nearly finished, and its suggested remedy now says when the upload part size is already at your host's measured floor.
 
 = 1.34.1 =
 **Bugfix release.**

@@ -381,6 +381,19 @@ class FileBackup {
 				$this->status->log_if_changed( $job_id, 'info', 'part_size_pinned', sprintf( 'Part size pinned at %d MB for this job (benchmark, #692): derived part-size objectives are bypassed.', $max_size_mb ) );
 			}
 
+			// Tell the health advisor whether auto-detect has already narrowed the part
+			// size as far as it goes (#742): when it has, "review Auto-detect host
+			// capabilities" is a misleading remedy for a slow/long-projected run, since
+			// there is nothing left for auto-detect to reduce.
+			$part_size_bound_by = $this->part_size_pinned
+				? null
+				: ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 );
+			$this->status->set_part_size_at_floor(
+				null !== $part_size_bound_by
+					&& in_array( $part_size_bound_by, [ 'safety_cap', 'throughput_objective_floor' ], true )
+					&& ArchiveOperationEstimator::is_part_size_at_floor( $max_size_bytes )
+			);
+
 			// Disclose the throughput objective's inputs whenever a measured per-part
 			// overhead is in play (#689), the same principle as #668's job-start
 			// disclosure: the operator can see *why* the effective part size differs
@@ -398,7 +411,7 @@ class FileBackup {
 				$effective_limits['archive_max_size_mb'] = [
 					'configured' => $max_size_mb,
 					'effective'  => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
-					'bound_by'   => ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
+					'bound_by'   => $part_size_bound_by ?? ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
 				];
 				$this->status->log(
 					$job_id,
@@ -2444,11 +2457,17 @@ class FileBackup {
 		$max_size_bytes = $recomputed;
 		$handler->set_max_size( $max_size_bytes );
 
+		$part_size_bound_by = ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 );
+		$this->status->set_part_size_at_floor(
+			in_array( $part_size_bound_by, [ 'safety_cap', 'throughput_objective_floor' ], true )
+				&& ArchiveOperationEstimator::is_part_size_at_floor( $max_size_bytes )
+		);
+
 		if ( $max_size_bytes < $max_size_mb * 1024 * 1024 ) {
 			$checkpoints['effective_limits']['archive_max_size_mb'] = [
 				'configured' => $max_size_mb,
 				'effective'  => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
-				'bound_by'   => ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
+				'bound_by'   => $part_size_bound_by,
 			];
 		}
 
