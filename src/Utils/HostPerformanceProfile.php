@@ -6,6 +6,13 @@
  * survival rate, and file archiving throughput -- persisted across jobs so the
  * plugin stops re-learning the same lessons on every backup (#520).
  *
+ * The execution-window half is two metrics, not one, and the distinction is the
+ * point (#726): the *kill window* is an upper bound fed only by observed kills and
+ * can only move down, while the *tolerated window* is a lower bound fed only by
+ * slices that ran near their full budget and handed off, and can only move up.
+ * Recording an observation against the wrong one is the bug #726 fixed, so each has
+ * a single producer method that enforces its direction.
+ *
  * Same architectural pattern as ArchiveOperationEstimator: WordPress options,
  * EMA-blended (60% existing / 40% new sample), autoload disabled. Unlike that
  * estimator, an unrecorded metric here returns null rather than falling back to a
@@ -41,6 +48,38 @@ class HostPerformanceProfile {
 	 * @var string
 	 */
 	private const KILL_WINDOW_UPDATED_OPTION_KEY = 'backupridge_host_kill_window_updated';
+
+	/**
+	 * Option key for the learned tolerated window (the longest slice this host has
+	 * been observed to run to completion and hand off from voluntarily), #726.
+	 *
+	 * Deliberately a separate metric from KILL_WINDOW_OPTION_KEY rather than another
+	 * producer feeding it: the two are opposite bounds. A kill says "not longer than
+	 * N"; a voluntary hand-off says "at least N". Blending them into one number --
+	 * which is what shipped between #520 and #726 -- and then consuming that number as
+	 * a ceiling let tolerance observations ratchet the slice budget down with no path
+	 * back up, because a voluntary hand-off's elapsed is bounded above by the budget
+	 * that produced it and so can never exceed the current slice.
+	 *
+	 * @var string
+	 */
+	private const TOLERATED_WINDOW_OPTION_KEY = 'backupridge_host_tolerated_window_seconds';
+
+	/**
+	 * Option key for the tolerated window's last-updated timestamp.
+	 *
+	 * @var string
+	 */
+	private const TOLERATED_WINDOW_UPDATED_OPTION_KEY = 'backupridge_host_tolerated_window_updated';
+
+	/**
+	 * Option key holding the identity of the most recent slice kill already counted
+	 * against the survival rate, so two detectors reporting the same kill count once
+	 * (#749). See record_slice_outcome()'s $kill_key parameter.
+	 *
+	 * @var string
+	 */
+	private const LAST_KILL_KEY_OPTION_KEY = 'backupridge_host_last_counted_kill_key';
 
 	/**
 	 * Option key for the learned slice survival rate (EMA of 1.0 = voluntary
@@ -164,35 +203,153 @@ class HostPerformanceProfile {
 	private const STALENESS_SECONDS = 45 * DAY_IN_SECONDS;
 
 	/**
-	 * Record an observed kill window sample.
+	 * Floor applied to a ceiling observation before it is blended in (#737).
 	 *
-	 * Fed from two sources (#520): a watchdog-detected kill (Scheduler::shrink_resume_interval_after_kill(),
-	 * which passes the newly shrunk -- and therefore more conservative -- interval),
-	 * and a voluntary, near-full-budget slice hand-off (ResumptionManager::adjust_interval(),
-	 * which passes the elapsed seconds as evidence the host tolerates at least that long).
+	 * Matches the floor HostCapabilityDetector::suggest_settings() already puts under
+	 * the slice budget, so an archive close that happened to start seconds into a
+	 * slice cannot pull the learned window down to a value no host could work with.
+	 * A host that genuinely kills below this is not one the plugin can back up either
+	 * way, so nothing real is lost by clamping.
 	 *
-	 * @since 1.0.0
+	 * @var float
+	 */
+	private const MIN_KILL_WINDOW_CEILING_SECONDS = 30.0;
+
+	/**
+	 * Above this, a ceiling observation is discarded rather than recorded (#737).
 	 *
-	 * @param float $seconds Observed seconds.
+	 * Two reasons, one principled and one defensive. A bound looser than the longest
+	 * slice the plugin will ever schedule (TaskManager clamps the resume interval to
+	 * 900s) constrains nothing, so recording it would only stamp the profile fresh
+	 * around a value carrying no information -- and on a host with no prior sample
+	 * that fresh stamp would then out-rank the probes in
+	 * HostCapabilityDetector::calculate_effective_window(), *widening* the window off
+	 * a kill. It also catches a slice position measured against an uninitialized
+	 * timer, which reads as an epoch-sized elapsed rather than a plausible one.
+	 *
+	 * @var float
+	 */
+	private const MAX_KILL_WINDOW_CEILING_SECONDS = 900.0;
+
+	/**
+	 * Above this, a tolerance observation is discarded rather than recorded (#726).
+	 *
+	 * Same bound as the ceiling producer's, for the mirror-image reason. TaskManager
+	 * clamps the resume interval to 900s, so a slice cannot legitimately run longer
+	 * than this; a larger reading means the slice timer, not the host. And because the
+	 * tolerated window is consumed as a *floor* under the effective execution window,
+	 * an inflated one would widen the slice budget past anything the plugin schedules
+	 * -- the one direction a floor must never be wrong in.
+	 *
+	 * @var float
+	 */
+	private const MAX_TOLERATED_WINDOW_SECONDS = 900.0;
+
+	/**
+	 * Record a slice the host was observed to *tolerate*: it ran for most of its
+	 * budget and still reached a voluntary hand-off (#726).
+	 *
+	 * The mirror image of record_kill_window_ceiling_sample(). This is a lower bound --
+	 * "this host allows at least $seconds" -- so it only ever moves the stored value
+	 * *up*. An observation at or below what is already stored carries no new lower
+	 * bound and is not blended in; between #520 and #726 it was, into the kill window
+	 * itself, which is what pinned capable hosts to whatever slice length they happened
+	 * to be running (a voluntary hand-off can never observe more than the budget it was
+	 * given, so the value could only ratchet down).
+	 *
+	 * Unlike the ceiling producer, a sub-floor observation still refreshes the
+	 * freshness stamp. The host handing off voluntarily is evidence *for* the stored
+	 * floor -- it is not killing us -- so a site backing up regularly should not have a
+	 * good window age out from under it. A host that has genuinely become stricter
+	 * announces itself through the ceiling producers, which outrank this everywhere it
+	 * is consumed.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param float $seconds Seconds the tolerated slice ran for before handing off.
 	 * @return void
 	 */
-	public static function record_kill_window_sample( float $seconds ): void {
-		if ( $seconds <= 0.0 ) {
+	public static function record_tolerated_window_sample( float $seconds ): void {
+		if ( $seconds <= 0.0 || $seconds > self::MAX_TOLERATED_WINDOW_SECONDS ) {
+			return;
+		}
+		$existing = self::read( self::TOLERATED_WINDOW_OPTION_KEY );
+		if ( null !== $existing && $seconds <= $existing ) {
+			\update_option( self::TOLERATED_WINDOW_UPDATED_OPTION_KEY, \time(), false );
+			return;
+		}
+		self::blend( self::TOLERATED_WINDOW_OPTION_KEY, self::TOLERATED_WINDOW_UPDATED_OPTION_KEY, $seconds );
+	}
+
+	/**
+	 * Record a kill-window sample from an unambiguous ceiling observation: the host
+	 * was seen to kill the process at (or after) this many seconds into a slice (#737).
+	 *
+	 * The learned window is consumed as a *cap* on the slice budget
+	 * (HostCapabilityDetector::calculate_effective_window() -> suggest_settings()), so
+	 * a producer that has proof the host kills must be able to tighten that cap. It
+	 * must equally never widen it: a kill says only "not longer than this", never
+	 * "this host would have tolerated more", so this method only ever moves the stored
+	 * value down. An observation at or above what is already stored is dropped rather
+	 * than blended, which is what keeps it a ceiling. Recovering a window that is pinned
+	 * too low is the other half of the split and belongs to
+	 * record_tolerated_window_sample() (#726).
+	 *
+	 * Blended rather than assigned, so one unlucky slice cannot slam the window down
+	 * in a single step; repeated kills converge on the observed bound. Observations
+	 * outside MIN/MAX_KILL_WINDOW_CEILING_SECONDS are clamped and dropped respectively.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param float $seconds Seconds into the killed slice at which the host was last known to be running us.
+	 * @return void
+	 */
+	public static function record_kill_window_ceiling_sample( float $seconds ): void {
+		if ( $seconds <= 0.0 || $seconds > self::MAX_KILL_WINDOW_CEILING_SECONDS ) {
+			return;
+		}
+		$seconds  = max( self::MIN_KILL_WINDOW_CEILING_SECONDS, $seconds );
+		$existing = self::read( self::KILL_WINDOW_OPTION_KEY );
+		if ( null !== $existing && $seconds >= $existing ) {
+			// Carries no new upper bound. Deliberately does not refresh the freshness
+			// stamp either: the stored value is what would be re-blessed, and this
+			// observation is evidence against it, not for it.
 			return;
 		}
 		self::blend( self::KILL_WINDOW_OPTION_KEY, self::KILL_WINDOW_UPDATED_OPTION_KEY, $seconds );
 	}
 
 	/**
-	 * Record whether a slice ended with a voluntary hand-off (survived) or was
-	 * rescued by the watchdog after an apparent kill (not survived).
+	 * Record whether a slice ended with a voluntary hand-off (survived) or was killed
+	 * by the host before it could hand off (not survived).
+	 *
+	 * Two independent detectors observe a kill: the watchdog notices a job whose slice
+	 * went quiet without scheduling a successor (Scheduler::shrink_resume_interval_after_kill()),
+	 * and the next slice notices an archive close that was still in flight when the
+	 * process stopped (FileBackup::consume_unfinished_close_marker()). Both can fire for
+	 * the *same* kill -- the watchdog is what restarts the job, and the restarted slice
+	 * is what finds the dangling close marker -- so counting both would push the blended
+	 * rate down twice for one event. Passing $kill_key makes the recording idempotent
+	 * per kill: whichever detector arrives first counts it, the second is a no-op. This
+	 * is why the survival half of the fix could not ride along with #737's kill-window
+	 * half, where two observations of one kill converge harmlessly (#749).
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param bool $survived True for a scheduled/voluntary hand-off, false for a watchdog rescue.
+	 * @param bool   $survived True for a scheduled/voluntary hand-off, false for a host kill.
+	 * @param string $kill_key Optional. Identity of the kill being reported, stable across
+	 *                         detectors ("<job id>:<unscheduled restart count>"). Empty
+	 *                         (the default, and the only sensible value for $survived=true)
+	 *                         records unconditionally.
 	 * @return void
 	 */
-	public static function record_slice_outcome( bool $survived ): void {
+	public static function record_slice_outcome( bool $survived, string $kill_key = '' ): void {
+		if ( ! $survived && '' !== $kill_key ) {
+			if ( \get_option( self::LAST_KILL_KEY_OPTION_KEY, '' ) === $kill_key ) {
+				return;
+			}
+			\update_option( self::LAST_KILL_KEY_OPTION_KEY, $kill_key, false );
+		}
 		self::blend( self::SURVIVAL_RATE_OPTION_KEY, self::SURVIVAL_RATE_UPDATED_OPTION_KEY, $survived ? 1.0 : 0.0 );
 	}
 
@@ -291,6 +448,36 @@ class HostPerformanceProfile {
 	}
 
 	/**
+	 * Get the learned tolerated window in seconds, regardless of staleness (#726).
+	 *
+	 * @since 1.34.0
+	 * @return float|null Seconds, or null if never recorded.
+	 */
+	public static function get_tolerated_window_seconds(): ?float {
+		return self::read( self::TOLERATED_WINDOW_OPTION_KEY );
+	}
+
+	/**
+	 * Get the learned tolerated window in seconds, only when the measurement is fresh.
+	 *
+	 * The floor counterpart to get_fresh_kill_window_seconds(), and consumed the same
+	 * way: a fresh value raises what the caller would otherwise have used, a stale or
+	 * absent one means "defer to your own fallback" (#726). Never overrides a fresh
+	 * kill window -- an observed kill outranks an observed tolerance everywhere both
+	 * are read, since only one of the two can cost the site a slice.
+	 *
+	 * @since 1.34.0
+	 * @return int|null Whole seconds, or null when absent/stale.
+	 */
+	public static function get_fresh_tolerated_window_seconds(): ?int {
+		$value = self::get_tolerated_window_seconds();
+		if ( null === $value || ! self::is_fresh( self::TOLERATED_WINDOW_UPDATED_OPTION_KEY ) ) {
+			return null;
+		}
+		return (int) round( $value );
+	}
+
+	/**
 	 * Get the learned slice survival rate (0.0-1.0).
 	 *
 	 * @since 1.0.0
@@ -375,6 +562,9 @@ class HostPerformanceProfile {
 			'kill_window_seconds'                   => self::get_kill_window_seconds(),
 			'kill_window_fresh'                     => self::is_fresh( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
 			'kill_window_updated'                    => self::updated_at_iso( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
+			'tolerated_window_seconds'               => self::get_tolerated_window_seconds(),
+			'tolerated_window_fresh'                 => self::is_fresh( self::TOLERATED_WINDOW_UPDATED_OPTION_KEY ),
+			'tolerated_window_updated'               => self::updated_at_iso( self::TOLERATED_WINDOW_UPDATED_OPTION_KEY ),
 			'slice_survival_rate'                    => self::get_slice_survival_rate(),
 			'slice_survival_rate_updated'            => self::updated_at_iso( self::SURVIVAL_RATE_UPDATED_OPTION_KEY ),
 			'files_per_minute'                       => self::get_files_per_minute(),

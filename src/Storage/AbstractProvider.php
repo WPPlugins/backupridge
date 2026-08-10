@@ -30,6 +30,36 @@ abstract class AbstractProvider {
 	protected array $config;
 
 	/**
+	 * Detail behind the most recent multipart-upload failure, for diagnostics.
+	 *
+	 * Multipart completion (and initiation/part-upload) methods return bool per
+	 * {@see \BackupRidge\Contracts\MultipartUploadInterface}, which loses the HTTP status/body or
+	 * WP_Error that explains *why*. A failed R2 CompleteMultipartUpload logged only the archive
+	 * part's filename, with no way to tell a transient network blip from a rejected part list
+	 * apart -- exactly the gap #598 could not get past (#598).
+	 *
+	 * @since 1.34.0
+	 * @var string
+	 */
+	protected string $last_multipart_error = '';
+
+	/**
+	 * Get the detail behind the most recent multipart-upload failure.
+	 *
+	 * Empty string when the provider does not capture this (most providers' completion step
+	 * has no HTTP response to report -- see {@see \BackupRidge\Storage\Providers\GDriveProvider}
+	 * and {@see \BackupRidge\Storage\Providers\OneDriveProvider}) or when the last attempt
+	 * succeeded.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return string Error detail, or '' if none captured.
+	 */
+	public function get_last_multipart_error(): string {
+		return $this->last_multipart_error;
+	}
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.0.0

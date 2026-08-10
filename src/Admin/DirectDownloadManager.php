@@ -350,7 +350,7 @@ class DirectDownloadManager {
 		// directly by the web server (symlink method), which PHP response headers cannot reach.
 		$htaccess = "Options -Indexes\n"
 			. "<IfModule mod_headers.c>\n"
-			. "  <FilesMatch \"\\.(zip|tar|tgz|gz)$\">\n"
+			. "  <FilesMatch \"\\.zip$\">\n"
 			. "    Header set Content-Disposition \"attachment\"\n"
 			. "    Header set Referrer-Policy \"no-referrer\"\n"
 			. "    Header set X-Robots-Tag \"noindex, nofollow\"\n"

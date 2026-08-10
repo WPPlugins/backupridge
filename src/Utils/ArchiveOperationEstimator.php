@@ -100,6 +100,44 @@ class ArchiveOperationEstimator {
 	private const MIN_PART_CAP_BYTES = 25 * 1024 * 1024;
 
 	/**
+	 * Minimum estimated close cost (seconds), for a part sized at the user's
+	 * configured max, below which the throughput objective is not allowed to
+	 * undercut that configured max (#714).
+	 *
+	 * Throughput_target_bytes() is deliberately eager to shrink parts under the
+	 * no-fixed-cost interim model (#664) and floors at MIN_PART_CAP_BYTES whenever
+	 * per-part overhead is unmeasured, regardless of how small the true optimum
+	 * is. On a fast host that floor can sit well below a user's explicit max
+	 * (e.g. 50 MB) even though closing a *max-sized* part there is cheap -- a
+	 * fraction of a second -- so honouring the smaller derived target buys an
+	 * imperceptible amount of wall time while still fragmenting the backup,
+	 * contradicting the user's stated intent and adding an extra object to
+	 * manage/verify. This gate asks the cheaper, more direct question than
+	 * modelling total job savings: is closing a part at the user's own max
+	 * itself expensive enough to be worth optimising away? Chosen well below the
+	 * tens-of-seconds closes the #663 slow-host field case pays (where the
+	 * override must keep applying) and above the sub-second closes a fast host
+	 * with a modest configured max sees (where it must not).
+	 *
+	 * @var float
+	 */
+	private const MATERIALITY_MIN_CLOSE_SECONDS = 3.0;
+
+	/**
+	 * The set of part_size_bound_by() reason codes that mean measured evidence (as
+	 * opposed to the user's own configured value, 'configured') actually narrowed
+	 * the effective part-size cap (#715).
+	 *
+	 * Exists so consumers of effective_limits.archive_max_size_mb.bound_by (e.g.
+	 * SettingsDriftAdvisor's job-specific drift check, #664/#668) can recognise any
+	 * evidence-backed narrowing without hardcoding which of the three specific
+	 * reason codes part_size_bound_by() currently distinguishes.
+	 *
+	 * @var string[]
+	 */
+	public const PART_SIZE_MEASURED_BOUND_REASONS = [ 'safety_cap', 'throughput_objective', 'throughput_objective_floor' ];
+
+	/**
 	 * Option key for the per-part upload time regression (#689): running least-squares
 	 * sums for fitting per-part upload wall time W against part size S (in MB), whose
 	 * intercept is the per-part *fixed* overhead c_p — multipart init/finalize,
@@ -369,9 +407,18 @@ class ArchiveOperationEstimator {
 	 *
 	 * Unlike compute_safety_cap_bytes(), the result here is allowed to sit below
 	 * $user_max_bytes: a user's configured max is honoured only when it is already
-	 * tighter than what measured throughput recommends. Callers must not persist
-	 * this value back into settings — it is an effective override, not a new
-	 * default; disclose it instead (#668).
+	 * tighter than what measured throughput recommends, *and* undercutting it
+	 * would save a material amount of close time — see the materiality gate below
+	 * (#714). Callers must not persist this value back into settings — it is an
+	 * effective override, not a new default; disclose it instead (#668).
+	 *
+	 * Materiality gate (#714): the derived target is only allowed to undercut
+	 * $user_max_bytes when closing a part sized at $user_max_bytes would itself
+	 * cost more than MATERIALITY_MIN_CLOSE_SECONDS on this host's measured
+	 * throughput. Below that, the "optimisation" fragments the backup for a
+	 * saving too small to matter — see MATERIALITY_MIN_CLOSE_SECONDS. This never
+	 * loosens the objective beyond what it already targets, only suppresses
+	 * undercutting the user's own setting when doing so would not pay for itself.
 	 *
 	 * @since 1.0.0
 	 *
@@ -387,13 +434,43 @@ class ArchiveOperationEstimator {
 			return $user_max_bytes;
 		}
 
-		$cap_bytes = min( $safety_cap, self::throughput_target_bytes() );
+		$throughput_target = self::materiality_gated_throughput_target_bytes( $user_max_bytes );
+		$cap_bytes         = min( $safety_cap, $throughput_target );
 
 		if ( $user_max_bytes <= 0 ) {
 			return $cap_bytes;
 		}
 
 		return min( $user_max_bytes, $cap_bytes );
+	}
+
+	/**
+	 * Throughput_target_bytes(), gated by the #714 materiality check: when the raw
+	 * target would undercut $user_max_bytes but closing a part at $user_max_bytes
+	 * itself costs no more than MATERIALITY_MIN_CLOSE_SECONDS, the user's own max is
+	 * returned instead so the override is not applied for an immaterial saving.
+	 *
+	 * Shared by compute_max_part_bytes() and part_size_bound_by() so the two can
+	 * never disagree about whether the materiality gate suppressed the override for
+	 * a given set of inputs (#714/#715).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $user_max_bytes User-configured max part size in bytes; 0 means no
+	 *                            size-based ceiling requested.
+	 * @return int The (possibly gated) throughput target in bytes.
+	 */
+	private static function materiality_gated_throughput_target_bytes( int $user_max_bytes ): int {
+		$throughput_target = self::throughput_target_bytes();
+
+		if ( $user_max_bytes > 0 && $throughput_target < $user_max_bytes ) {
+			$user_max_close_seconds = self::estimate_seconds( $user_max_bytes, self::get_close_seconds_per_mb() );
+			if ( $user_max_close_seconds <= self::MATERIALITY_MIN_CLOSE_SECONDS ) {
+				return $user_max_bytes;
+			}
+		}
+
+		return $throughput_target;
 	}
 
 	/**
@@ -414,21 +491,126 @@ class ArchiveOperationEstimator {
 	 * @return int Throughput-optimal part size in bytes, or PHP_INT_MAX if unmeasured.
 	 */
 	public static function throughput_target_bytes(): int {
+		return self::compute_throughput_optimum()['bytes'];
+	}
+
+	/**
+	 * Whether throughput_target_bytes()'s current result is the MIN_PART_CAP_BYTES
+	 * floor rather than a genuinely derived P* (#715).
+	 *
+	 * True both when no trusted per-part overhead exists yet (the #664 interim
+	 * floor: unmeasured c_p keeps "smaller is always better") and when a real P* is
+	 * derived but computes below the floor on a slow host (#689). False when close
+	 * throughput has never been measured at all -- that case has no opinion
+	 * (PHP_INT_MAX), which is not the same claim as "the objective is floored".
+	 *
+	 * Exists so callers disclosing the objective (FileBackup's part-size objective
+	 * log line, #689/#715) can say "floored at X MB" instead of misrepresenting the
+	 * floor constant as a derived optimum.
+	 *
+	 * @since 1.0.0
+	 * @return bool True when the current throughput target is the floor value.
+	 */
+	public static function throughput_target_is_floored(): bool {
+		return self::compute_throughput_optimum()['floored'];
+	}
+
+	/**
+	 * The raw (pre-floor) P* computed from the model in compute_max_part_bytes(),
+	 * or null when no such value could be computed at all -- either because close
+	 * throughput has never been measured, or because a required input (per-part
+	 * overhead, flush increment) is itself unmeasured, so the formula never ran
+	 * (#715).
+	 *
+	 * Exists purely for disclosure (the part-size objective log line): when
+	 * throughput_target_is_floored() is true and this is non-null, the operator can
+	 * be shown both the genuine derived value and the floor it was clamped to,
+	 * instead of the floor alone.
+	 *
+	 * @since 1.0.0
+	 * @return int|null Raw derived optimum in bytes, or null when unavailable.
+	 */
+	public static function throughput_target_raw_bytes(): ?int {
+		return self::compute_throughput_optimum()['raw_bytes'];
+	}
+
+	/**
+	 * Shared derivation behind throughput_target_bytes(), throughput_target_is_floored()
+	 * and throughput_target_raw_bytes() (#715), so none of the three can ever
+	 * disagree about whether a given result is a genuine derived optimum or the
+	 * floor constant.
+	 *
+	 * @return array{bytes: int, floored: bool, raw_bytes: int|null} The (possibly
+	 *                floor-clamped) target in bytes; whether it is the
+	 *                MIN_PART_CAP_BYTES floor; and the raw pre-floor value, or null
+	 *                when the formula could not run at all.
+	 */
+	private static function compute_throughput_optimum(): array {
 		if ( ! self::has_measured_close_throughput() ) {
-			return PHP_INT_MAX;
+			return [
+				'bytes'     => PHP_INT_MAX,
+				'floored'   => false,
+				'raw_bytes' => null,
+			];
 		}
 
 		$part_overhead   = self::get_part_fixed_overhead_seconds();
 		$increment_bytes = self::get_average_flush_increment_bytes();
 		$seconds_per_mb  = self::get_close_seconds_per_mb();
 		if ( $part_overhead <= 0.0 || $increment_bytes <= 0 || $seconds_per_mb <= 0.0 ) {
-			return self::MIN_PART_CAP_BYTES;
+			return [
+				'bytes'     => self::MIN_PART_CAP_BYTES,
+				'floored'   => true,
+				'raw_bytes' => null,
+			];
 		}
 
 		$seconds_per_byte = $seconds_per_mb / ( 1024 * 1024 );
 		$optimum_bytes    = (int) sqrt( ( 2.0 * $increment_bytes * $part_overhead ) / $seconds_per_byte );
 
-		return max( self::MIN_PART_CAP_BYTES, $optimum_bytes );
+		return [
+			'bytes'     => max( self::MIN_PART_CAP_BYTES, $optimum_bytes ),
+			'floored'   => $optimum_bytes < self::MIN_PART_CAP_BYTES,
+			'raw_bytes' => $optimum_bytes,
+		];
+	}
+
+	/**
+	 * Which constraint actually bound the effective part-size ceiling that
+	 * compute_max_part_bytes() would return for the same inputs (#715).
+	 *
+	 * Mirrors compute_max_part_bytes()'s own min()-of-three selection without
+	 * changing it, purely so callers can disclose *why* a narrowing happened
+	 * instead of hardcoding a single reason code regardless of which of the three
+	 * ceilings (user's configured max, the safety cap, or the throughput
+	 * objective) actually won.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $slice_budget_seconds Current slice's time budget in seconds.
+	 * @param int   $user_max_bytes       User-configured max part size in bytes; 0 means no
+	 *                                    size-based ceiling requested.
+	 * @return string One of 'configured', 'safety_cap', 'throughput_objective',
+	 *                'throughput_objective_floor'.
+	 */
+	public static function part_size_bound_by( float $slice_budget_seconds, int $user_max_bytes ): string {
+		$safety_cap = self::compute_safety_cap_bytes( $slice_budget_seconds );
+		if ( $safety_cap <= 0 ) {
+			return 'configured';
+		}
+
+		$throughput_target = self::materiality_gated_throughput_target_bytes( $user_max_bytes );
+		$derived_cap       = min( $safety_cap, $throughput_target );
+
+		if ( $user_max_bytes > 0 && $user_max_bytes <= $derived_cap ) {
+			return 'configured';
+		}
+
+		if ( $safety_cap <= $throughput_target ) {
+			return 'safety_cap';
+		}
+
+		return self::throughput_target_is_floored() ? 'throughput_objective_floor' : 'throughput_objective';
 	}
 
 	/**

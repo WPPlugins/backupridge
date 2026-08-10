@@ -1,19 +1,47 @@
 === BackupRidge ===
 
 Contributors: stavatech
-Tags: backup, restore, migration, remote storage, scheduled backup
+Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.33.0
+Stable tag: 1.34.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Reliable WordPress backup plugin with resumable backups, remote storage, restore from local, remote, or uploaded backup, and site migration.
+Backups that finish — even on slow shared hosting. Resumable WordPress backup, restore, and migration to S3, R2, FTP, SFTP, and more.
 
 == Description ==
 
-BackupRidge is a WordPress backup plugin designed for reliability on every host. Full-site backups pause and resume across requests, so they complete even on shared hosting with strict time limits. Back up to local storage or remote providers, restore from any source, migrate another WordPress site into this one, and monitor everything from a clean admin dashboard.
+**BackupRidge is the WordPress backup plugin engineered to finish — even on cheap shared hosting.** Most backup plugins assume a fast server, then quietly die when a 30-second PHP limit or a missed WP-Cron event cuts them off. BackupRidge saves a checkpoint at every step and resumes across requests, a watchdog revives stalled jobs, and pacing adapts to your host's measured speed — so a full-site backup completes on hosting where other plugins give up.
+
+Back up your database and files on a schedule, send the archives off-site, restore the whole site or only the pieces you need, and migrate a site to a new domain or host — from a dashboard that reports what actually happened, per destination, with real logs.
+
+= Back up to storage you control =
+
+Every backup can upload to one or more destinations:
+
+* **Amazon S3 backup** — including any S3-compatible service
+* **Cloudflare R2 backup**
+* **FTP backup** and **SFTP backup** to your own server
+* **Local backup** on the web server, protected from direct web access
+* **Google Drive backup**, **Dropbox backup**, **OneDrive backup**, and **Backblaze B2 backup** with [BackupRidge Advanced](https://backupridge.com/pricing)
+
+Your archives live in accounts *you* own. There is no vendor cloud in the middle, and nothing about restore depends on our servers.
+
+= Built for hosts that kill long requests =
+
+* **Resumable everything** — database export, file archiving, and uploads all checkpoint and continue across requests, so strict execution limits pause a backup instead of killing it.
+* **Backup watchdog** — a cron-based watchdog detects stalled jobs (missed cron, loopback failures, hard process kills) and resumes them automatically.
+* **Host-aware tuning** — the plugin measures your server's real disk and upload throughput and sizes its work slices, archive parts, and pacing to match.
+* **Backup intensity control** — pace backup I/O so a running backup doesn't slow down your live visitors.
+* **Split archives** — large sites are split into right-sized numbered parts that upload reliably and download individually.
+
+= Honest by design =
+
+* **Restore is not a paywall.** Restore, including component selection and migration receive, ships in this plugin at no cost — and archives are self-describing, so they restore on a brand-new install too.
+* **Per-destination truth.** If a backup reaches two destinations and fails a third, the job says exactly that — no false green checkmarks.
+* **Real logs.** Every job writes a readable log you can view and download, plus a one-click diagnostics bundle for support.
 
 = Standard Features =
 
@@ -24,7 +52,8 @@ BackupRidge is a WordPress backup plugin designed for reliability on every host.
 * **Remote storage** — Add multiple destinations and upload completed backups to Amazon S3, Cloudflare R2, FTP, or SFTP.
 * **Scheduled backups** — Run backups automatically on a daily, weekly, or custom schedule via WP-Cron, with a REST endpoint available for triggering from an external system cron.
 * **Restore** — Restore from a local backup, remote storage, or an uploaded archive, with component-level selection (database, themes, plugins, uploads, core) so you only restore what you need.
-* **Site migration (receive)** — Migrate another WordPress site into this one by uploading a BackupRidge migration archive from the Migrate admin page.
+* **Site migration (receive)** — Bring another WordPress site into this one: upload its backup archive via Import Backup on the Dashboard (split/multi-part archives supported) and restore it — old domain URLs are replaced with this site's URL automatically. The Migrate admin page handles live site-to-site transfer (receiving a push sent from BackupRidge Advanced, plus history).
+* **WP-CLI discover/import** — `wp backupridge discover` scans for archives already placed under `wp-content/uploads/backupridge/backups/` (e.g. copied over via `scp`) and registers them in Backup History; `wp backupridge import <path>` does the same for a single archive file anywhere on disk. Both are the scriptable equivalent of the Dashboard's "Discover local backups" / "Import Backup" buttons — useful for disaster-recovery runbooks that rebuild a site entirely from the command line.
 * **Dashboard** — View backup status, history, progress, and logs. Start, stop, continue, or retry backups from the admin UI.
 * **Backup watchdog** — A cron-based watchdog recovers backups that stall due to missed cron events or loopback failures.
 * **Custom backup filenames** — Choose a filename prefix (BackupRidge, site URL, or site name) with automatic date/time stamping.
@@ -37,7 +66,7 @@ BackupRidge is a WordPress backup plugin designed for reliability on every host.
 
 * **More cloud providers + OAuth** — Connect Google Drive, Dropbox, OneDrive, and Backblaze B2 with easy OAuth sign-in—no manual API keys required.
 * **Incremental backups** — Only back up files that changed since the last run, reducing time and storage.
-* **Archive encryption** — AES-256-GCM authenticated encryption for backup archives before upload (legacy AES-256-CBC archives are still decryptable for restore).
+* **Archive encryption** — AES-256-GCM authenticated encryption for backup archives before upload (legacy AES-256-CBC archives are still decryptable for restore). The encryption key can be downloaded from Settings → Encryption and imported on another site — save a copy before you need it, since the key lives only on this site and encrypted backups cannot be recovered without it.
 * **Advanced scheduling** — Multiple independent schedules with time-of-day, day-of-week, 5-field cron expression support, and per-schedule settings overrides.
 * **Backup verification** — SHA-256 integrity checks on every archive part after backup completes.
 * **System cron integration** — Managed system cron setup and WP-CLI commands for triggering and automating backups, instead of relying on WP-Cron.
@@ -49,7 +78,7 @@ PHP 8.0 or higher, WordPress 6.7 or higher. The backup directory (default `wp-co
 
 == Installation ==
 
-1. Upload the plugin zip via Plugins → Add New → Upload, or install from the WordPress plugin directory.
+1. Upload the plugin zip via Plugins → Add New → Upload, or install it from the WordPress plugin directory.
 2. Activate the plugin through the Plugins screen.
 3. Go to BackupRidge in the admin menu to configure settings, storage, and schedules.
 4. Use the Dashboard to start a manual backup or view history and logs.
@@ -58,17 +87,37 @@ For first-time setup, ensure the backup directory (Settings → Backup directory
 
 == Frequently Asked Questions ==
 
+= My host has a 30-second PHP limit. Will backups actually complete? =
+
+Yes — this is the problem BackupRidge was built around. A backup runs as a series of short slices: each slice saves a checkpoint before the host's time limit hits, then a WP-Cron event (or a loopback self-call, or even the dashboard status poll) continues from that checkpoint. A watchdog catches jobs that stall because cron never fired. Large sites on slow shared hosting take longer, but they finish.
+
+= Does restoring cost anything, or is it locked behind a license? =
+
+Restore ships in this plugin at no cost, with no nags in the middle of it: full-site restore, component selection (database, themes, plugins, uploads, core), restore from remote storage, and restore of uploaded archives are all included. Each archive embeds a self-describing manifest, so it can be restored on a fresh WordPress install — you are never locked out of your own backups.
+
 = Where are backups stored? =
 
-By default, backups are stored in `wp-content/uploads/backupridge/backups`. In Settings, you can optionally set a subfolder under `wp-content/uploads/backupridge/` (for example `staging/site-a`), but absolute custom paths are not allowed. You can also configure remote storage (S3, R2, FTP, SFTP, and more with Advanced) to upload completed backups off-site.
+By default, backups are stored in `wp-content/uploads/backupridge/backups`. In Settings, you can optionally set a subfolder under `wp-content/uploads/backupridge/` (for example `staging/site-a`), but absolute custom paths are not allowed. You can also configure remote storage — Amazon S3, Cloudflare R2, FTP, SFTP, and more with BackupRidge Advanced — to upload completed backups off-site. Archives always land in storage accounts you own.
+
+= Can I back up to Google Drive, Dropbox, or OneDrive? =
+
+Yes, with [BackupRidge Advanced](https://backupridge.com/pricing), which adds Google Drive backup, Dropbox backup, OneDrive backup, and Backblaze B2 backup with OAuth sign-in. The base plugin includes Amazon S3, Cloudflare R2 (and any S3-compatible service), FTP, SFTP, and local storage.
 
 = Can I resume a backup if it stops? =
 
 Yes. BackupRidge saves progress at regular checkpoints and can resume from the last one. If a backup stalls, click "Continue" on the Dashboard to pick up where it left off. A built-in watchdog also detects stalled backups and re-schedules them automatically.
 
+= Will a backup slow down my site while it runs? =
+
+You can decide. The backup intensity setting (Unrestricted / Light / Moderate / Aggressive) paces file and upload batches so a running backup yields disk and CPU to live visitors. Auto-detect measures your host's disk throughput and recommends a preset; slower hosts get gentler pacing automatically.
+
 = What happens if WP-Cron is unreliable on my host? =
 
 BackupRidge has several fallback mechanisms: a loopback self-call, a cron trigger REST endpoint for system cron, and the ability to run a backup segment during the dashboard status poll. Even on hosts where WP-Cron is disabled or unreliable, backups can make progress whenever someone visits the admin.
+
+= How large a site can BackupRidge handle? =
+
+There is no built-in size limit. Large sites are split into numbered archive parts sized to what your host and storage destination can reliably handle, and every phase — database export, archiving, upload — is resumable, so total runtime is not bounded by any single request. Multi-gigabyte sites complete on slow shared hosts; the work is spread across as many slices as the host needs.
 
 = Can I restore specific parts of a backup? =
 
@@ -76,7 +125,19 @@ Yes. The restore dialog lets you choose which components to restore: database, t
 
 = Can I migrate a site to this one? =
 
-Yes. From the Migrate admin page, upload a BackupRidge migration archive exported from another site and BackupRidge assembles and restores it here. This receiving side is Standard. Pushing a migration directly from one BackupRidge install to another (including staging clones) is a Advanced feature.
+Yes, at no cost. Upload the backup archive exported from the other site via Import Backup on the Dashboard, then restore it — split (multi-part) archives are supported, and old domain URLs are replaced with this site's URL automatically during restore. The Migrate admin page is for live site-to-site transfer: it can receive a push from another BackupRidge install, and BackupRidge Advanced adds pushing a migration directly to another site (including staging clones).
+
+= How do I restore to a new server after the old one is gone? =
+
+Install WordPress and BackupRidge on the new host, then get the backup archive onto it: upload it via Import Backup on the Dashboard, drop the files into `wp-content/uploads/backupridge/backups/` over FTP/SFTP and use Discover local backups, or — if the old site uploaded to remote storage — configure that same destination under Storage and use Find backups in this storage to locate and download it. Restore it from Backup History like any other backup; domain URLs are replaced automatically if you're moving to a new domain. A full step-by-step walkthrough ships with the plugin in `docs/RESTORE_TO_NEW_SITE.md`.
+
+= I'm switching from BackWPup — what do I need to know? =
+
+Scheduled backups, restore, and uploading each backup to several destinations at once are all included in the Standard version. S3, R2, FTP, SFTP, and local storage need no upgrade; Google Drive, Dropbox, and OneDrive require Advanced — the same split BackWPup applies in its paid plans. Keep the backup archives made by your old plugin until BackupRidge has completed a few scheduled runs and you have verified a restore. Releases are incremental and changelog-driven: every version ships with a full changelog entry (see below), and settings are migrated automatically on update.
+
+= I'm switching from All-in-One WP Migration — is there a size limit? =
+
+No. BackupRidge has no size caps on backups, imports, or restores in any version. Large sites are handled by splitting archives into numbered parts and resuming from checkpoints, not by limiting how much data you can move. Backups are standard ZIP archives that any unzip tool can open — there is no proprietary format. Existing `.wpress` archives can't be imported, though: start with a fresh BackupRidge backup of your site instead.
 
 = How does archive splitting work? =
 
@@ -98,6 +159,14 @@ If uploads fail above a certain chunk size (for example above 8 MB), increase PH
 
 Then set **Settings → Upload → Upload chunk size** to a value below those limits (8 MB in this example). Keep `post_max_size` higher than `upload_max_filesize`.
 
+= What is the difference between this plugin and BackupRidge Advanced? =
+
+This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Advanced](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, and push migration/staging.
+
+= What happens to my backups if BackupRidge disappears? =
+
+You keep everything. Backup archives are standard ZIP files containing your files and a plain SQL export, stored in your own hosting account and your own storage accounts — there is no BackupRidge cloud. Restore runs entirely on your server and never calls our infrastructure. The plugin is GPL-licensed, so the software itself remains yours to run.
+
 = What WordPress and PHP versions are supported? =
 
 WordPress 6.7 or higher and PHP 8.0 or higher. The plugin is tested on WordPress 6.8, 6.9, and 7.0 with PHP 8.0 through 8.3.
@@ -112,9 +181,9 @@ Deleting BackupRidge from Plugins → Installed Plugins removes its settings, sc
 
 == Support ==
 
-**Standard users:** please use the [WordPress support forum](https://WordPress/support/plugin/backupridge/) for questions, bug reports, and feature requests.
+**Without a license:** please open a thread in BackupRidge's support forum — the Support tab on this plugin's directory page. We read every thread.
 
-**Advanced users** get a priority support channel: use the **Support** link in the plugin footer (Dashboard, Settings, Log Viewer, etc.) or go directly to [backupridge.com/contact](https://backupridge.com/contact). When your license is active, the in-plugin link automatically carries your license key and plan so your ticket is prioritised at intake.
+**Advanced license holders** get a priority support channel: use the **Support** link in the plugin footer (Dashboard, Settings, Log Viewer, etc.) or go directly to [backupridge.com/contact](https://backupridge.com/contact). When your license is active, the in-plugin link automatically carries your license key and plan so your ticket is prioritised at intake.
 
 Whichever channel you use, attaching diagnostics up front avoids back-and-forth over "what PHP version / what host / is cron working?":
 
@@ -123,12 +192,12 @@ Whichever channel you use, attaching diagnostics up front avoids back-and-forth 
 
 == Screenshots ==
 
-1. Dashboard — backup status, history, and quick actions.
-2. Backup in progress — real-time progress with phase timeline and ETA.
-3. Settings — backup scope, schedule, performance, and reliability options.
-4. Remote Storage — add and manage storage providers.
-5. Restore — select components and confirm before restoring.
-6. Log Viewer — browse and download per-job log files.
+1. Dashboard — backup status, history, and one-click start, stop, continue, and retry.
+2. Backup in progress — live phase timeline, per-destination upload progress, and an honest ETA.
+3. Settings — backup scope, schedules, and the performance and reliability tuning that adapts to your host.
+4. Remote Storage — add S3, R2, FTP, SFTP and more destinations, each with a connection test.
+5. Restore — choose exactly which components to restore before anything is touched.
+6. Log Viewer — the full per-job log, readable and downloadable, plus the one-click Support Bundle.
 
 == External services ==
 
@@ -208,6 +277,22 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.34.0 =
+**Pre-update snapshots with one-click rollback, cross-site adopt/restore, encryption key export, and a ZIP-only archive format.**
+
+* Feature: Pre-update snapshots -- before a plugin, theme, or core update runs (including unattended WP-Cron auto-updates), the plugin takes an automatic snapshot; a new Restore Points widget lets you roll back to it in one click.
+* Feature: (Advanced) Export and back up the archive-encryption key on its own, so encrypted archives stay restorable even after a fresh WordPress install.
+* Feature: New `wp backupridge discover`/`import` WP-CLI commands register existing archive files already on disk as restorable jobs.
+* Feature: The adopt flow now recognizes and can restore backups authored by another site or domain -- a rebuilt site, a host move, or a custom filename prefix.
+* Feature: Onboarding wizard adds a dedicated "I'm restoring or moving an existing site" branch alongside the fresh-setup path.
+* Changed: Backup archives are now ZIP-only; tar.gz support has been removed following its part-convergence and resumption issues.
+* Changed: Restore and migration now correct the site URL immediately after the database import, before the full search-and-replace sweep runs.
+* Changed: Imported and adopted jobs now persist their full backup manifest for accurate URL and table-prefix detection during restore.
+* Fix: A backup that finished archiving could be incorrectly marked failed over entries that were re-archived but not actually a problem.
+* Fix: Skipped-file counts are now reported correctly across a backup that resumes more than once.
+* Fix: R2/S3 multipart upload completion failures now surface the storage provider's actual error in the job log instead of a generic message.
+* Fix: The onboarding wizard now reliably resumes instead of restarting.
 
 = 1.33.0 =
 **Faster backups and restores from measured host performance, parallel destination uploads, and a broad set of reliability and accuracy fixes.**

@@ -203,6 +203,7 @@
     this.bindBeforeUnloadWarning();
     this.initSettingsSearch();
     this.initWebhookToggle();
+    this.initEncryptionKeyImport();
     this.initSettingsKeyboardSave();
   };
 
@@ -312,6 +313,47 @@
     var self = this;
     toggle.addEventListener('change', function() {
       self.syncWebhookToggle();
+    });
+  };
+
+  /**
+   * Encryption key import (#775): reveal the paste-key row, and send it to
+   * backupridge_import_encryption_key on submit.
+   */
+  backupridgeAdmin.Settings.initEncryptionKeyImport = function() {
+    var showBtn = document.getElementById('backupridge-show-import-encryption-key-btn');
+    var row = document.getElementById('backupridge-import-encryption-key-row');
+    if (showBtn && row && showBtn.getAttribute('data-bound') !== '1') {
+      showBtn.setAttribute('data-bound', '1');
+      showBtn.addEventListener('click', function() {
+        row.style.display = row.style.display === 'none' ? '' : 'none';
+      });
+    }
+
+    var importBtn = document.getElementById('backupridge-import-encryption-key-btn');
+    var input = document.getElementById('backupridge-import-encryption-key-input');
+    var statusEl = document.getElementById('backupridge-import-encryption-key-status');
+    if (!importBtn || !input || importBtn.getAttribute('data-bound') === '1') {
+      return;
+    }
+    importBtn.setAttribute('data-bound', '1');
+    importBtn.addEventListener('click', function() {
+      var key = input.value.trim();
+      if (!key) {
+        return;
+      }
+      importBtn.disabled = true;
+      if (statusEl) statusEl.textContent = '';
+      backupridgeAdmin.Core.ajax('backupridge_import_encryption_key', { key: key }, function(response) {
+        importBtn.disabled = false;
+        var message = response && response.data && response.data.message
+          ? response.data.message
+          : (response && response.success ? 'Done.' : 'Import failed.');
+        if (statusEl) statusEl.textContent = message;
+        if (response && response.success) {
+          input.value = '';
+        }
+      });
     });
   };
 
@@ -569,10 +611,6 @@
       el = document.getElementById('backupridge-local-backup-subdirectory');
       if (el) el.value = s.local_backup_subdirectory || '';
     }
-    if (s.archive_format) {
-      el = document.getElementById('backupridge-archive-format');
-      if (el) el.value = s.archive_format;
-    }
     if (s.filename_prefix !== undefined) {
       el = document.getElementById('backupridge-filename-prefix');
       if (el) {
@@ -607,6 +645,18 @@
     if (s.notification_email !== undefined) {
       el = document.getElementById('backupridge-notification-email');
       if (el) el.value = s.notification_email || '';
+    }
+    if (s.pre_update_snapshot_enabled !== undefined) {
+      el = document.getElementById('backupridge-pre-update-snapshot-enabled');
+      if (el) el.checked = !!s.pre_update_snapshot_enabled;
+    }
+    if (s.pre_update_snapshot_include_database !== undefined) {
+      el = document.getElementById('backupridge-pre-update-snapshot-include-database');
+      if (el) el.checked = !!s.pre_update_snapshot_include_database;
+    }
+    if (s.pre_update_snapshot_protect_themes_core !== undefined) {
+      el = document.getElementById('backupridge-pre-update-snapshot-protect-themes-core');
+      if (el) el.checked = !!s.pre_update_snapshot_protect_themes_core;
     }
     if (s.email_on_success !== undefined) {
       el = document.getElementById('backupridge-email-on-success');
@@ -3016,7 +3066,6 @@
     var overrides = [
       { key: 'incremental_enabled', lk: 'scheduleOverrideIncremental', fb: 'Incremental backups', type: 'checkbox', globalKey: 'incremental_enabled' },
       { key: 'encrypt_archive', lk: 'scheduleOverrideEncrypt', fb: 'Encrypt archive', type: 'checkbox', globalKey: 'encrypt_archive' },
-      { key: 'archive_format', lk: 'scheduleOverrideArchiveFormat', fb: 'Archive format', type: 'select', options: ['zip', 'tar.gz'], globalKey: 'archive_format' },
       { key: 'archive_max_size_mb', lk: 'scheduleOverrideArchiveMaxMb', fb: 'Max archive size (MB)', type: 'number', min: 25, globalKey: 'archive_max_size_mb' },
       { key: 'exclude_files_larger_than_mb', lk: 'scheduleOverrideExcludeLargeMb', fb: 'Exclude files larger than (MB)', type: 'number', min: 0, globalKey: 'exclude_files_larger_than_mb' },
       { key: 'db_table_exclusions', lk: 'scheduleOverrideDbTableExclusions', fb: 'DB table exclusions (comma-separated)', type: 'text', globalKey: 'db_table_exclusions' },

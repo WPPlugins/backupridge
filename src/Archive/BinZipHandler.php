@@ -308,4 +308,20 @@ class BinZipHandler implements ArchiveHandlerInterface {
 	public function count_entries( string $part_path ): int {
 		return ZipEntryCounter::count( $part_path );
 	}
+
+	/**
+	 * Not reported by this handler (#735).
+	 *
+	 * The system `zip` binary keeps no in-process view of the part, so the only way to
+	 * answer would be to re-read the part's central directory around every add. This
+	 * handler already forks a process per file and is the fallback for hosts without
+	 * the ZipArchive extension -- the slowest path there is the last one that should
+	 * pay two extra full directory reads per file. Callers fall back to the
+	 * re-archiving allowance recorded at an interrupted hand-off instead.
+	 *
+	 * @return int Always -1.
+	 */
+	public function get_open_part_entry_count(): int {
+		return -1;
+	}
 }

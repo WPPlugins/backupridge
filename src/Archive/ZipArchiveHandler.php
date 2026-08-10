@@ -368,4 +368,23 @@ class ZipArchiveHandler implements ArchiveHandlerInterface {
 	public function count_entries( string $part_path ): int {
 		return ZipEntryCounter::count( $part_path );
 	}
+
+	/**
+	 * Number of entries the open part already contains, pending adds included.
+	 *
+	 * ZipArchive keeps numFiles current for adds that have not been committed yet, so
+	 * this reports a replacement (re-adding a name the part already holds) before the
+	 * next close, which is what lets the caller keep its entry accounting honest across
+	 * a resumption that re-archives a killed slice's work (#735).
+	 *
+	 * @return int Entry count in the open part, or -1 when no part is open.
+	 */
+	public function get_open_part_entry_count(): int {
+		if ( null === $this->zip ) {
+			return -1;
+		}
+
+		// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- ZipArchive property from PHP core.
+		return (int) $this->zip->numFiles;
+	}
 }

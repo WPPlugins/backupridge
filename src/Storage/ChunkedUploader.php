@@ -323,6 +323,12 @@ class ChunkedUploader {
 				throw new \RuntimeException( "Multipart upload produced zero parts for: {$local_file}" );
 			}
 			if ( ! $provider->complete_multipart_upload( $remote_path, $upload_id, $parts ) ) {
+				// The provider's own error (HTTP status/body, or a WP_Error from the request
+				// layer) is what would have actually diagnosed this the last time it happened:
+				// the job log carried nothing past "Failed to complete multipart upload for:
+				// ...", so an R2 completion failure was undiagnosable from the field (#598).
+				$error_detail = $provider->get_last_multipart_error();
+
 				// Completion failed after all parts were uploaded; nothing else ever aborts this
 				// upload_id (the caller sees a thrown exception, not a "retry" it can hook into
 				// here), so it would otherwise dangle as a billed, invisible multipart upload (#428).
@@ -339,8 +345,32 @@ class ChunkedUploader {
 				// Cleared even when the abort itself threw — the entry can only cause that loop from
 				// here on, and StorageManager's reaper re-aborts what it can from its own bookkeeping.
 				$this->clear_checkpoint( $state_option, $upload_state, $cp_key );
+
+				// Write the detail to the job log, not just the (opt-in, PHP-error-log) debug
+				// log a provider may already write to -- this is what a downloaded or pasted
+				// job log needs to diagnose a recurrence without another multi-day field wait.
+				$this->status->log(
+					$job_id,
+					'warning',
+					'' !== $error_detail
+						? \sprintf(
+							/* translators: 1: remote path of the archive part, 2: provider-reported error detail */
+							\__( 'Upload: failed to complete multipart upload for %1$s -- %2$s', 'backupridge' ),
+							$remote_path,
+							$error_detail
+						)
+						: \sprintf(
+							/* translators: %s: remote path of the archive part */
+							\__( 'Upload: failed to complete multipart upload for %s -- no error detail available from provider', 'backupridge' ),
+							$remote_path
+						)
+				);
+
+				$exception_message = '' !== $error_detail
+					? "Failed to complete multipart upload for: {$remote_path} -- {$error_detail}"
+					: "Failed to complete multipart upload for: {$remote_path}";
 				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
-				throw new \RuntimeException( "Failed to complete multipart upload for: {$remote_path}" );
+				throw new \RuntimeException( $exception_message );
 			}
 		}
 

@@ -38,7 +38,7 @@ class SettingsManager {
 	 *
 	 * @var int
 	 */
-	public const SETTINGS_VERSION = 17;
+	public const SETTINGS_VERSION = 19;
 
 	/**
 	 * Transient key for one-time notice when a legacy absolute backup path is reset.
@@ -91,8 +91,7 @@ class SettingsManager {
 			'custom_exclusion_explicit_empty' => false,
 			'exclude_files_larger_than_mb' => 0,
 
-			// Archive settings.
-			'archive_format'          => 'zip',
+			// Archive settings. ZIP is the only format the plugin produces (#729).
 			'archive_max_size_mb'    => 100,
 			'compression_level'       => 3,
 			'skip_compression_extensions' => 'jpg,jpeg,png,gif,zip,rar,7z,tar,gz,bz2',
@@ -183,6 +182,12 @@ class SettingsManager {
 
 			// Settings UI: persisted performance preset selection.
 			'performance_preset'     => '',
+
+			// Pre-update auto-backup (#778/#781): snapshot before a plugin/theme/core update.
+			// discoverable to opt out of, not opt into.
+			'pre_update_snapshot_enabled'              => true,
+			'pre_update_snapshot_include_database'     => true,
+			'pre_update_snapshot_protect_themes_core'  => true,
 		];
 	}
 
@@ -413,6 +418,7 @@ class SettingsManager {
 			'</p></div>';
 	}
 
+
 	/**
 	 * Migration: add migration settings defaults.
 	 *
@@ -553,8 +559,8 @@ class SettingsManager {
 		if ( \array_key_exists( 'provider_upload_max_rounds', $settings ) ) {
 			return;
 		}
-		$defaults                                 = self::get_defaults();
-		$settings['provider_upload_max_rounds']   = $defaults['provider_upload_max_rounds'];
+		$defaults                               = self::get_defaults();
+		$settings['provider_upload_max_rounds'] = $defaults['provider_upload_max_rounds'];
 		\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
 	}
 
@@ -582,6 +588,70 @@ class SettingsManager {
 		if ( $changed ) {
 			\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
 		}
+	}
+
+	/**
+	 * Migration: drop the archive_format setting (#729).
+	 *
+	 * The tar.gz format was removed entirely; ZIP is the only format the plugin produces. Sites
+	 * that had saved 'tar.gz' would otherwise keep asking for a handler that no longer
+	 * schedule override that carried it. Removing the key (rather than rewriting it to
+	 * 'zip') is what makes the pipeline fall through to its hardcoded ZIP path.
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_18(): void {
+		$settings = \get_option( self::OPTION_KEY, [] );
+		if ( \is_array( $settings ) && \array_key_exists( 'archive_format', $settings ) ) {
+			unset( $settings['archive_format'] );
+			\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
+		}
+
+		$schedules = \get_option( 'backupridge_schedules', [] );
+		if ( ! \is_array( $schedules ) ) {
+			return;
+		}
+		$changed = false;
+		foreach ( $schedules as $index => $schedule ) {
+			if ( ! \is_array( $schedule ) || ! isset( $schedule['settings_override'] ) ) {
+				continue;
+			}
+			$override = $schedule['settings_override'];
+			if ( ! \is_array( $override ) || ! \array_key_exists( 'archive_format', $override ) ) {
+				continue;
+			}
+			unset( $override['archive_format'] );
+			$schedules[ $index ]['settings_override'] = $override;
+			$changed                                  = true;
+		}
+		if ( $changed ) {
+			\BackupRidge\Utils\OptionPersistence::persist_with_retry( 'backupridge_schedules', $schedules, false );
+		}
+	}
+
+	/**
+	 * Migration: discard the pre-#726 learned kill window.
+	 *
+	 * Between #520 and #726 the stored value was a blend of two opposite bounds --
+	 * observed kills and voluntary hand-offs -- and is consumed as a ceiling on the
+	 * slice budget. There is no way after the fact to tell which observations produced
+	 * a given number, so a value carried forward is unattributable: on a host that has
+	 * never been killed it is pure tolerance data misread as a kill boundary, pinning
+	 * the slice budget to whatever length the site happened to be running, with no
+	 * producer able to raise it again. Sites would otherwise wait out the 45-day
+	 * staleness window to recover.
+	 *
+	 * Deleting is the honest reset. A host that really does kill re-establishes its
+	 * ceiling on the next kill -- faster than before, since #737 added a second
+	 * detector -- and until then the capability probes govern, which is exactly the
+	 * pre-measurement behaviour. The survival rate is left alone: it was never fed by
+	 * the contaminated producer.
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_19(): void {
+		\delete_option( 'backupridge_host_kill_window_seconds' );
+		\delete_option( 'backupridge_host_kill_window_updated' );
 	}
 
 	/**
@@ -1062,15 +1132,9 @@ class SettingsManager {
 			}
 		}
 
-		// Validate archive_format against supported formats (fall back to default).
-		if ( isset( $input['archive_format'] ) ) {
-			$format = \sanitize_text_field( $input['archive_format'] );
-			if ( \in_array( $format, [ 'zip', 'tar.gz' ], true ) ) {
-				$validated['archive_format'] = $format;
-			} else {
-				$validated['archive_format'] = $defaults['archive_format'];
-			}
-		}
+		// archive_format was removed in #729 — ZIP is the only supported format. It has no
+		// validation branch and is absent from $string_fields, so a value posted by a stale
+		// form or a third-party caller is never copied into $validated and is discarded.
 
 		// Validate db_method against supported methods (fall back to default).
 		if ( isset( $input['db_method'] ) ) {
@@ -1141,6 +1205,9 @@ class SettingsManager {
 			'webhook_on_success',
 			'webhook_on_failure',
 			'delete_data_on_uninstall',
+			'pre_update_snapshot_enabled',
+			'pre_update_snapshot_include_database',
+			'pre_update_snapshot_protect_themes_core',
 		];
 
 		foreach ( $boolean_fields as $field ) {

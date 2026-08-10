@@ -23,6 +23,7 @@
 namespace BackupRidge\Progress;
 
 use BackupRidge\Admin\SettingsManager;
+use BackupRidge\Utils\ArchiveOperationEstimator;
 use BackupRidge\Utils\HostCapabilityDetector;
 use BackupRidge\Utils\HostPerformanceProfile;
 
@@ -122,7 +123,7 @@ class SettingsDriftAdvisor {
 	 */
 	private static function archive_max_size_drift_from_job( array $job, array $settings ): array {
 		$limits = $job['manifest']['effective_limits']['archive_max_size_mb'] ?? null;
-		if ( ! is_array( $limits ) || 'measured_close_throughput' !== ( $limits['bound_by'] ?? null ) ) {
+		if ( ! is_array( $limits ) || ! in_array( $limits['bound_by'] ?? null, ArchiveOperationEstimator::PART_SIZE_MEASURED_BOUND_REASONS, true ) ) {
 			return [];
 		}
 

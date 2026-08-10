@@ -104,6 +104,26 @@ trait SplittingTrait {
 	}
 
 	/**
+	 * Resume onto a brand-new part, leaving the completed part untouched (#724).
+	 *
+	 * Restores only the state the part paths resolve from — the base path and the
+	 * next part number — and opens part N+1. The completed part is never opened,
+	 * so this costs the same regardless of how large it is; see the interface
+	 * docblock for why that matters on formats whose reopen is O(part size). The
+	 * predictive-split baseline is reset exactly as after a size-based split.
+	 *
+	 * @param string $base_path             Base archive path (same as passed to open() for part 1).
+	 * @param int    $completed_part_number Part number (1-based) already finished on disk.
+	 * @return void
+	 */
+	public function resume_with_new_part( string $base_path, int $completed_part_number ): void {
+		$this->base_path   = $base_path;
+		$this->part_number = max( 1, $completed_part_number ) + 1;
+		$this->open_new_part();
+		$this->size_at_last_check = -1;
+	}
+
+	/**
 	 * Decide whether the current part should be closed and a new part started.
 	 *
 	 * ZipArchive/PclZip only expose an accurate size at close(), so size can be
@@ -144,7 +164,8 @@ trait SplittingTrait {
 	/**
 	 * Get the file path for size check (after close)
 	 *
-	 * Default: same as get_part_path. Override in TarGzHandler to return .gz path.
+	 * Default: same as get_part_path. Override in a handler whose on-disk part path
+	 * differs from the path it writes to.
 	 *
 	 * @param int $part Part number (1-based).
 	 * @return string File path.

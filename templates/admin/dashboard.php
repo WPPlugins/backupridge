@@ -55,14 +55,18 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 	<div class="backupridge-notices" role="alert" aria-live="polite"></div>
 
 	<?php
-	$backupridge_setup_settings_url = admin_url( 'admin.php?page=backupridge-settings#backupridge-section-schedule' );
-	$backupridge_setup_storage_url  = admin_url( 'admin.php?page=backupridge-storage' );
+	// Same guided-landing links the wizard uses (#708), so the checklist strip
+	// does not drop the user on Settings/Storage with no indication of what to do.
+	$backupridge_setup_settings_url = backupridge_get_setup_guide_url( 'schedule' );
+	$backupridge_setup_storage_url  = backupridge_get_setup_guide_url( 'storage' );
 	?>
 	<div id="backupridge-setup-checklist-strip" class="backupridge-setup-strip" hidden style="display: none;" role="region" aria-labelledby="backupridge-setup-strip-title">
 		<div class="backupridge-setup-strip__inner">
 			<div class="backupridge-setup-strip__head">
 				<h2 id="backupridge-setup-strip-title" class="backupridge-setup-strip__title"><?php esc_html_e( 'Finish setup', 'backupridge' ); ?></h2>
 				<p id="backupridge-setup-strip-progress" class="backupridge-setup-strip__progress" aria-live="polite"></p>
+				<?php // Re-entry point to the guide after it was closed or skipped (#710). ?>
+				<button type="button" class="backupridge-link-btn backupridge-setup-strip__open-guide" id="backupridge-setup-strip-open-guide"><?php esc_html_e( 'Open setup guide', 'backupridge' ); ?></button>
 			</div>
 			<ul class="backupridge-setup-strip__list">
 				<li class="backupridge-setup-strip__item" data-setup-task="schedule">
@@ -186,6 +190,10 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 				</div>
 			</div>
 		</div>
+
+		<?php if ( backupridge_should_show_offsite_card() ) : ?>
+			<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/offsite-protection-card.php'; ?>
+		<?php endif; ?>
 
 		<!-- Section 2: Manual backup form -->
 		<div class="backupridge-card backupridge-card--backup-now" id="backupridge-backup-now-form">
@@ -321,7 +329,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 			<!-- Completion summary (shown when backup completes successfully) -->
 			<?php
 			$backupridge_completion_help_original = __( 'Estimated total size of the selected components (database and files) before compression, based on what was scanned.', 'backupridge' );
-			$backupridge_completion_help_archive   = __( 'Size of the generated backup archive on disk (single file or combined size of split parts), after compression.', 'backupridge' );
+			$backupridge_completion_help_archive  = __( 'Size of the generated backup archive on disk (single file or combined size of split parts), after compression.', 'backupridge' );
 			?>
 			<div id="backupridge-completion-summary" class="backupridge-completion-summary" style="display: none;" role="region" aria-label="Backup Summary">
 				<div class="backupridge-completion-summary__header">
@@ -545,6 +553,22 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 			</div>
 		</div>
 
+		<!-- Section 3b: Restore points (#783, part of epic #778). Hidden until populated with
+			at least one pre-update snapshot, so sites with the feature on but no update
+			history yet don't see an empty section. -->
+		<div class="backupridge-card backupridge-card--restore-points" id="backupridge-restore-points-card" style="display: none;">
+			<div class="backupridge-card__header">
+				<h2 class="backupridge-card__title">
+					<span class="dashicons dashicons-backup" aria-hidden="true"></span>
+					<?php esc_html_e( 'Restore points', 'backupridge' ); ?>
+				</h2>
+			</div>
+			<p class="backupridge-card__description">
+				<?php esc_html_e( 'Snapshots taken automatically before a plugin, theme, or core update. Roll back in one click if an update causes a problem.', 'backupridge' ); ?>
+			</p>
+			<ul class="backupridge-restore-points-list" id="backupridge-restore-points-list" aria-live="polite"></ul>
+		</div>
+
 		<!-- Section 4: Backup History Table -->
 		<div class="backupridge-card backupridge-card--history">
 			<div class="backupridge-card__header">
@@ -553,11 +577,11 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 				</h2>
 				<div class="backupridge-card__actions backupridge-card__actions--history-split" role="toolbar" aria-label="<?php esc_attr_e( 'Backup history actions', 'backupridge' ); ?>">
 					<div class="backupridge-history-actions__secondary" role="group" aria-label="<?php esc_attr_e( 'Import, discover, and filter', 'backupridge' ); ?>">
-						<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm" id="backupridge-import-backup-btn">
+						<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-import-backup-trigger" id="backupridge-import-backup-btn">
 							<span class="dashicons dashicons-upload" aria-hidden="true"></span>
 							<?php esc_html_e( 'Import Backup', 'backupridge' ); ?>
 						</button>
-						<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm" id="backupridge-scan-backups-btn">
+						<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-scan-backups-trigger" id="backupridge-scan-backups-btn">
 							<span class="dashicons dashicons-search" aria-hidden="true"></span>
 							<?php esc_html_e( 'Discover local backups', 'backupridge' ); ?>
 						</button>
@@ -666,6 +690,36 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 					<span class="dashicons dashicons-controls-play" aria-hidden="true"></span>
 					<?php esc_html_e( 'Create First Backup', 'backupridge' ); ?>
 				</a>
+				<?php
+				/*
+				 * Recovery branch (#716). An empty history has two very different causes, and only
+				 * one of them is "new user". The other is a site being rebuilt after a crash or
+				 * host move, whose backups already exist — on their computer, on this server, or
+				 * in the remote storage the old site uploaded to. That user has no reason to guess
+				 * that "Find backups in this storage" on the Storage page is what rescues them, so
+				 * the three routes are named here, where they actually look.
+				 *
+				 * The first two buttons carry the same trigger classes as the toolbar's Import /
+				 * Discover buttons and are bound by the same handlers — no duplicated logic.
+				 */
+				?>
+				<p class="backupridge-history-empty-inline__recovery-lead backupridge-text-secondary backupridge-text-small">
+					<?php esc_html_e( 'Already have BackupRidge backups? Restoring or moving a site?', 'backupridge' ); ?>
+				</p>
+				<div class="backupridge-history-empty-inline__recovery">
+					<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-import-backup-trigger">
+						<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+						<?php esc_html_e( 'Import a backup file', 'backupridge' ); ?>
+					</button>
+					<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-scan-backups-trigger">
+						<span class="dashicons dashicons-search" aria-hidden="true"></span>
+						<?php esc_html_e( 'Scan this server', 'backupridge' ); ?>
+					</button>
+					<a href="<?php echo esc_url( admin_url( 'admin.php?page=backupridge-storage' ) ); ?>" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm">
+						<span class="dashicons dashicons-cloud" aria-hidden="true"></span>
+						<?php esc_html_e( 'Find backups in remote storage', 'backupridge' ); ?>
+					</a>
+				</div>
 			</div>
 
 			<div id="backupridge-history-bulk-actions" class="backupridge-history-bulk-actions" style="display:none;">
@@ -744,6 +798,24 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 				<span class="dashicons dashicons-controls-play" aria-hidden="true"></span>
 				<?php esc_html_e( 'Create First Backup', 'backupridge' ); ?>
 			</a>
+			<?php // Recovery branch (#716) — see the inline empty state above for the rationale. ?>
+			<p class="backupridge-empty-state__recovery-lead backupridge-text-secondary backupridge-text-small">
+				<?php esc_html_e( 'Already have BackupRidge backups? Restoring or moving a site?', 'backupridge' ); ?>
+			</p>
+			<div class="backupridge-empty-state__recovery">
+				<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-import-backup-trigger">
+					<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+					<?php esc_html_e( 'Import a backup file', 'backupridge' ); ?>
+				</button>
+				<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-scan-backups-trigger">
+					<span class="dashicons dashicons-search" aria-hidden="true"></span>
+					<?php esc_html_e( 'Scan this server', 'backupridge' ); ?>
+				</button>
+				<a href="<?php echo esc_url( admin_url( 'admin.php?page=backupridge-storage' ) ); ?>" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm">
+					<span class="dashicons dashicons-cloud" aria-hidden="true"></span>
+					<?php esc_html_e( 'Find backups in remote storage', 'backupridge' ); ?>
+				</a>
+			</div>
 		</div>
 
 		<!-- Empty State: No Matching Backups (Hidden Initially) -->
@@ -757,6 +829,43 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 				<span class="dashicons dashicons-filter" aria-hidden="true"></span>
 				<?php esc_html_e( 'Clear Filters', 'backupridge' ); ?>
 			</button>
+		</div>
+	</div>
+
+	<!-- Section 5: URL Search & Replace (ad-hoc tool, #718) -->
+	<div class="backupridge-card backupridge-card--url-search-replace" id="backupridge-url-search-replace-card">
+		<h2 class="backupridge-card__title">
+			<span class="dashicons dashicons-admin-links" aria-hidden="true"></span>
+			<?php esc_html_e( 'URL Search & Replace', 'backupridge' ); ?>
+		</h2>
+		<p class="backupridge-text-secondary backupridge-text-small">
+			<?php esc_html_e( 'Replace an old domain with a new one everywhere in your database, including serialized data. Use this after moving your site, or to fix up URLs a restore did not catch.', 'backupridge' ); ?>
+		</p>
+		<div class="backupridge-form-group backupridge-warning-box">
+			<div class="backupridge-warning-box__content">
+				<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+				<div>
+					<p class="backupridge-m-0"><?php esc_html_e( 'This rewrites your live database directly and cannot be undone automatically. Take a backup first.', 'backupridge' ); ?></p>
+				</div>
+			</div>
+		</div>
+		<div class="backupridge-form-group">
+			<label for="backupridge-url-search-replace-old"><?php esc_html_e( 'Old URL', 'backupridge' ); ?></label>
+			<input type="url" id="backupridge-url-search-replace-old" class="backupridge-input" placeholder="https://old-site.example">
+		</div>
+		<div class="backupridge-form-group">
+			<label for="backupridge-url-search-replace-new"><?php esc_html_e( 'New URL', 'backupridge' ); ?></label>
+			<input type="url" id="backupridge-url-search-replace-new" class="backupridge-input" placeholder="https://new-site.example">
+		</div>
+		<label class="backupridge-checkbox backupridge-mb-sm" for="backupridge-url-search-replace-ack">
+			<input type="checkbox" id="backupridge-url-search-replace-ack" value="1">
+			<span><?php esc_html_e( 'I have a backup and understand this changes the database directly.', 'backupridge' ); ?></span>
+		</label>
+		<div class="backupridge-form-group">
+			<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-url-search-replace-run" disabled>
+				<?php esc_html_e( 'Run Search & Replace', 'backupridge' ); ?>
+			</button>
+			<span id="backupridge-url-search-replace-result" class="backupridge-text-secondary backupridge-text-small" role="status" aria-live="polite"></span>
 		</div>
 	</div>
 
@@ -778,7 +887,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 					<span class="dashicons dashicons-cloud-upload" aria-hidden="true"></span>
 					<p><?php esc_html_e( 'Drop backup files here or', 'backupridge' ); ?></p>
 					<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-upload-browse"><?php esc_html_e( 'Select Files', 'backupridge' ); ?></button>
-					<p class="backupridge-upload-zone__hint"><?php esc_html_e( 'Accepts: .zip, .tar.gz, .tar', 'backupridge' ); ?></p>
+					<p class="backupridge-upload-zone__hint"><?php esc_html_e( 'Accepts: .zip', 'backupridge' ); ?></p>
 				</div>
 				<div id="backupridge-upload-success-state" class="backupridge-upload-success" style="display: none;">
 					<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
@@ -928,8 +1037,8 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 					<div id="backupridge-restore-source-options" class="backupridge-form-group"></div>
 					<div id="backupridge-restore-upload-wrap" class="backupridge-form-group" style="display: none;">
 						<label for="backupridge-restore-upload-input"><?php esc_html_e( 'Backup archive', 'backupridge' ); ?></label>
-						<input type="file" id="backupridge-restore-upload-input" accept=".zip,.tar,application/zip,application/x-zip-compressed,application/x-tar,application/octet-stream" aria-describedby="backupridge-restore-upload-desc">
-						<p id="backupridge-restore-upload-desc" class="backupridge-text-secondary backupridge-text-small backupridge-mt-sm"><?php esc_html_e( 'Upload a backup archive (.zip or .tar) to restore from.', 'backupridge' ); ?></p>
+						<input type="file" id="backupridge-restore-upload-input" accept=".zip,application/zip,application/x-zip-compressed,application/octet-stream" aria-describedby="backupridge-restore-upload-desc">
+						<p id="backupridge-restore-upload-desc" class="backupridge-text-secondary backupridge-text-small backupridge-mt-sm"><?php esc_html_e( 'Upload a backup archive (.zip) to restore from.', 'backupridge' ); ?></p>
 					</div>
 				</div>
 				<div class="backupridge-form-group backupridge-restore-warning-box" id="backupridge-restore-incremental-warning" style="display: none;" hidden>
@@ -1014,6 +1123,17 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 						<ul class="backupridge-restore-completion-warnings__list" id="backupridge-restore-completion-warnings-list"></ul>
 					</div>
 					<p id="backupridge-restore-completion-pre-snapshot-note" class="backupridge-text-secondary backupridge-text-small backupridge-mt-sm" style="display: none;" hidden></p>
+					<div id="backupridge-restore-url-mismatch" class="backupridge-form-group backupridge-warning-box" style="display: none;" hidden>
+						<div class="backupridge-warning-box__content">
+							<span class="dashicons dashicons-admin-links" aria-hidden="true"></span>
+							<div>
+								<p class="backupridge-m-0" id="backupridge-restore-url-mismatch-text"></p>
+								<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-mt-sm" id="backupridge-restore-url-mismatch-check">
+									<?php esc_html_e( 'Check URLs now', 'backupridge' ); ?>
+								</button>
+							</div>
+						</div>
+					</div>
 					<div class="backupridge-restore-completion-summary__actions">
 						<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-restore-open-site"><?php esc_html_e( 'Open Site', 'backupridge' ); ?></button>
 						<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-restore-go-dashboard"><?php esc_html_e( 'Reload page', 'backupridge' ); ?></button>
@@ -1082,10 +1202,11 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 </div>
 
 <?php
-$backupridge_onboarding_settings_url = \admin_url( 'admin.php?page=backupridge-settings' );
-$backupridge_onboarding_storage_url    = \admin_url( 'admin.php?page=backupridge-storage' );
+$backupridge_onboarding_settings_url = backupridge_get_setup_guide_url( 'schedule' );
+$backupridge_onboarding_storage_url  = backupridge_get_setup_guide_url( 'storage' );
 ?>
-<div class="backupridge-modal" id="backupridge-onboarding-wizard-modal" aria-hidden="true" aria-modal="false" role="dialog" aria-labelledby="backupridge-onboarding-wizard-modal-title" data-onboarding-stepper-root>
+<?php // data-modal-initial-focus: start on the visible step heading, not the header Close button (#710). ?>
+<div class="backupridge-modal" id="backupridge-onboarding-wizard-modal" aria-hidden="true" aria-modal="false" role="dialog" aria-labelledby="backupridge-onboarding-wizard-modal-title" data-onboarding-stepper-root data-modal-initial-focus=".backupridge-onboarding-stepper__heading">
 	<div class="backupridge-modal__backdrop"></div>
 	<div class="backupridge-modal__container">
 		<div class="backupridge-modal__header">
@@ -1117,6 +1238,7 @@ $backupridge_onboarding_storage_url    = \admin_url( 'admin.php?page=backupridge
 							echo esc_html( sprintf( __( 'Step %s', 'backupridge' ), $backupridge_step_num ) );
 							?>
 						</span>
+						<span class="screen-reader-text" data-onboarding-dot-done hidden><?php esc_html_e( '(completed)', 'backupridge' ); ?></span>
 						<span aria-hidden="true"><?php echo esc_html( $backupridge_step_num ); ?></span>
 					</button>
 						<?php
@@ -1131,47 +1253,117 @@ $backupridge_onboarding_storage_url    = \admin_url( 'admin.php?page=backupridge
 						role="tabpanel"
 						aria-labelledby="backupridge-onboarding-heading-0"
 					>
-						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-0"><?php esc_html_e( 'Welcome', 'backupridge' ); ?></h3>
-						<p class="backupridge-onboarding-stepper__text"><?php esc_html_e( 'Let’s set up backups in a few quick steps. You can leave anytime and return from the Dashboard.', 'backupridge' ); ?></p>
+						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-0" tabindex="-1"><?php esc_html_e( 'Welcome', 'backupridge' ); ?></h3>
+						<div data-onboarding-welcome-default>
+							<p class="backupridge-onboarding-stepper__text"><?php esc_html_e( 'Let’s set up backups in a few quick steps. You can leave anytime and return from the Dashboard.', 'backupridge' ); ?></p>
+							<p class="backupridge-onboarding-stepper__restore-branch">
+								<button type="button" class="backupridge-link-button" data-onboarding-restore-toggle>
+									<?php esc_html_e( 'I’m restoring or moving an existing site →', 'backupridge' ); ?>
+								</button>
+							</p>
+						</div>
+						<?php
+						/*
+						 * Restore/move branch (#774, remaining scope of #716's ask 2). A user who
+						 * already has BackupRidge backups elsewhere — old host, remote storage,
+						 * archives on their computer — should not be routed through the fresh-setup
+						 * schedule/storage/first-backup steps. This mirrors the Backup History empty
+						 * state's recovery block (#716/#732) verbatim so the copy and destinations
+						 * stay a single source of truth.
+						 */
+						?>
+						<div data-onboarding-welcome-restore hidden>
+							<p class="backupridge-onboarding-stepper__text"><?php esc_html_e( 'Skip fresh setup and go straight to finding your existing backups.', 'backupridge' ); ?></p>
+							<p class="backupridge-history-empty-inline__recovery-lead backupridge-text-secondary backupridge-text-small">
+								<?php esc_html_e( 'Already have BackupRidge backups?', 'backupridge' ); ?>
+							</p>
+							<div class="backupridge-history-empty-inline__recovery">
+								<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm" id="backupridge-onboarding-restore-import-btn">
+									<span class="dashicons dashicons-upload" aria-hidden="true"></span>
+									<?php esc_html_e( 'Import a backup file', 'backupridge' ); ?>
+								</button>
+								<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm" id="backupridge-onboarding-restore-scan-btn">
+									<span class="dashicons dashicons-search" aria-hidden="true"></span>
+									<?php esc_html_e( 'Scan this server', 'backupridge' ); ?>
+								</button>
+								<a href="<?php echo esc_url( admin_url( 'admin.php?page=backupridge-storage' ) ); ?>" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm">
+									<span class="dashicons dashicons-cloud" aria-hidden="true"></span>
+									<?php esc_html_e( 'Find backups in remote storage', 'backupridge' ); ?>
+								</a>
+							</div>
+							<p class="backupridge-onboarding-stepper__restore-branch">
+								<button type="button" class="backupridge-link-button" data-onboarding-restore-back>
+									<?php esc_html_e( '← Back to setup', 'backupridge' ); ?>
+								</button>
+							</p>
+						</div>
 					</section>
 					<section
 						class="backupridge-onboarding-stepper__panel"
 						id="backupridge-onboarding-step-1"
 						data-onboarding-step-panel="1"
+						data-onboarding-step-task="schedule"
 						role="tabpanel"
 						aria-labelledby="backupridge-onboarding-heading-1"
 						hidden
 					>
-						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-1"><?php esc_html_e( 'Schedule backups', 'backupridge' ); ?></h3>
+						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-1" tabindex="-1"><?php esc_html_e( 'Schedule backups', 'backupridge' ); ?></h3>
 						<p class="backupridge-onboarding-stepper__text"><?php esc_html_e( 'Automate backups on a schedule so your site stays protected without manual runs.', 'backupridge' ); ?></p>
+						<p class="backupridge-onboarding-stepper__done" data-onboarding-step-done hidden>
+							<span class="dashicons dashicons-yes" aria-hidden="true"></span>
+							<?php esc_html_e( 'Scheduled backups are enabled.', 'backupridge' ); ?>
+						</p>
 						<p class="backupridge-onboarding-stepper__cta">
-							<a class="backupridge-btn backupridge-btn--secondary" href="<?php echo esc_url( $backupridge_onboarding_settings_url ); ?>#backupridge-section-schedule"><?php esc_html_e( 'Open schedule in Settings', 'backupridge' ); ?></a>
+							<a
+								class="backupridge-btn backupridge-btn--secondary"
+								href="<?php echo esc_url( $backupridge_onboarding_settings_url ); ?>"
+								data-onboarding-step-cta
+								data-label-default="<?php esc_attr_e( 'Open schedule in Settings', 'backupridge' ); ?>"
+								data-label-review="<?php esc_attr_e( 'Review schedule', 'backupridge' ); ?>"
+							><?php esc_html_e( 'Open schedule in Settings', 'backupridge' ); ?></a>
 						</p>
 					</section>
 					<section
 						class="backupridge-onboarding-stepper__panel"
 						id="backupridge-onboarding-step-2"
 						data-onboarding-step-panel="2"
+						data-onboarding-step-task="storage"
 						role="tabpanel"
 						aria-labelledby="backupridge-onboarding-heading-2"
 						hidden
 					>
-						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-2"><?php esc_html_e( 'Remote storage', 'backupridge' ); ?></h3>
+						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-2" tabindex="-1"><?php esc_html_e( 'Remote storage', 'backupridge' ); ?></h3>
 						<p class="backupridge-onboarding-stepper__text"><?php esc_html_e( 'Store copies off-site (FTP, cloud, and more) so backups survive server issues.', 'backupridge' ); ?></p>
+						<p class="backupridge-onboarding-stepper__done" data-onboarding-step-done hidden>
+							<span class="dashicons dashicons-yes" aria-hidden="true"></span>
+							<?php esc_html_e( 'A remote destination is configured.', 'backupridge' ); ?>
+						</p>
 						<p class="backupridge-onboarding-stepper__cta">
-							<a class="backupridge-btn backupridge-btn--secondary" href="<?php echo esc_url( $backupridge_onboarding_storage_url ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Open Remote Storage', 'backupridge' ); ?></a>
+							<!-- Same-tab, like step 2 (#708): both hand-offs land on a guided notice with a "back to setup guide" link, so the wizard is resumable either way. -->
+							<a
+								class="backupridge-btn backupridge-btn--secondary"
+								href="<?php echo esc_url( $backupridge_onboarding_storage_url ); ?>"
+								data-onboarding-step-cta
+								data-label-default="<?php esc_attr_e( 'Open Remote Storage', 'backupridge' ); ?>"
+								data-label-review="<?php esc_attr_e( 'Review remote storage', 'backupridge' ); ?>"
+							><?php esc_html_e( 'Open Remote Storage', 'backupridge' ); ?></a>
 						</p>
 					</section>
 					<section
 						class="backupridge-onboarding-stepper__panel"
 						id="backupridge-onboarding-step-3"
 						data-onboarding-step-panel="3"
+						data-onboarding-step-task="backup"
 						role="tabpanel"
 						aria-labelledby="backupridge-onboarding-heading-3"
 						hidden
 					>
-						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-3"><?php esc_html_e( 'Run your first backup', 'backupridge' ); ?></h3>
+						<h3 class="backupridge-onboarding-stepper__heading" id="backupridge-onboarding-heading-3" tabindex="-1"><?php esc_html_e( 'Run your first backup', 'backupridge' ); ?></h3>
 						<p class="backupridge-onboarding-stepper__text"><?php esc_html_e( 'When you finish this guide, we’ll scroll to the backup form so you can start immediately.', 'backupridge' ); ?></p>
+						<p class="backupridge-onboarding-stepper__done" data-onboarding-step-done hidden>
+							<span class="dashicons dashicons-yes" aria-hidden="true"></span>
+							<?php esc_html_e( 'You have already run a backup.', 'backupridge' ); ?>
+						</p>
 					</section>
 				</div>
 			</div>

@@ -340,27 +340,25 @@ class BackupEngine {
 			\backupridge_harden_directory( \dirname( $temp_dir ), true );
 		}
 
-		// Set archive path and format for FileBackup phase. Temp dir is under backupridge/tmp; archive
+		// Set archive path for FileBackup phase. Temp dir is under backupridge/tmp; archive
 		// and other temp filenames use the same format as settings (prefix_YYYYMMDD_HHMMSS from backup_name).
 		// Completed archives are moved to backupridge/backups in phase_archive.
-		$settings       = $job['settings_snapshot'] ?? \get_option( 'backupridge_settings', [] );
-		$archive_format = $settings['archive_format'] ?? 'zip';
-		$archive_ext    = 'zip' === $archive_format ? '.zip' : ( 'tar.gz' === $archive_format ? '.tar.gz' : '.zip' );
-		$base_name      = $this->get_backup_name( $job );
-		$archive_path   = $temp_dir . '/' . $base_name . $archive_ext;
-		$max_size_mb    = (int) ( $settings['archive_max_size_mb'] ?? 100 );
+		// ZIP is the only archive format the plugin produces (#729).
+		$settings     = $job['settings_snapshot'] ?? \get_option( 'backupridge_settings', [] );
+		$base_name    = $this->get_backup_name( $job );
+		$archive_path = $temp_dir . '/' . $base_name . '.zip';
+		$max_size_mb  = (int) ( $settings['archive_max_size_mb'] ?? 100 );
 
-		// Store temp directory, archive path, and format.
+		// Store temp directory and archive path.
 		$this->task_manager->update_job(
 			$job['id'],
 			[
-				'temp_dir'      => $temp_dir,
-				'archive_path'  => $archive_path,
-				'archive_format' => $archive_format,
+				'temp_dir'     => $temp_dir,
+				'archive_path' => $archive_path,
 			]
 		);
 
-		$this->status->log( $job['id'], 'info', sprintf( 'Archive format: %s, Max size: %d MB', $archive_format, $max_size_mb ) );
+		$this->status->log( $job['id'], 'info', sprintf( 'Archive format: zip, Max size: %d MB', $max_size_mb ) );
 
 		// Skip size estimate at init; real total is set from the file scan at the start of the files phase.
 	}
@@ -1267,8 +1265,7 @@ class BackupEngine {
 					);
 				}
 
-				$basename   = \is_string( $src_path ) ? \basename( $src_path ) : '';
-				$ext        = ( \strlen( $basename ) >= 7 && '.tar.gz' === \substr( $basename, -7 ) ) ? 'tar.gz' : ( \is_string( $src_path ) ? \pathinfo( $src_path, PATHINFO_EXTENSION ) : 'zip' );
+				$ext        = \is_string( $src_path ) ? \pathinfo( $src_path, PATHINFO_EXTENSION ) : 'zip';
 				$seq_suffix = $template->format_sequence_suffix( $index + 1, $part_count );
 				$base       = $stem . $seq_suffix . ( '' !== $ext ? '.' . $ext : '' );
 				$dest_path  = '' !== $backups_dir ? $backups_dir . '/' . $base : $src_path;

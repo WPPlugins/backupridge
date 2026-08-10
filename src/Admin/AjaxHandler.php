@@ -120,6 +120,7 @@ class AjaxHandler {
 		// StorageAjaxHandler         — test/save/delete storage provider
 		// LogAjaxHandler             — get/list/delete log
 		// CronAjaxHandler            — test/trigger/regenerate cron key
+		// PreUpdateSnapshotAjaxHandler — pre-update snapshot request (#781)
 		// ScheduleAjaxHandler (Pro)  — schedules, license, OAuth
 	}
 

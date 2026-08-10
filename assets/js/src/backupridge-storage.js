@@ -49,10 +49,21 @@
 
   var ORPHAN_CLASS_LABEL_KEYS = {
     in_flight: ['orphanClassInFlight', 'In progress'],
-    foreign: ['orphanClassForeign', 'Foreign / unrecognized'],
+    foreign: ['orphanClassForeign', 'Another site'],
     failed_run: ['orphanClassFailedRun', 'Failed run'],
-    partial_upload: ['orphanClassPartialUpload', 'Partial upload'],
-    purged_job: ['orphanClassPurgedJob', 'History removed']
+    partial_upload: ['orphanClassPartialUpload', 'Incomplete upload'],
+    purged_job: ['orphanClassPurgedJob', 'Not in this site’s history']
+  };
+
+  // Why a row is or isn't offered "Add to Backup History", shown as the row's hint so a user
+  // rebuilding a site is told what to do next rather than left guessing at a classification
+  // badge. Mirrors the reasoning on StorageManager::ADOPTABLE_ORPHAN_CLASSES (#462/#716).
+  var ORPHAN_CLASS_HINT_KEYS = {
+    in_flight: ['orphanHintInFlight', 'Still uploading — wait for it to finish.'],
+    foreign: ['orphanHintForeign', 'The name does not match this site’s backups. If it’s your own backup from another site, you can adopt it.'],
+    failed_run: ['orphanHintFailedRun', 'Left over from a backup that failed.'],
+    partial_upload: ['orphanHintPartialUpload', 'Part of this backup is missing, so it cannot be restored.'],
+    purged_job: ['orphanHintPurgedJob', 'A complete backup of this site. Add it to restore from it.']
   };
 
   // Mirrors StorageManager::DELETABLE_ORPHAN_CLASSES (#459) — in_flight/foreign never get a
@@ -517,7 +528,7 @@
         '<div class="backupridge-storage-card__detail"><strong>' + t('typeLabel', 'Type:') + '</strong> <span>' + typeEsc + '</span></div>' +
         '<div class="backupridge-storage-card__detail"><strong>' + t('pathLabel', 'Path:') + '</strong> <span>' + pathEsc + '</span></div></div>' +
         '<div class="backupridge-storage-card__footer">' +
-        '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-scan-orphans" data-provider-id="' + idAttr + '">' + t('scanForOrphans', 'Scan for orphaned files') + '</button>' +
+        '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-scan-orphans" data-provider-id="' + idAttr + '">' + t('scanForOrphans', 'Find backups in this storage') + '</button>' +
         '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-test" data-provider-id="' + idAttr + '">' + t('testConnection', 'Test Connection') + '</button></div>' +
         '<div class="backupridge-storage-card__orphans" data-provider-id="' + idAttr + '" style="display: none;"></div>';
       grid.appendChild(card);
@@ -609,23 +620,26 @@
   }
 
   /**
-   * Render a table of orphaned remote archive groups for one provider. Groups whose
-   * classification is deletable (#459) get a per-group Delete button; every group also gets an
-   * "Ignore" action (#460) that persists a dismissal so it stops reappearing in later scans.
-   * in_flight/foreign groups render with no delete action, per #422's rationale for never
-   * offering an undifferentiated bulk delete — the server re-verifies classification
-   * independently of what this render decides.
+   * Render a table of remote archive groups this site's history does not track, for one provider.
+   *
+   * Two audiences share this table. The maintenance one (#459/#460) gets a per-group Delete on
+   * deletable classifications and an Ignore on every row. The disaster-recovery one (#716) — a
+   * rebuilt site that just connected the bucket its predecessor backed up to — gets "Add to
+   * Backup History" on adoptable rows, which is the only route from "my backups are visible" to
+   * "my backups are restorable". Adoptability comes from the server's `adoptable` flag rather
+   * than a rule duplicated here, and the adopt endpoint re-derives it server-side regardless of
+   * what this render decides.
    *
    * @param {HTMLElement} panel Container element for this provider's results. Falls back to this
    *   element's `data-provider-id` attribute when providerId isn't passed explicitly.
-   * @param {Array} groups Orphan groups from the scan_remote_orphans AJAX response.
-   * @param {string} [providerId] Provider these groups belong to, for the delete/ignore buttons'
+   * @param {Array} groups Backup groups from the scan_remote_orphans AJAX response.
+   * @param {string} [providerId] Provider these groups belong to, for the action buttons'
    *   data attributes.
    * @returns {void}
    */
   function renderOrphanResults(panel, groups, providerId) {
     if (!groups || groups.length === 0) {
-      panel.innerHTML = '<p class="backupridge-text-secondary">' + t('noOrphansFound', 'No orphaned files found.') + '</p>';
+      panel.innerHTML = '<p class="backupridge-text-secondary">' + t('noOrphansFound', 'No backups found here that are missing from your history.') + '</p>';
       panel.style.display = '';
       return;
     }
@@ -633,38 +647,157 @@
     var rows = groups.map(function(g) {
       var labelPair = ORPHAN_CLASS_LABEL_KEYS[g.classification] || [null, g.classification];
       var label = t(labelPair[0], labelPair[1]);
+      var hintPair = ORPHAN_CLASS_HINT_KEYS[g.classification];
+      var hint = hintPair ? t(hintPair[0], hintPair[1]) : '';
       var badgeClass = ORPHAN_CLASS_BADGE_VARIANT[g.classification] || 'backupridge-badge--primary';
       var modified = g.modified ? new Date(g.modified * 1000).toLocaleString() : '';
       var deletable = ORPHAN_DELETABLE_CLASSES.indexOf(g.classification) !== -1;
+      var adoptBtn = g.adoptable
+        ? '<button type="button" class="backupridge-btn backupridge-btn--primary backupridge-btn--sm backupridge-orphan-adopt" data-provider-id="' + escapeAttrBr(providerId) + '" data-group-key="' + escapeAttrBr(g.key) + '">' + t('orphanAdopt', 'Add to Backup History') + '</button>'
+        : '';
+      // Separate, always-confirmed action (#717) — never merged into adoptBtn's styling or
+      // click handler, since a foreign-classified group is a guess the user must confirm every
+      // time, not just when it would exceed retention.
+      var adoptForeignBtn = g.foreign_adoptable
+        ? '<button type="button" class="backupridge-btn backupridge-btn--warning backupridge-btn--sm backupridge-orphan-adopt-foreign" data-provider-id="' + escapeAttrBr(providerId) + '" data-group-key="' + escapeAttrBr(g.key) + '">' + t('orphanAdoptForeign', 'Adopt from another site…') + '</button>'
+        : '';
       var deleteBtn = deletable
         ? '<button type="button" class="backupridge-btn backupridge-btn--danger backupridge-btn--sm backupridge-orphan-delete" data-provider-id="' + escapeAttrBr(providerId) + '" data-group-key="' + escapeAttrBr(g.key) + '">' + t('orphanDelete', 'Delete') + '</button>'
         : '';
       var ignoreBtn = '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-orphan-ignore" data-provider-id="' + escapeAttrBr(providerId) + '" data-key="' + escapeAttrBr(g.key) + '">' + t('ignoreOrphanGroup', 'Ignore') + '</button>';
+      var hintHtml = hint ? '<div class="backupridge-text-secondary backupridge-text-small">' + escapeHtmlBr(hint) + '</div>' : '';
       return '<tr data-orphan-key="' + escapeAttrBr(g.key) + '">' +
         '<td>' + escapeHtmlBr(g.key) + '</td>' +
-        '<td><span class="backupridge-badge ' + badgeClass + '">' + escapeHtmlBr(label) + '</span></td>' +
+        '<td><span class="backupridge-badge ' + badgeClass + '">' + escapeHtmlBr(label) + '</span>' + hintHtml + '</td>' +
         '<td>' + escapeHtmlBr(String(g.part_count)) + '</td>' +
         '<td>' + escapeHtmlBr(formatBytes(g.total_size)) + '</td>' +
         '<td>' + escapeHtmlBr(modified) + '</td>' +
-        '<td>' + deleteBtn + ' ' + ignoreBtn + '</td>' +
+        '<td>' + adoptBtn + ' ' + adoptForeignBtn + ' ' + deleteBtn + ' ' + ignoreBtn + '</td>' +
         '</tr>';
     }).join('');
     panel.innerHTML = '<div class="backupridge-table-container"><table class="backupridge-table backupridge-table--orphans">' +
       '<thead><tr>' +
-      '<th>' + t('orphanColGroup', 'Group') + '</th>' +
-      '<th>' + t('orphanColClass', 'Classification') + '</th>' +
+      '<th>' + t('orphanColGroup', 'Backup') + '</th>' +
+      '<th>' + t('orphanColClass', 'Status') + '</th>' +
       '<th>' + t('orphanColParts', 'Parts') + '</th>' +
       '<th>' + t('orphanColSize', 'Size') + '</th>' +
       '<th>' + t('orphanColModified', 'Modified') + '</th>' +
       '<th></th>' +
       '</tr></thead><tbody>' + rows + '</tbody></table></div>';
     panel.style.display = '';
+    panel.querySelectorAll('.backupridge-orphan-adopt').forEach(function(btn) {
+      btn.addEventListener('click', handleAdoptOrphanClick);
+    });
+    panel.querySelectorAll('.backupridge-orphan-adopt-foreign').forEach(function(btn) {
+      btn.addEventListener('click', handleAdoptForeignOrphanClick);
+    });
     panel.querySelectorAll('.backupridge-orphan-delete').forEach(function(btn) {
       btn.addEventListener('click', handleDeleteOrphanGroupClick);
     });
     panel.querySelectorAll('.backupridge-orphan-ignore').forEach(function(btn) {
       btn.addEventListener('click', handleDismissOrphanClick);
     });
+  }
+
+  /**
+   * Handle "Add to Backup History" on a scanned remote backup (#462, the #716 DR path).
+   *
+   * Two-step whenever adopting would push this storage's retention pool past the configured
+   * limit: the first request writes nothing and answers `requires_confirmation` with the server's
+   * message, which is shown verbatim before retrying with `confirmed`. The warning matters
+   * because an adopted stem does join the *remote* retention pool, so the next cleanup on this
+   * provider could prune a real backup to get back under the limit.
+   *
+   * @param {Event} e Click event from a `.backupridge-orphan-adopt` button.
+   * @returns {void}
+   */
+  function handleAdoptOrphanClick(e) {
+    var btn = e.currentTarget;
+    var providerId = btn.getAttribute('data-provider-id');
+    var groupKey = btn.getAttribute('data-group-key');
+    if (!providerId || !groupKey) return;
+
+    var send = function(confirmed) {
+      btn.disabled = true;
+      var originalText = btn.textContent;
+      btn.textContent = t('orphanAdopting', 'Adding…');
+      var payload = { provider_id: providerId, group_key: groupKey };
+      if (confirmed) payload.confirmed = '1';
+      backupridgeAdmin.Core.ajax('backupridge_adopt_remote_backup', payload, function(res) {
+        btn.disabled = false;
+        btn.textContent = originalText;
+        if (!res || !res.success) {
+          var msg = (res && res.data && res.data.message) ? res.data.message : t('orphanAdoptFailed', 'Could not add this backup.');
+          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+          return;
+        }
+        if (res.data && res.data.requires_confirmation) {
+          if (window.confirm(res.data.message || t('orphanAdoptRetentionConfirm', 'Adding this backup exceeds your retention limit. Add it anyway?'))) {
+            send(true);
+          }
+          return;
+        }
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('success', (res.data && res.data.message) || t('orphanAdopted', 'Backup added to Backup History.'));
+        }
+        // The row is no longer untracked, so it will not come back in the next scan; drop it now
+        // rather than making the user rescan to see that the action took effect.
+        var row = btn.closest('tr');
+        if (row && row.parentNode) row.parentNode.removeChild(row);
+      });
+    };
+
+    send(false);
+  }
+
+  /**
+   * Handle "Adopt from another site…" on a foreign-classified scanned backup (#717) — the
+   * cross-domain counterpart of handleAdoptOrphanClick().
+   *
+   * Always two-step, unlike handleAdoptOrphanClick(): the server answers `requires_confirmation`
+   * on every unconfirmed call here, not only when adopting would exceed retention, because a
+   * foreign-classified group is always a guess about who it belongs to. The server's message
+   * (which folds in the retention warning too, when that also applies) is shown via
+   * window.confirm before retrying with `confirmed`.
+   *
+   * @param {Event} e Click event from a `.backupridge-orphan-adopt-foreign` button.
+   * @returns {void}
+   */
+  function handleAdoptForeignOrphanClick(e) {
+    var btn = e.currentTarget;
+    var providerId = btn.getAttribute('data-provider-id');
+    var groupKey = btn.getAttribute('data-group-key');
+    if (!providerId || !groupKey) return;
+
+    var send = function(confirmed) {
+      btn.disabled = true;
+      var originalText = btn.textContent;
+      btn.textContent = t('orphanAdopting', 'Adding…');
+      var payload = { provider_id: providerId, group_key: groupKey };
+      if (confirmed) payload.confirmed = '1';
+      backupridgeAdmin.Core.ajax('backupridge_adopt_foreign_backup', payload, function(res) {
+        btn.disabled = false;
+        btn.textContent = originalText;
+        if (!res || !res.success) {
+          var msg = (res && res.data && res.data.message) ? res.data.message : t('orphanAdoptFailed', 'Could not add this backup.');
+          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+          return;
+        }
+        if (res.data && res.data.requires_confirmation) {
+          if (window.confirm(res.data.message || t('orphanAdoptForeignConfirm', 'This backup does not match this site’s name. Adopt it anyway?'))) {
+            send(true);
+          }
+          return;
+        }
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('success', (res.data && res.data.message) || t('orphanAdopted', 'Backup added to Backup History.'));
+        }
+        var row = btn.closest('tr');
+        if (row && row.parentNode) row.parentNode.removeChild(row);
+      });
+    };
+
+    send(false);
   }
 
   /**
@@ -853,18 +986,18 @@
     var panel = document.querySelector('.backupridge-storage-card__orphans[data-provider-id="' + id + '"]');
     btn.disabled = true;
     var originalText = btn.textContent;
-    btn.textContent = t('scanningOrphans', 'Scanning…');
+    btn.textContent = t('scanningOrphans', 'Searching…');
     backupridgeAdmin.Core.ajax('backupridge_scan_remote_orphans', { provider_id: id }, function(res) {
       btn.disabled = false;
       btn.textContent = originalText;
       if (res && res.success) {
         var groups = (res.data && res.data.groups) || [];
-        if (panel) renderOrphanResults(panel, groups);
+        if (panel) renderOrphanResults(panel, groups, id);
         if (backupridgeAdmin.Toast) {
           if (groups.length > 0) {
-            backupridgeAdmin.Toast.show('info', t('orphanGroupsFound', 'Found %d orphaned group(s).').replace('%d', groups.length));
+            backupridgeAdmin.Toast.show('info', t('orphanGroupsFound', 'Found %d backup(s) not in your history.').replace('%d', groups.length));
           } else {
-            backupridgeAdmin.Toast.show('success', t('noOrphansFound', 'No orphaned files found.'));
+            backupridgeAdmin.Toast.show('success', t('noOrphansFound', 'No backups found here that are missing from your history.'));
           }
         }
       } else {

@@ -1,7 +1,7 @@
 /**
  * Chunked backup upload (Plupload) and Import Backup UI.
  *
- * Uses Plupload with chunk_size to upload .zip, .tar, .tar.gz, .gz to backupridge_upload_backup_chunk,
+ * Uses Plupload with chunk_size to upload .zip to backupridge_upload_backup_chunk,
  * then calls backupridge_upload_backup_finish. Cancel calls backupridge_cancel_upload.
  */
 (function() {
@@ -15,7 +15,7 @@
   var fileList = [];
   var uploadedJobIds = [];
 
-  var ALLOWED_EXT = /\.(zip|tar|gz|tar\.gz)$/i;
+  var ALLOWED_EXT = /\.zip$/i;
 
   function tu(key, fallback) {
     return (typeof backupridgeAdmin !== 'undefined' && backupridgeAdmin.i18n && backupridgeAdmin.i18n[key])
@@ -70,7 +70,7 @@
         security: backupridgeAdmin.nonce || ''
       },
       filters: {
-        mime_types: [{ title: tu('plupload_filter_title_archives', 'Backup archives'), extensions: 'zip,gz,tar' }]
+        mime_types: [{ title: tu('plupload_filter_title_archives', 'Backup archives'), extensions: 'zip' }]
       }
     });
     uploader.bind('BeforeUpload', function(up, file) {
@@ -81,7 +81,7 @@
       var added = 0;
       files.forEach(function(file) {
         if (!ALLOWED_EXT.test(file.name)) {
-          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', fmtUploadOne(tu('upload_invalid_type', 'Invalid type: %s. Use .zip, .tar, .tar.gz, .gz.'), file.name));
+          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', fmtUploadOne(tu('upload_invalid_type', 'Invalid type: %s. Use .zip.'), file.name));
           up.removeFile(file);
           return;
         }

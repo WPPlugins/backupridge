@@ -35,7 +35,6 @@ class SupportBundle {
 		'schedule_timing_mode',
 		'schedule_backup_type',
 		'components',
-		'archive_format',
 		'archive_max_size_mb',
 		'compression_level',
 		'db_method',

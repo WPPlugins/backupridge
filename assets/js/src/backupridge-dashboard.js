@@ -104,6 +104,7 @@
     this.updateFilterButtonState();
     this.checkActiveBackup();
     this.bindSetupChecklistStrip();
+    this.bindOffsiteCardDismiss();
     this.loadDashboardData();
     this.maybeShowOnboardingWizard();
     this.updateSetupChecklistStrip();
@@ -154,6 +155,52 @@
 
   function formatWithString(template, value) {
     return String(template).replace('%s', String(value));
+  }
+
+  function formatWithTwoStrings(template, a, b) {
+    return String(template).replace('%1$s', String(a)).replace('%2$s', String(b));
+  }
+
+  /**
+   * wp_localize_script() casts every scalar value to a string, so
+   * backupridgeAdmin.onboardingResumeStep arrives as e.g. "2", not the number 2.
+   * Centralize the coercion here instead of repeating a strict typeof guard
+   * (which a string can never satisfy) at every call site.
+   *
+   * @return {number} Clamped step index (0-3), defaulting to 0 when unset/invalid.
+   */
+  function getOnboardingResumeStep() {
+    var n = parseInt(backupridgeAdmin.onboardingResumeStep, 10);
+    if (isNaN(n)) {
+      return 0;
+    }
+    return Math.max(0, Math.min(3, n));
+  }
+
+  /**
+   * True when the Dashboard was reached from a "← Back to setup guide" link on a
+   * handed-off page (#708), i.e. ?bur_setup=resume. Core owns the reader; the
+   * inline fallback keeps this working if core.js has not attached yet.
+   *
+   * @return {boolean}
+   */
+  function isSetupGuideResumeRequest() {
+    if (backupridgeAdmin.Core && typeof backupridgeAdmin.Core.getSetupGuideParam === 'function') {
+      return 'resume' === backupridgeAdmin.Core.getSetupGuideParam();
+    }
+    return /[?&]bur_setup=resume(&|$)/.test(String(window.location.search || ''));
+  }
+
+  /**
+   * Localized booleans also arrive as strings ("1" / "") from wp_localize_script,
+   * but in-memory writes made by this file itself (e.g. after a dismiss action)
+   * use real booleans. Accept both instead of relying on incidental truthiness.
+   *
+   * @param {*} value
+   * @return {boolean}
+   */
+  function toBool(value) {
+    return true === value || '1' === value || 1 === value;
   }
 
   /**
@@ -441,6 +488,55 @@
   };
 
   /**
+   * Open the upload modal and initialize Plupload. Shared by the toolbar's Import
+   * Backup button, the Backup History empty-state recovery buttons (#716/#732),
+   * and the onboarding wizard's restore branch (#774) — every entry point does
+   * exactly one thing.
+   *
+   * @return {void}
+   */
+  function handleImportBackupTrigger() {
+    if (backupridgeAdmin.Modal) backupridgeAdmin.Modal.open('backupridge-upload-modal');
+    if (backupridgeAdmin.Upload && backupridgeAdmin.Upload.resetModalState) backupridgeAdmin.Upload.resetModalState();
+    if (backupridgeAdmin.Upload && backupridgeAdmin.Upload.init) backupridgeAdmin.Upload.init('backupridge-upload-modal');
+  }
+
+  /**
+   * Scan the server for unregistered backup datasets. Shared by the same entry
+   * points as handleImportBackupTrigger() above.
+   *
+   * @param {HTMLElement} scanBackupsBtn The clicked trigger, disabled for the duration of the scan.
+   * @return {void}
+   */
+  function handleScanBackupsTrigger(scanBackupsBtn) {
+    scanBackupsBtn.disabled = true;
+    if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('info', t('scanning_backups', 'Scanning for backups...'));
+    backupridgeAdmin.Core.ajax('backupridge_scan_unregistered_backups', {}, function(res) {
+      scanBackupsBtn.disabled = false;
+      if (res && res.success) {
+        const reg = (res.data && res.data.registered) || 0;
+        const skip = (res.data && res.data.skipped) || 0;
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show(
+            'success',
+            formatWithTwoInts(
+              t('scan_complete_summary', 'Scan complete. Registered %1$d, skipped %2$d.'),
+              reg,
+              skip
+            )
+          );
+        }
+        if (backupridgeAdmin.Dashboard && backupridgeAdmin.Dashboard.loadBackupList) {
+          backupridgeAdmin.Dashboard.loadBackupList(1);
+        }
+      } else {
+        const msg = (res && res.data && res.data.message) ? res.data.message : t('scan_failed', 'Scan failed.');
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+      }
+    });
+  }
+
+  /**
    * Bind event listeners
    */
   backupridgeAdmin.Dashboard.bindEvents = function() {
@@ -725,6 +821,82 @@
         }
       });
     }
+    // #718: post-restore "unreliable URL detection" notice -- prefills and focuses the
+    // ad-hoc URL Search & Replace card below instead of firing the AJAX call itself,
+    // since the old/new URLs shown here are only a best-effort guess.
+    var urlMismatchCheckBtn = document.getElementById('backupridge-restore-url-mismatch-check');
+    if (urlMismatchCheckBtn) {
+      urlMismatchCheckBtn.addEventListener('click', function() {
+        var mismatchEl = document.getElementById('backupridge-restore-url-mismatch');
+        var oldInput = document.getElementById('backupridge-url-search-replace-old');
+        var newInput = document.getElementById('backupridge-url-search-replace-new');
+        if (mismatchEl && oldInput) {
+          oldInput.value = mismatchEl.dataset.oldSiteUrl || '';
+        }
+        if (mismatchEl && newInput) {
+          newInput.value = mismatchEl.dataset.newSiteUrl || '';
+        }
+        if (typeof backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState === 'function') {
+          backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState();
+        }
+        var card = document.getElementById('backupridge-url-search-replace-card');
+        if (card && typeof card.scrollIntoView === 'function') {
+          card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        if (oldInput) {
+          oldInput.focus();
+        }
+      });
+    }
+
+    // #718: ad-hoc URL Search & Replace card -- Run button enabled only once both URL
+    // fields are non-empty and the acknowledgment checkbox is checked (mirrors
+    // updateRestoreStartBtnState's enable-on-acknowledge pattern above).
+    var urlSrOld = document.getElementById('backupridge-url-search-replace-old');
+    var urlSrNew = document.getElementById('backupridge-url-search-replace-new');
+    var urlSrAck = document.getElementById('backupridge-url-search-replace-ack');
+    var urlSrRunBtn = document.getElementById('backupridge-url-search-replace-run');
+    backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState = function() {
+      if (!urlSrRunBtn) {
+        return;
+      }
+      var hasOld = !!urlSrOld && urlSrOld.value.trim().length > 0;
+      var hasNew = !!urlSrNew && urlSrNew.value.trim().length > 0;
+      var acked = !!urlSrAck && urlSrAck.checked;
+      urlSrRunBtn.disabled = !(hasOld && hasNew && acked);
+    };
+    [urlSrOld, urlSrNew].forEach(function(inputEl) {
+      if (inputEl) {
+        inputEl.addEventListener('input', backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState);
+      }
+    });
+    if (urlSrAck) {
+      urlSrAck.addEventListener('change', backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState);
+    }
+    if (urlSrRunBtn) {
+      urlSrRunBtn.addEventListener('click', function() {
+        var oldUrl = urlSrOld.value.trim();
+        var newUrl = urlSrNew.value.trim();
+        urlSrRunBtn.disabled = true;
+        backupridgeAdmin.Dashboard.runSearchReplacePair(oldUrl, newUrl, function(res) {
+          var resultEl = document.getElementById('backupridge-url-search-replace-result');
+          if (res && res.success) {
+            var n = (res.data && res.data.replacements) || 0;
+            if (resultEl) {
+              resultEl.textContent = formatWithInt(t('search_replace_done_count', '%d replacements made.'), n);
+            }
+            if (backupridgeAdmin.Toast) {
+              backupridgeAdmin.Toast.show('success', t('search_replace_success', 'URLs replaced.'));
+            }
+          } else {
+            if (backupridgeAdmin.Toast) {
+              backupridgeAdmin.Toast.show('error', (res && res.data && res.data.message) || t('search_replace_failed', 'Search & replace failed.'));
+            }
+          }
+          backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState();
+        });
+      });
+    }
     if (restoreConfirmInput) {
       restoreConfirmInput.addEventListener('input', updateRestoreStartBtnState);
     }
@@ -742,46 +914,19 @@
       });
     }
 
-    // Import Backup: open upload modal and init Plupload
-    const importBackupBtn = document.getElementById('backupridge-import-backup-btn');
-    if (importBackupBtn) {
-      importBackupBtn.addEventListener('click', function() {
-        if (backupridgeAdmin.Modal) backupridgeAdmin.Modal.open('backupridge-upload-modal');
-        if (backupridgeAdmin.Upload && backupridgeAdmin.Upload.resetModalState) backupridgeAdmin.Upload.resetModalState();
-        if (backupridgeAdmin.Upload && backupridgeAdmin.Upload.init) backupridgeAdmin.Upload.init('backupridge-upload-modal');
-      });
-    }
-    // Scan for backups: register any datasets already on disk.
-    const scanBackupsBtn = document.getElementById('backupridge-scan-backups-btn');
-    if (scanBackupsBtn) {
+    // Import Backup: open upload modal and init Plupload.
+    // Bound by class, not id: the history empty state offers the same action as a recovery route
+    // for a rebuilt site (#716), and both entry points must do exactly one thing.
+    document.querySelectorAll('.backupridge-import-backup-trigger').forEach(function(importBackupBtn) {
+      importBackupBtn.addEventListener('click', handleImportBackupTrigger);
+    });
+    // Scan for backups: register any datasets already on disk. Bound by class for the same
+    // reason as the import trigger above.
+    document.querySelectorAll('.backupridge-scan-backups-trigger').forEach(function(scanBackupsBtn) {
       scanBackupsBtn.addEventListener('click', function() {
-        scanBackupsBtn.disabled = true;
-        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('info', t('scanning_backups', 'Scanning for backups...'));
-        backupridgeAdmin.Core.ajax('backupridge_scan_unregistered_backups', {}, function(res) {
-          scanBackupsBtn.disabled = false;
-          if (res && res.success) {
-            const reg = (res.data && res.data.registered) || 0;
-            const skip = (res.data && res.data.skipped) || 0;
-            if (backupridgeAdmin.Toast) {
-              backupridgeAdmin.Toast.show(
-                'success',
-                formatWithTwoInts(
-                  t('scan_complete_summary', 'Scan complete. Registered %1$d, skipped %2$d.'),
-                  reg,
-                  skip
-                )
-              );
-            }
-            if (backupridgeAdmin.Dashboard && backupridgeAdmin.Dashboard.loadBackupList) {
-              backupridgeAdmin.Dashboard.loadBackupList(1);
-            }
-          } else {
-            const msg = (res && res.data && res.data.message) ? res.data.message : t('scan_failed', 'Scan failed.');
-            if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
-          }
-        });
+        handleScanBackupsTrigger(scanBackupsBtn);
       });
-    }
+    });
     const uploadModal = document.getElementById('backupridge-upload-modal');
     if (uploadModal) {
       const uploadClose = uploadModal.querySelector('.backupridge-modal__close');
@@ -973,6 +1118,11 @@
     }
     this.updateStatusBar();
     this.updateSetupChecklistStrip();
+    // Dashboard data can land after the stepper was initialised, so re-render
+    // the per-step done states from the fresh checklist state (#709).
+    if (typeof this.syncOnboardingStepperUI === 'function') {
+      this.syncOnboardingStepperUI();
+    }
   };
 
   /**
@@ -1139,6 +1289,10 @@
 
   /**
    * Bind the welcome-banner dismiss button.
+   *
+   * Dismissing the bar only quiets the guide (soft dismissal): it must not
+   * permanently decline onboarding or delete saved wizard progress, which is
+   * what the previous dismissOnboardingWizard() call did (#710).
    */
   backupridgeAdmin.Dashboard.bindWelcomeDismiss = function() {
     var btn = document.getElementById('backupridge-dismiss-welcome');
@@ -1146,36 +1300,52 @@
     if (btn) {
       btn.addEventListener('click', function() {
         try { localStorage.setItem('backupridge_welcome_dismissed', '1'); } catch (e) { /* ignore */ }
-        self.dismissOnboardingWizard();
+        self.snoozeOnboardingWizard();
         self.showStatusState('backupridge-status-bar-empty');
       });
     }
   };
 
   /**
+   * Show/hide the wizard modal through the Modal component when it is loaded,
+   * falling back to the aria attributes it would have set (unit tests, and any
+   * page where modal.js has not attached yet).
+   *
+   * @param {boolean} open True to open, false to close.
+   * @return {void}
+   */
+  function toggleOnboardingWizardModal(open) {
+    var id = 'backupridge-onboarding-wizard-modal';
+    var method = open ? 'open' : 'close';
+    // Every open() path re-enters on the Welcome step's default view (#774): a
+    // restore-branch choice left showing from a previous visit should not be
+    // what greets a user who reopens the guide for fresh setup instead.
+    if (open && typeof backupridgeAdmin.Dashboard.resetOnboardingRestoreBranch === 'function') {
+      backupridgeAdmin.Dashboard.resetOnboardingRestoreBranch();
+    }
+    if (window.backupridgeAdmin && backupridgeAdmin.Modal && typeof backupridgeAdmin.Modal[method] === 'function') {
+      backupridgeAdmin.Modal[method](id);
+      return;
+    }
+    if (window.BackupridgeAdmin && BackupridgeAdmin.Modal && typeof BackupridgeAdmin.Modal[method] === 'function') {
+      BackupridgeAdmin.Modal[method](id);
+      return;
+    }
+    var modal = document.getElementById(id);
+    if (modal) {
+      modal.setAttribute('aria-hidden', open ? 'false' : 'true');
+      modal.setAttribute('aria-modal', open ? 'true' : 'false');
+    }
+  }
+
+  /**
    * Open the onboarding modal (e.g. welcome bar "Open setup guide").
    */
   backupridgeAdmin.Dashboard.openOnboardingWizardModal = function() {
-    var resume = 0;
-    if (typeof backupridgeAdmin.onboardingResumeStep === 'number' && !isNaN(backupridgeAdmin.onboardingResumeStep)) {
-      resume = Math.max(0, Math.min(3, Math.floor(backupridgeAdmin.onboardingResumeStep)));
-    }
     if (typeof backupridgeAdmin.Dashboard.goToOnboardingStep === 'function') {
-      backupridgeAdmin.Dashboard.goToOnboardingStep(resume, true);
+      backupridgeAdmin.Dashboard.goToOnboardingStep(backupridgeAdmin.Dashboard.getOnboardingOpenStep(), true);
     }
-    if (window.backupridgeAdmin && backupridgeAdmin.Modal && typeof backupridgeAdmin.Modal.open === 'function') {
-      backupridgeAdmin.Modal.open('backupridge-onboarding-wizard-modal');
-      return;
-    }
-    if (window.BackupridgeAdmin && BackupridgeAdmin.Modal && typeof BackupridgeAdmin.Modal.open === 'function') {
-      BackupridgeAdmin.Modal.open('backupridge-onboarding-wizard-modal');
-      return;
-    }
-    var modal = document.getElementById('backupridge-onboarding-wizard-modal');
-    if (modal) {
-      modal.setAttribute('aria-hidden', 'false');
-      modal.setAttribute('aria-modal', 'true');
-    }
+    toggleOnboardingWizardModal(true);
   };
 
   /**
@@ -1196,7 +1366,12 @@
     if (hasLastBackup) {
       return false;
     }
-    if (backupridgeAdmin.onboardingDismissed) {
+    if (toBool(backupridgeAdmin.onboardingDismissed)) {
+      return false;
+    }
+    // Closing with X / Esc / backdrop is "not now", not "never": it stops the
+    // auto-open nag (#710) but keeps saved progress and the re-entry points.
+    if (toBool(backupridgeAdmin.onboardingSnoozed)) {
       return false;
     }
     var welcomeDismissed = false;
@@ -1205,50 +1380,82 @@
   };
 
   backupridgeAdmin.Dashboard.maybeShowOnboardingWizard = function() {
-    if (!this.shouldShowOnboardingWizard()) {
+    // Coming back from a hand-off page via "← Back to setup guide" is an explicit
+    // request for the guide (#708), so honour it even when the auto-open rules
+    // would normally stay quiet (e.g. the welcome bar was dismissed earlier).
+    if (!isSetupGuideResumeRequest() && !this.shouldShowOnboardingWizard()) {
       return;
-    }
-    var resume = 0;
-    if (typeof backupridgeAdmin.onboardingResumeStep === 'number' && !isNaN(backupridgeAdmin.onboardingResumeStep)) {
-      resume = Math.max(0, Math.min(3, Math.floor(backupridgeAdmin.onboardingResumeStep)));
     }
     if (typeof backupridgeAdmin.Dashboard.goToOnboardingStep === 'function') {
-      backupridgeAdmin.Dashboard.goToOnboardingStep(resume, true);
+      backupridgeAdmin.Dashboard.goToOnboardingStep(backupridgeAdmin.Dashboard.getOnboardingOpenStep(), true);
     }
-    if (window.backupridgeAdmin && backupridgeAdmin.Modal && typeof backupridgeAdmin.Modal.open === 'function') {
-      backupridgeAdmin.Modal.open('backupridge-onboarding-wizard-modal');
-      return;
-    }
-    if (window.BackupridgeAdmin && BackupridgeAdmin.Modal && typeof BackupridgeAdmin.Modal.open === 'function') {
-      BackupridgeAdmin.Modal.open('backupridge-onboarding-wizard-modal');
-      return;
-    }
-    var modal = document.getElementById('backupridge-onboarding-wizard-modal');
-    if (modal) {
-      modal.setAttribute('aria-hidden', 'false');
-      modal.setAttribute('aria-modal', 'true');
-    }
+    toggleOnboardingWizardModal(true);
   };
 
+  /**
+   * Permanent dismissal (Skip / Finish): the guide stops auto-opening for good,
+   * but the saved step is kept so re-entering from the checklist strip resumes
+   * where the user left off (#710).
+   */
   backupridgeAdmin.Dashboard.dismissOnboardingWizard = function() {
     backupridgeAdmin.onboardingDismissed = true;
     backupridgeAdmin.Core.ajax('backupridge_dismiss_onboarding', {}, function() {});
     if (typeof backupridgeAdmin.Dashboard.updateSetupChecklistStrip === 'function') {
       backupridgeAdmin.Dashboard.updateSetupChecklistStrip();
     }
-    if (window.backupridgeAdmin && backupridgeAdmin.Modal && typeof backupridgeAdmin.Modal.close === 'function') {
-      backupridgeAdmin.Modal.close('backupridge-onboarding-wizard-modal');
+    toggleOnboardingWizardModal(false);
+  };
+
+  /**
+   * Soft dismissal ("not now"): suppress the auto-open on later Dashboard loads
+   * without marking onboarding as declined and without touching saved progress.
+   */
+  backupridgeAdmin.Dashboard.snoozeOnboardingWizard = function() {
+    if (toBool(backupridgeAdmin.onboardingSnoozed)) {
       return;
     }
-    if (window.BackupridgeAdmin && BackupridgeAdmin.Modal && typeof BackupridgeAdmin.Modal.close === 'function') {
-      BackupridgeAdmin.Modal.close('backupridge-onboarding-wizard-modal');
-      return;
+    backupridgeAdmin.onboardingSnoozed = true;
+    if (backupridgeAdmin.Core && typeof backupridgeAdmin.Core.ajax === 'function') {
+      backupridgeAdmin.Core.ajax('backupridge_snooze_onboarding', {}, function() {});
     }
+    if (typeof backupridgeAdmin.Dashboard.updateSetupChecklistStrip === 'function') {
+      backupridgeAdmin.Dashboard.updateSetupChecklistStrip();
+    }
+  };
+
+  /**
+   * The generic Modal close paths (header X, Esc, backdrop) only hide the dialog.
+   * Treat them as a soft dismissal so the wizard does not reopen on every
+   * Dashboard visit (#710). Skip/Finish already persisted the permanent flag.
+   */
+  backupridgeAdmin.Dashboard.bindOnboardingSoftClose = function() {
     var modal = document.getElementById('backupridge-onboarding-wizard-modal');
-    if (modal) {
-      modal.setAttribute('aria-hidden', 'true');
-      modal.setAttribute('aria-modal', 'false');
+    if (!modal || modal.getAttribute('data-onboarding-softclose-bound') === '1') {
+      return;
     }
+    modal.setAttribute('data-onboarding-softclose-bound', '1');
+    var self = this;
+    var softClose = function() {
+      if (toBool(backupridgeAdmin.onboardingDismissed)) {
+        return;
+      }
+      self.snoozeOnboardingWizard();
+    };
+    var closeBtn = modal.querySelector('.backupridge-modal__close');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', softClose);
+    }
+    var backdrop = modal.querySelector('.backupridge-modal__backdrop');
+    if (backdrop) {
+      backdrop.addEventListener('click', softClose);
+    }
+    // Registered before Modal.trapFocus binds its own handler, so aria-hidden is
+    // still "false" here — i.e. this only fires for an Esc that actually closes.
+    modal.addEventListener('keydown', function(e) {
+      if ('Escape' === e.key && 'true' !== modal.getAttribute('aria-hidden')) {
+        softClose();
+      }
+    });
   };
 
   /**
@@ -1293,14 +1500,14 @@
    * @return {boolean}
    */
   backupridgeAdmin.Dashboard.shouldShowSetupChecklistStrip = function() {
-    if (backupridgeAdmin.setupStripDismissed) {
+    if (toBool(backupridgeAdmin.setupStripDismissed)) {
       return false;
     }
     var st = backupridgeAdmin.Dashboard.getSetupChecklistState();
     if (st.done >= st.total) {
       return false;
     }
-    if (backupridgeAdmin.onboardingDismissed) {
+    if (toBool(backupridgeAdmin.onboardingDismissed)) {
       return true;
     }
     if (typeof backupridgeAdmin.Dashboard.shouldShowOnboardingWizard === 'function' &&
@@ -1340,6 +1547,15 @@
   };
 
   backupridgeAdmin.Dashboard.bindSetupChecklistStrip = function() {
+    // The strip is the visible re-entry point to the guide after any dismissal
+    // (#710) — without it, Ctrl+K's command palette is the only way back.
+    var openBtn = document.getElementById('backupridge-setup-strip-open-guide');
+    if (openBtn && openBtn.getAttribute('data-setup-bound') !== '1') {
+      openBtn.setAttribute('data-setup-bound', '1');
+      openBtn.addEventListener('click', function() {
+        backupridgeAdmin.Dashboard.openOnboardingWizardModal();
+      });
+    }
     var btn = document.getElementById('backupridge-setup-strip-dismiss');
     if (!btn || btn.getAttribute('data-setup-bound') === '1') {
       return;
@@ -1355,9 +1571,127 @@
   };
 
   /**
+   * Bind the one-time offsite-protection card's dismiss button (#311). PHP
+   * already decides whether to render the card at all, so this only needs to
+   * persist the dismissal and remove it from view.
+   */
+  backupridgeAdmin.Dashboard.bindOffsiteCardDismiss = function() {
+    var card = document.getElementById('backupridge-offsite-card');
+    var btn = document.getElementById('backupridge-offsite-card-dismiss');
+    if (!card || !btn) {
+      return;
+    }
+    btn.addEventListener('click', function() {
+      card.parentNode.removeChild(card);
+      if (backupridgeAdmin.Core && typeof backupridgeAdmin.Core.ajax === 'function') {
+        backupridgeAdmin.Core.ajax('backupridge_dismiss_offsite_card', {}, function() {});
+      }
+    });
+  };
+
+  /**
    * Onboarding stepper: multi-step welcome flow (4 steps).
    */
   backupridgeAdmin.Dashboard.ONBOARDING_STEP_LAST_INDEX = 3;
+
+  /**
+   * Setup task each wizard step stands for. Step 0 (Welcome) has no task, so it
+   * is never rendered as complete.
+   *
+   * @type {Array<?string>}
+   */
+  backupridgeAdmin.Dashboard.ONBOARDING_STEP_TASKS = [null, 'schedule', 'storage', 'backup'];
+
+  /**
+   * Completion flags per step index, reusing the same state the "Finish setup"
+   * checklist strip is driven from (#709).
+   *
+   * @return {Array<boolean>}
+   */
+  backupridgeAdmin.Dashboard.getOnboardingStepCompletion = function() {
+    var st = backupridgeAdmin.Dashboard.getSetupChecklistState();
+    var byTask = { schedule: st.scheduleOk, storage: st.storageOk, backup: st.backupOk };
+    var tasks = backupridgeAdmin.Dashboard.ONBOARDING_STEP_TASKS;
+    var out = [];
+    var i;
+    for (i = 0; i < tasks.length; i++) {
+      out.push(tasks[i] ? !!byTask[tasks[i]] : false);
+    }
+    return out;
+  };
+
+  /**
+   * First step whose task is still outstanding, or the last step when the user
+   * has already finished all three.
+   *
+   * @return {number}
+   */
+  backupridgeAdmin.Dashboard.getFirstIncompleteOnboardingStep = function() {
+    var done = backupridgeAdmin.Dashboard.getOnboardingStepCompletion();
+    var lastIdx = backupridgeAdmin.Dashboard.ONBOARDING_STEP_LAST_INDEX;
+    var i;
+    for (i = 1; i <= lastIdx; i++) {
+      if (!done[i]) {
+        return i;
+      }
+    }
+    return lastIdx;
+  };
+
+  /**
+   * Step the wizard should open at: the first outstanding task, with the saved
+   * step winning when the user had already advanced past it (#709). A user who
+   * never left Welcome still gets Welcome.
+   *
+   * @return {number}
+   */
+  backupridgeAdmin.Dashboard.getOnboardingOpenStep = function() {
+    var saved = getOnboardingResumeStep();
+    if (saved <= 0) {
+      return 0;
+    }
+    return Math.max(saved, backupridgeAdmin.Dashboard.getFirstIncompleteOnboardingStep());
+  };
+
+  /**
+   * @param {HTMLElement} el     Element to show or hide.
+   * @param {boolean}     hidden True to hide.
+   * @return {void}
+   */
+  function toggleHidden(el, hidden) {
+    if (hidden) {
+      el.setAttribute('hidden', 'hidden');
+    } else {
+      el.removeAttribute('hidden');
+    }
+  }
+
+  /**
+   * Render a step panel as done or outstanding: reveal the "already done" note
+   * and demote its hand-off CTA to a review action, so a user returning from
+   * Settings sees that the task landed instead of the identical panel (#709).
+   *
+   * @param {HTMLElement} panel    Step panel element.
+   * @param {boolean}     complete Whether this step's task is done.
+   * @return {void}
+   */
+  function applyOnboardingStepCompletion(panel, complete) {
+    panel.classList.toggle('is-complete', complete);
+    var note = panel.querySelector('[data-onboarding-step-done]');
+    if (note) {
+      toggleHidden(note, !complete);
+    }
+    var cta = panel.querySelector('[data-onboarding-step-cta]');
+    if (!cta) {
+      return;
+    }
+    var label = cta.getAttribute(complete ? 'data-label-review' : 'data-label-default');
+    if (label) {
+      cta.textContent = label;
+    }
+    cta.classList.toggle('backupridge-btn--secondary', !complete);
+    cta.classList.toggle('backupridge-btn--ghost', complete);
+  }
 
   backupridgeAdmin.Dashboard.resetOnboardingStepper = function() {
     backupridgeAdmin.Dashboard._onboardingCurrentStep = 0;
@@ -1382,6 +1716,7 @@
     var dots = document.querySelectorAll('[data-onboarding-step-dot]');
     var backBtn = document.getElementById('backupridge-onboarding-back-btn');
     var nextBtn = document.getElementById('backupridge-onboarding-next-btn');
+    var completion = backupridgeAdmin.Dashboard.getOnboardingStepCompletion();
     var pi;
     for (pi = 0; pi < panels.length; pi++) {
       var p = panels[pi];
@@ -1393,15 +1728,22 @@
         p.setAttribute('hidden', 'hidden');
         p.removeAttribute('aria-current');
       }
+      applyOnboardingStepCompletion(p, !!completion[pidx]);
     }
     var di;
     for (di = 0; di < dots.length; di++) {
       var d = dots[di];
       var didx = parseInt(d.getAttribute('data-onboarding-step-dot'), 10);
       var active = didx === step;
+      var dotDone = !!completion[didx];
       d.classList.toggle('is-active', active);
+      d.classList.toggle('is-complete', dotDone);
       d.setAttribute('aria-selected', active ? 'true' : 'false');
       d.setAttribute('tabindex', active ? '0' : '-1');
+      var dotDoneLabel = d.querySelector('[data-onboarding-dot-done]');
+      if (dotDoneLabel) {
+        toggleHidden(dotDoneLabel, !dotDone);
+      }
     }
     if (backBtn) {
       if (step > 0) {
@@ -1438,18 +1780,138 @@
     }
   };
 
+  /**
+   * The dots are announced as tabs and carry a roving tabindex, so they have to
+   * actually activate their step — before this they were dead UI (#710).
+   *
+   * @return {void}
+   */
+  backupridgeAdmin.Dashboard.bindOnboardingStepDots = function() {
+    var self = this;
+    var dots = document.querySelectorAll('[data-onboarding-step-dot]');
+    var lastIdx = backupridgeAdmin.Dashboard.ONBOARDING_STEP_LAST_INDEX;
+    var focusDot = function(idx) {
+      var target = document.querySelector('[data-onboarding-step-dot="' + idx + '"]');
+      if (target && typeof target.focus === 'function') {
+        target.focus();
+      }
+    };
+    var di;
+    for (di = 0; di < dots.length; di++) {
+      var dot = dots[di];
+      if (dot.getAttribute('data-onboarding-dot-bound') === '1') {
+        continue;
+      }
+      dot.setAttribute('data-onboarding-dot-bound', '1');
+      dot.addEventListener('click', function() {
+        var idx = parseInt(this.getAttribute('data-onboarding-step-dot'), 10);
+        if (!isNaN(idx)) {
+          self.goToOnboardingStep(idx);
+        }
+      });
+      dot.addEventListener('keydown', function(e) {
+        var idx = parseInt(this.getAttribute('data-onboarding-step-dot'), 10);
+        if (isNaN(idx)) {
+          return;
+        }
+        var target = null;
+        if ('ArrowRight' === e.key || 'ArrowDown' === e.key) {
+          target = idx < lastIdx ? idx + 1 : 0;
+        } else if ('ArrowLeft' === e.key || 'ArrowUp' === e.key) {
+          target = idx > 0 ? idx - 1 : lastIdx;
+        } else if ('Home' === e.key) {
+          target = 0;
+        } else if ('End' === e.key) {
+          target = lastIdx;
+        }
+        if (null === target) {
+          return;
+        }
+        e.preventDefault();
+        self.goToOnboardingStep(target);
+        focusDot(target);
+      });
+    }
+  };
+
+  /**
+   * Reset the Welcome step (#774) to its default view, hiding the restore-branch
+   * panel. Called whenever the wizard (re)opens, and by the panel's own "Back"
+   * link.
+   *
+   * @return {void}
+   */
+  backupridgeAdmin.Dashboard.resetOnboardingRestoreBranch = function() {
+    var defaultView = document.querySelector('[data-onboarding-welcome-default]');
+    var restoreView = document.querySelector('[data-onboarding-welcome-restore]');
+    if (defaultView) defaultView.hidden = false;
+    if (restoreView) restoreView.hidden = true;
+  };
+
+  /**
+   * Welcome step restore/move branch (#774, remaining scope of #716's ask 2).
+   * A user who already has BackupRidge backups elsewhere should not be pushed
+   * through the fresh-setup schedule/storage/first-backup steps. Toggling
+   * reveals the same three recovery actions as the Backup History empty state
+   * (#716/#732); the two in-page actions (Import, Scan) close this modal first
+   * so the two dialogs never stack.
+   *
+   * @return {void}
+   */
+  backupridgeAdmin.Dashboard.bindOnboardingRestoreBranch = function() {
+    var toggleBtn = document.querySelector('[data-onboarding-restore-toggle]');
+    var backBtn = document.querySelector('[data-onboarding-restore-back]');
+    var importBtn = document.getElementById('backupridge-onboarding-restore-import-btn');
+    var scanBtn = document.getElementById('backupridge-onboarding-restore-scan-btn');
+    var self = this;
+
+    if (toggleBtn && toggleBtn.getAttribute('data-onboarding-restore-bound') !== '1') {
+      toggleBtn.setAttribute('data-onboarding-restore-bound', '1');
+      toggleBtn.addEventListener('click', function() {
+        var defaultView = document.querySelector('[data-onboarding-welcome-default]');
+        var restoreView = document.querySelector('[data-onboarding-welcome-restore]');
+        if (defaultView) defaultView.hidden = true;
+        if (restoreView) restoreView.hidden = false;
+      });
+    }
+    if (backBtn && backBtn.getAttribute('data-onboarding-restore-bound') !== '1') {
+      backBtn.setAttribute('data-onboarding-restore-bound', '1');
+      backBtn.addEventListener('click', function() {
+        self.resetOnboardingRestoreBranch();
+      });
+    }
+    // These two buttons deliberately do not carry the shared
+    // .backupridge-import-backup-trigger / .backupridge-scan-backups-trigger
+    // classes: closing this modal must run before the shared handler opens the
+    // upload modal, and Modal.close() unconditionally clears the module's
+    // active-modal/focus-trap state, which would clobber a modal opened first.
+    if (importBtn && importBtn.getAttribute('data-onboarding-restore-bound') !== '1') {
+      importBtn.setAttribute('data-onboarding-restore-bound', '1');
+      importBtn.addEventListener('click', function() {
+        toggleOnboardingWizardModal(false);
+        handleImportBackupTrigger();
+      });
+    }
+    if (scanBtn && scanBtn.getAttribute('data-onboarding-restore-bound') !== '1') {
+      scanBtn.setAttribute('data-onboarding-restore-bound', '1');
+      scanBtn.addEventListener('click', function() {
+        toggleOnboardingWizardModal(false);
+        handleScanBackupsTrigger(scanBtn);
+      });
+    }
+  };
+
   backupridgeAdmin.Dashboard.initOnboardingStepper = function() {
     var self = this;
     var root = document.querySelector('[data-onboarding-stepper]');
     if (!root) {
       return;
     }
-    var resume = 0;
-    if (typeof backupridgeAdmin.onboardingResumeStep === 'number' && !isNaN(backupridgeAdmin.onboardingResumeStep)) {
-      resume = Math.max(0, Math.min(3, Math.floor(backupridgeAdmin.onboardingResumeStep)));
-    }
-    this._onboardingCurrentStep = resume;
+    this._onboardingCurrentStep = this.getOnboardingOpenStep();
     this.syncOnboardingStepperUI();
+    this.bindOnboardingStepDots();
+    this.bindOnboardingSoftClose();
+    this.bindOnboardingRestoreBranch();
     var backBtn = document.getElementById('backupridge-onboarding-back-btn');
     var nextBtn = document.getElementById('backupridge-onboarding-next-btn');
     var skipBtn = document.getElementById('backupridge-onboarding-skip-btn');
@@ -5245,6 +5707,51 @@
   };
 
   /**
+   * Run one old->new URL search-replace pair via the existing backupridge_search_replace
+   * endpoint (#718). Must use Core.ajax (sends backupridgeAdmin.nonce as "security") --
+   * the migration.js-local ajax() helper sends a different nonce action and would fail
+   * this handler's verification.
+   *
+   * @param {string} oldUrl
+   * @param {string} newUrl
+   * @param {function(object): void} callback
+   * @return {void}
+   */
+  backupridgeAdmin.Dashboard.runSearchReplacePair = function(oldUrl, newUrl, callback) {
+    backupridgeAdmin.Core.ajax('backupridge_search_replace', { old_url: oldUrl, new_url: newUrl }, callback);
+  };
+
+  /**
+   * Show/hide the post-restore "unreliable URL detection" notice (#718). This is an
+   * informational nudge, not a one-click actioner: the old/new URLs are a best-effort
+   * guess (no manifest was available), so the button prefills the ad-hoc URL Search &
+   * Replace card for the user to review/confirm rather than firing the AJAX call itself.
+   *
+   * @param {?{old_site_url: string, new_site_url: string, old_home_url: string, new_home_url: string}} mismatch
+   * @return {void}
+   */
+  backupridgeAdmin.Dashboard.showRestoreUrlMismatchPrompt = function(mismatch) {
+    var el = document.getElementById('backupridge-restore-url-mismatch');
+    if (!el) {
+      return;
+    }
+    if (!mismatch) {
+      el.style.display = 'none';
+      el.setAttribute('hidden', '');
+      return;
+    }
+    el.dataset.oldSiteUrl = mismatch.old_site_url || '';
+    el.dataset.newSiteUrl = mismatch.new_site_url || '';
+    var textEl = document.getElementById('backupridge-restore-url-mismatch-text');
+    if (textEl) {
+      var tmpl = t('restoreUrlMismatchPrompt', "We couldn't confirm this backup's original URL. If it came from %1$s, replace it with %2$s below.");
+      textEl.textContent = formatWithTwoStrings(tmpl, mismatch.old_site_url || '?', mismatch.new_site_url || '?');
+    }
+    el.style.display = '';
+    el.removeAttribute('hidden');
+  };
+
+  /**
    * Show post-restore completion summary (success or warnings).
    *
    * @param {object} self Dashboard instance.
@@ -5253,7 +5760,7 @@
    * @param {boolean} hasWarnings Whether warnings should be shown.
    * @return {void}
    */
-  backupridgeAdmin.Dashboard.showRestoreCompletionPanel = function(self, jobId, warnings, hasWarnings, preRestoreSnapshotCreated) {
+  backupridgeAdmin.Dashboard.showRestoreCompletionPanel = function(self, jobId, warnings, hasWarnings, preRestoreSnapshotCreated, searchReplaceMismatch) {
     var interactive = document.getElementById('backupridge-restore-interactive-fields');
     var progSec = document.getElementById('backupridge-restore-progress-section');
     var statusMsg = document.getElementById('backupridge-restore-status-message');
@@ -5344,6 +5851,7 @@
         preNote.setAttribute('hidden', '');
       }
     }
+    backupridgeAdmin.Dashboard.showRestoreUrlMismatchPrompt(searchReplaceMismatch || null);
     self.currentRestoreCompletionJobId = jobId;
   };
 
@@ -5478,7 +5986,7 @@
 
     this.resetRestoreModalLayout();
     if (backupNameEl) {
-      backupNameEl.textContent = t('restore_from_archive_hint', 'Upload a backup archive (.zip or .tar) to restore from.');
+      backupNameEl.textContent = t('restore_from_archive_hint', 'Upload a backup archive (.zip) to restore from.');
     }
     if (sourceSection) sourceSection.style.display = '';
     if (sourceOptionsEl) {
@@ -5968,7 +6476,7 @@
           }
           backupridgeAdmin.Dashboard.loadBackupList(backupridgeAdmin.Dashboard.pagination.page);
           backupridgeAdmin.Dashboard.updateStatusBar();
-          backupridgeAdmin.Dashboard.showRestoreCompletionPanel(self, jobId, warnings, hasWarnings, preRestoreSnapshotCreated);
+          backupridgeAdmin.Dashboard.showRestoreCompletionPanel(self, jobId, warnings, hasWarnings, preRestoreSnapshotCreated, data.search_replace || null);
         } else if (phase === 'failed') {
           if (self.restorePollInterval) {
             clearInterval(self.restorePollInterval);

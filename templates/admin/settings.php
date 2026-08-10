@@ -42,6 +42,12 @@ defined( 'ABSPATH' ) || exit;
 					<span class="backupridge-collapsible__icon dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
 				</button>
 				<div id="backupridge-section-schedule" class="backupridge-collapsible__content" role="region">
+					<?php
+					backupridge_render_setup_guide_notice(
+						'schedule',
+						__( 'Turn on automatic backups below, pick a frequency, then save. Return to the Dashboard to continue setup.', 'backupridge' )
+					);
+					?>
 					<?php if ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) : ?>
 					<div class="backupridge-warning-box backupridge-schedule-wp-cron-disabled-notice" role="status">
 						<div class="backupridge-warning-box__content">
@@ -533,16 +539,6 @@ defined( 'ABSPATH' ) || exit;
 					<span class="backupridge-collapsible__icon dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
 				</button>
 				<div id="backupridge-section-archive" class="backupridge-collapsible__content" role="region">
-					<div class="backupridge-form-group">
-						<label for="backupridge-archive-format" class="backupridge-form-group__label">
-							<?php esc_html_e( 'Archive format:', 'backupridge' ); ?>
-						</label>
-						<select id="backupridge-archive-format" name="archive_format" class="backupridge-input backupridge-input--medium">
-							<option value="zip" selected><?php esc_html_e( 'ZIP', 'backupridge' ); ?></option>
-							<option value="tar.gz"><?php esc_html_e( 'TAR.GZ', 'backupridge' ); ?></option>
-						</select>
-					</div>
-
 					<div class="backupridge-form-group">
 						<label for="backupridge-archive-max-size" class="backupridge-form-group__label">
 							<?php esc_html_e( 'Maximum archive size:', 'backupridge' ); ?>
@@ -1114,6 +1110,54 @@ defined( 'ABSPATH' ) || exit;
 							<input type="number" id="backupridge-log-retention" name="log_retention_days" class="backupridge-input" min="1" max="365" value="30">
 							<span class="backupridge-form-group__unit"><?php esc_html_e( 'days', 'backupridge' ); ?></span>
 						</div>
+					</div>
+				</div>
+			</div>
+
+			<!-- Section: Pre-update backups (Expanded) -->
+			<div class="backupridge-collapsible" data-default="open">
+				<button type="button" class="backupridge-collapsible__header" aria-expanded="true" aria-controls="backupridge-section-pre-update">
+					<h2 class="backupridge-collapsible__title"><?php esc_html_e( 'Pre-update backups', 'backupridge' ); ?></h2>
+					<span class="backupridge-collapsible__icon dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
+				</button>
+				<div id="backupridge-section-pre-update" class="backupridge-collapsible__content" role="region">
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-pre-update-snapshot-enabled">
+							<input type="checkbox" id="backupridge-pre-update-snapshot-enabled" name="pre_update_snapshot_enabled" class="backupridge-toggle__input" checked>
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Back up before updates', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Take a quick restore point before a plugin, theme, or core update runs, so you can roll back with one click if something breaks.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-pre-update-snapshot-include-database">
+							<input type="checkbox" id="backupridge-pre-update-snapshot-include-database" name="pre_update_snapshot_include_database" class="backupridge-toggle__input" checked>
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Include the database', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Updates commonly run database migrations. Turn this off to protect files only.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-pre-update-snapshot-protect-themes-core">
+							<input type="checkbox" id="backupridge-pre-update-snapshot-protect-themes-core" name="pre_update_snapshot_protect_themes_core" class="backupridge-toggle__input" checked>
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Also protect theme and core updates', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'When off, only plugin updates get a restore point.', 'backupridge' ); ?>
+						</p>
 					</div>
 				</div>
 			</div>

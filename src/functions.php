@@ -525,6 +525,29 @@ function backupridge_verify_ajax_request( string $action = 'backupridge_nonce' )
 }
 
 /**
+ * Verify a pre-update snapshot AJAX request's nonce (#781, part of epic #778).
+ *
+ * NonceVerification sniff can trace the check through a named global function.
+ *
+ * Deliberately does NOT check backupridge_admin_capability() (manage_options): this endpoint
+ * is dispatched from the plugins/themes/update-core screens, which WordPress itself gates on
+ * update_plugins/update_themes/update_core -- a user who can trigger an update from those
+ * screens must be able to trigger the snapshot that protects it, even on a site where a
+ * custom role grants update capabilities without manage_options. The caller
+ * (PreUpdateSnapshotAjaxHandler) checks the specific capability required by the requested
+ * target types after this nonce check passes.
+ *
+ * @since 1.34.0
+ *
+ * @return void Sends JSON 403 and exits on failure.
+ */
+function backupridge_verify_pre_update_ajax_nonce(): void {
+	if ( ! \check_ajax_referer( 'backupridge_pre_update_nonce', 'security', false ) ) {
+		\wp_send_json_error( [ 'message' => \__( 'Invalid security token.', 'backupridge' ), 'code' => 403 ], 403 );
+	}
+}
+
+/**
  * Verify an admin file-download request: nonce + capability gate.
  *
  * Like backupridge_verify_ajax_request() but uses wp_die() (HTML) instead of
@@ -619,6 +642,53 @@ function backupridge_get_upgrade_url( string $surface, ?string $plan = null ): s
 		$args['plan'] = $plan;
 	}
 	return add_query_arg( $args, backupridge_get_store_url() );
+}
+
+/**
+ * Whether any non-local storage destination is configured.
+ *
+ * Used to gate the offsite-protection dashboard card (#311): the card's copy
+ * ("your backup is stored on this server only") would be misleading once the
+ * site already has a remote destination set up.
+ *
+ * @since 1.34.0
+ *
+ * @return bool True when at least one configured provider is not 'local'.
+ */
+function backupridge_has_remote_storage_configured(): bool {
+	$settings  = get_option( 'backupridge_settings', [] );
+	$providers = is_array( $settings ) ? ( $settings['storage_providers'] ?? [] ) : [];
+	if ( ! is_array( $providers ) ) {
+		return false;
+	}
+	foreach ( $providers as $provider_id => $config ) {
+		$type = is_array( $config ) ? (string) ( $config['type'] ?? $provider_id ) : (string) $provider_id;
+		if ( 'local' !== $type ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Whether the one-time offsite-protection card should render on the dashboard (#311).
+ *
+ * Shown once a site has at least one successful backup and no remote storage
+ * destination configured yet, until the current user dismisses it.
+ *
+ * @since 1.34.0
+ *
+ * @return bool True when the card should render for the current user.
+ */
+function backupridge_should_show_offsite_card(): bool {
+	if ( get_user_meta( get_current_user_id(), 'backupridge_offsite_card_dismissed', true ) ) {
+		return false;
+	}
+	$stats = \BackupRidge\Core\BackupStatsTracker::get_stats();
+	if ( $stats['success_count'] < 1 ) {
+		return false;
+	}
+	return ! backupridge_has_remote_storage_configured();
 }
 
 /**
@@ -1005,6 +1075,127 @@ function backupridge_get_changelog_url(): string {
 		? trim( constant( 'BACKUPRIDGE_CHANGELOG_URL' ) )
 		: 'https://backupridge.com/changelog';
 	return (string) apply_filters( 'backupridge_changelog_url', $default );
+}
+
+/**
+ * Steps of the onboarding setup guide that hand off to another admin page (#708).
+ *
+ * The onboarding wizard (Dashboard) and the setup checklist strip both send the
+ * user to Settings or Remote Storage to complete a step. Those destinations render
+ * a guided-landing notice keyed by the same slug, so the step number, target
+ * section, and instruction text must come from one place.
+ *
+ * `target` is the element ID that gets the highlight pulse on arrival; an empty
+ * string means the notice itself is the only highlight (the Remote Storage page
+ * has no single section to point at).
+ *
+ * @since 1.34.0
+ *
+ * @return array<string, array{step: int, total: int, page: string, target: string}>
+ */
+function backupridge_get_setup_guide_steps(): array {
+	return array(
+		'schedule' => array(
+			'step'   => 2,
+			'total'  => 4,
+			'page'   => 'backupridge-settings',
+			'target' => 'backupridge-section-schedule',
+		),
+		'storage'  => array(
+			'step'   => 3,
+			'total'  => 4,
+			'page'   => 'backupridge-storage',
+			'target' => '',
+		),
+	);
+}
+
+/**
+ * Build the admin URL a setup-guide step hands off to, tagged so the destination
+ * page knows to show its guided-landing notice (#708).
+ *
+ * @since 1.34.0
+ *
+ * @param string $slug Step slug from {@see backupridge_get_setup_guide_steps()}.
+ * @return string Admin URL, or the plain Dashboard URL for an unknown slug.
+ */
+function backupridge_get_setup_guide_url( string $slug ): string {
+	$steps = backupridge_get_setup_guide_steps();
+	if ( ! isset( $steps[ $slug ] ) ) {
+		return admin_url( 'admin.php?page=backupridge-dashboard' );
+	}
+	$url = admin_url( 'admin.php?page=' . $steps[ $slug ]['page'] . '&bur_setup=' . $slug );
+	if ( '' !== $steps[ $slug ]['target'] ) {
+		$url .= '#' . $steps[ $slug ]['target'];
+	}
+	return $url;
+}
+
+/**
+ * Dashboard URL that reopens the onboarding wizard at the step the user left off
+ * on — the "back to setup guide" escape hatch on a handed-off page (#708).
+ *
+ * @since 1.34.0
+ *
+ * @return string Dashboard admin URL.
+ */
+function backupridge_get_setup_guide_return_url(): string {
+	return admin_url( 'admin.php?page=backupridge-dashboard&bur_setup=resume' );
+}
+
+/**
+ * Output the guided-landing notice for one setup-guide step (#708).
+ *
+ * Rendered hidden on every visit and revealed by core JS only when the request
+ * carries the matching `bur_setup` slug. Keeping the reveal in JS avoids reading
+ * `$_GET` here for a purely presentational hint, and keeps the strings in PHP
+ * where translators can see them.
+ *
+ * @since 1.34.0
+ *
+ * @param string $slug        Step slug from {@see backupridge_get_setup_guide_steps()}.
+ * @param string $instruction What to do on this page, already translated.
+ * @return void
+ */
+function backupridge_render_setup_guide_notice( string $slug, string $instruction ): void {
+	$steps = backupridge_get_setup_guide_steps();
+	if ( ! isset( $steps[ $slug ] ) ) {
+		return;
+	}
+	$step   = $steps[ $slug ];
+	$title  = sprintf(
+		/* translators: 1: current step number, 2: total number of steps. */
+		__( 'Setup guide · Step %1$d of %2$d', 'backupridge' ),
+		$step['step'],
+		$step['total']
+	);
+	?>
+	<div
+		class="backupridge-setup-guide"
+		data-setup-guide="<?php echo esc_attr( $slug ); ?>"
+		data-setup-guide-target="<?php echo esc_attr( $step['target'] ); ?>"
+		tabindex="-1"
+		hidden
+		style="display: none;"
+	>
+		<span class="backupridge-setup-guide__icon dashicons dashicons-flag" aria-hidden="true"></span>
+		<div class="backupridge-setup-guide__body">
+			<p class="backupridge-setup-guide__title"><?php echo esc_html( $title ); ?></p>
+			<p class="backupridge-setup-guide__text"><?php echo esc_html( $instruction ); ?></p>
+		</div>
+		<a class="backupridge-setup-guide__back" href="<?php echo esc_url( backupridge_get_setup_guide_return_url() ); ?>">
+			<?php esc_html_e( '← Back to setup guide', 'backupridge' ); ?>
+		</a>
+		<button
+			type="button"
+			class="backupridge-setup-guide__dismiss"
+			data-setup-guide-dismiss
+			aria-label="<?php esc_attr_e( 'Dismiss setup guidance', 'backupridge' ); ?>"
+		>
+			<span class="dashicons dashicons-no-alt" aria-hidden="true"></span>
+		</button>
+	</div>
+	<?php
 }
 
 /**

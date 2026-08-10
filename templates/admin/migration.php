@@ -26,9 +26,7 @@ defined( 'ABSPATH' ) || exit;
 	<main id="backupridge-page-content" class="backupridge-page-content backupridge-migrate-page">
 
 
-			<?php // Free: import wizard + upsell cards. ?>
-			<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/migration/wizard-import.php'; ?>
-
+			<?php // Free: upsell cards (push migration + staging are Pro). ?>
 			<div class="backupridge-migrate-page__offers">
 				<?php
 				backupridge_render_feature_offer(
@@ -67,6 +65,9 @@ defined( 'ABSPATH' ) || exit;
 				?>
 			</div>
 
+
+		<!-- Import pointer card: package imports go via Dashboard -> Import Backup (both builds). -->
+		<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/migration/import-pointer-card.php'; ?>
 
 		<!-- Migration key panel: always visible on destination (both builds). -->
 		<?php require BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/partials/migration/migration-key-panel.php'; ?>

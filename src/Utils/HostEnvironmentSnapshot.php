@@ -88,7 +88,8 @@ class HostEnvironmentSnapshot {
 	 * @return array<string, mixed> PHP configuration snapshot.
 	 */
 	private static function capture_php(): array {
-		$kill_window = HostPerformanceProfile::get_kill_window_seconds();
+		$kill_window      = HostPerformanceProfile::get_kill_window_seconds();
+		$tolerated_window = HostPerformanceProfile::get_tolerated_window_seconds();
 
 		return [
 			'version'                      => PHP_VERSION,
@@ -97,6 +98,7 @@ class HostEnvironmentSnapshot {
 			'max_execution_time'           => TimeoutManager::get_host_max_execution_time(),
 			'plugin_time_limit'            => TimeoutManager::get_applied_time_limit(),
 			'measured_kill_window_seconds' => null !== $kill_window ? (int) \round( $kill_window ) : null,
+			'tolerated_window_seconds'     => null !== $tolerated_window ? (int) \round( $tolerated_window ) : null,
 			'upload_max_filesize'          => (string) \ini_get( 'upload_max_filesize' ),
 			'post_max_size'                => (string) \ini_get( 'post_max_size' ),
 			'max_input_vars'               => (string) \ini_get( 'max_input_vars' ),

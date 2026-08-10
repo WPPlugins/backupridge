@@ -415,14 +415,22 @@ class RestoreAjaxHandler extends AjaxHandler {
 
 		$search_replace = new SearchReplace();
 		$result         = $search_replace->run( $old_url, $new_url );
+		// Also rewrite plugin (custom) tables (#322), matching the parity the
+		// automatic restore-time replace already has (RestoreEngine::maybe_run_search_replace()).
+		$plugin_result = $search_replace->run_plugin_tables( $old_url, $new_url );
+
+		$total_replacements = $result['replacements'] + $plugin_result['replacements'];
+
 		$this->send_success(
 			[
-				'tables_processed' => $result['tables_processed'],
-				'replacements'     => $result['replacements'],
-				'message'          => \sprintf(
+				'tables_processed'    => $result['tables_processed'] + $plugin_result['tables_processed'],
+				'replacements'        => $total_replacements,
+				'core_replacements'   => $result['replacements'],
+				'plugin_replacements' => $plugin_result['replacements'],
+				'message'             => \sprintf(
 					/* translators: %d: number of replacements */
 					\__( 'Search and replace completed: %d replacements.', 'backupridge' ),
-					$result['replacements']
+					$total_replacements
 				),
 			]
 		);

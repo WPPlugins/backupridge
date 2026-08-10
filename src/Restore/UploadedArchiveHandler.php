@@ -2,7 +2,7 @@
 /**
  * Handles uploaded backup archive for restore-from-file (REST-F-002).
  *
- * Validates and stores an uploaded backup archive (.zip or .tar) for use in restore.
+ * Validates and stores an uploaded backup archive (.zip) for use in restore.
  *
  * @package BackupRidge
  * @since 1.0.0
@@ -27,7 +27,7 @@ class UploadedArchiveHandler {
 	 *
 	 * @var array<int, string>
 	 */
-	private const ALLOWED_EXTENSIONS = [ 'zip', 'tar' ];
+	private const ALLOWED_EXTENSIONS = [ 'zip' ];
 
 	/**
 	 * Allowed MIME types for archive upload.
@@ -37,16 +37,8 @@ class UploadedArchiveHandler {
 	private const ALLOWED_MIMES = [
 		'application/zip',
 		'application/x-zip-compressed',
-		'application/x-tar',
 		'application/octet-stream',
 	];
-
-	/**
-	 * Ustar magic bytes at offset 257 in a TAR header.
-	 *
-	 * @var string
-	 */
-	private const USTAR_MAGIC = "ustar\0";
 
 	/**
 	 * WBP base directory.
@@ -69,7 +61,7 @@ class UploadedArchiveHandler {
 	/**
 	 * Handle an uploaded file: validate, move to temp, verify archive integrity.
 	 *
-	 * Supports .zip and .tar archives (bundle downloads may produce either format).
+	 * ZIP is the only accepted archive format (#729).
 	 *
 	 * @since 1.0.0
 	 *
@@ -100,7 +92,7 @@ class UploadedArchiveHandler {
 		$ext = strtolower( pathinfo( $name, PATHINFO_EXTENSION ) );
 		if ( ! in_array( $ext, self::ALLOWED_EXTENSIONS, true ) ) {
 			throw new \RuntimeException(
-				__( 'Only ZIP and TAR archive files are allowed.', 'backupridge' )
+				__( 'Only ZIP archive files are allowed.', 'backupridge' )
 			);
 		}
 
@@ -108,7 +100,7 @@ class UploadedArchiveHandler {
 		$type_lower = strtolower( $type );
 		if ( '' !== $type_lower && ! in_array( $type_lower, $allowed, true ) ) {
 			throw new \RuntimeException(
-				__( 'Invalid file type. Please upload a ZIP or TAR archive.', 'backupridge' )
+				__( 'Invalid file type. Please upload a ZIP archive.', 'backupridge' )
 			);
 		}
 
@@ -166,13 +158,13 @@ class UploadedArchiveHandler {
 	 * @since 1.20.14
 	 *
 	 * @param string $path File path.
-	 * @param string $ext  Lowercase file extension ('zip' or 'tar').
+	 * @param string $ext  Lowercase file extension ('zip').
 	 *
 	 * @return bool True if the file is a valid archive.
 	 */
 	private function validate_archive( string $path, string $ext ): bool {
-		if ( 'tar' === $ext ) {
-			return $this->validate_tar( $path );
+		if ( 'zip' !== $ext ) {
+			return false;
 		}
 
 		if ( ! class_exists( '\ZipArchive' ) ) {
@@ -186,29 +178,6 @@ class UploadedArchiveHandler {
 		}
 		$zip->close();
 		return true;
-	}
-
-	/**
-	 * Validate a TAR file by checking for ustar magic bytes.
-	 *
-	 * @since 1.20.14
-	 *
-	 * @param string $path Path to TAR file.
-	 *
-	 * @return bool True if valid TAR.
-	 */
-	private function validate_tar( string $path ): bool {
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Reading TAR header for validation.
-		$fh = fopen( $path, 'rb' );
-		if ( false === $fh ) {
-			return false;
-		}
-		$header = fread( $fh, 512 );
-		fclose( $fh );
-		if ( strlen( $header ) < 263 ) {
-			return false;
-		}
-		return substr( $header, 257, 6 ) === self::USTAR_MAGIC;
 	}
 
 	/**

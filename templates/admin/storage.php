@@ -27,6 +27,12 @@ defined( 'ABSPATH' ) || exit;
 
 	<!-- Page Content -->
 	<div id="backupridge-page-content" class="backupridge-page-content">
+		<?php
+		backupridge_render_setup_guide_notice(
+			'storage',
+			__( 'Add a provider below so backups are copied off-site. Return to the Dashboard to continue setup.', 'backupridge' )
+		);
+		?>
 		<noscript>
 			<div class="backupridge-notice backupridge-notice--warning">
 				<?php esc_html_e( 'Remote Storage requires JavaScript to manage providers on this page.', 'backupridge' ); ?>

@@ -61,8 +61,13 @@
     // Trap focus
     this.trapFocus(modal);
 
-    // Focus first element
-    if (firstFocusableElement) {
+    // Focus the modal's declared entry point when it has one, so dialogs whose
+    // first focusable element is the header Close button do not start keyboard
+    // and screen-reader users on "Close".
+    const initialFocus = backupridgeAdmin.Modal.resolveInitialFocus(modal);
+    if (initialFocus) {
+      initialFocus.focus();
+    } else if (firstFocusableElement) {
       firstFocusableElement.focus();
     }
 
@@ -101,6 +106,38 @@
     firstFocusableElement = null;
     lastFocusableElement = null;
     previousActiveElement = null;
+  };
+
+  /**
+   * Resolve the element named by data-modal-initial-focus, if any. Hidden
+   * candidates (e.g. the heading of a step panel that is not the current one)
+   * are skipped so a stepper focuses the panel actually on screen.
+   *
+   * @param {HTMLElement} modal Modal root element.
+   * @return {?HTMLElement}
+   */
+  backupridgeAdmin.Modal.resolveInitialFocus = function(modal) {
+    const selector = modal.getAttribute('data-modal-initial-focus');
+    if (!selector) {
+      return null;
+    }
+    let candidates;
+    try {
+      candidates = modal.querySelectorAll(selector);
+    } catch (e) {
+      return null;
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (typeof el.focus !== 'function') {
+        continue;
+      }
+      if (el.hasAttribute('hidden') || el.closest('[hidden]')) {
+        continue;
+      }
+      return el;
+    }
+    return null;
   };
 
   /**

@@ -37,7 +37,10 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_save_dashboard_preferences', [ $this, 'handle_save_dashboard_preferences' ] );
 		\add_action( 'wp_ajax_backupridge_save_dashboard_list_preferences', [ $this, 'handle_save_dashboard_list_preferences' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_onboarding', [ $this, 'handle_dismiss_onboarding' ] );
+		\add_action( 'wp_ajax_backupridge_snooze_onboarding', [ $this, 'handle_snooze_onboarding' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_setup_strip', [ $this, 'handle_dismiss_setup_strip' ] );
+		\add_action( 'wp_ajax_backupridge_dismiss_offsite_card', [ $this, 'handle_dismiss_offsite_card' ] );
+		\add_action( 'wp_ajax_backupridge_dismiss_review_request', [ $this, 'handle_dismiss_review_request' ] );
 		\add_action( 'wp_ajax_backupridge_save_onboarding_step', [ $this, 'handle_save_onboarding_step' ] );
 		\add_action( 'wp_ajax_backupridge_detect_host', [ $this, 'handle_detect_host' ] );
 		\add_action( 'wp_ajax_backupridge_apply_recommended_settings', [ $this, 'handle_apply_recommended_settings' ] );
@@ -506,14 +509,29 @@ class SettingsAjaxHandler extends AjaxHandler {
 	/**
 	 * Handle dismiss_onboarding AJAX request.
 	 *
+	 * The saved step is deliberately kept: re-entering the guide from the setup
+	 * checklist strip after Skip should resume where the user left off (#710).
+	 *
 	 * @return void
 	 * @throws \Exception If request verification fails.
 	 */
 	public function handle_dismiss_onboarding(): void {
 		\backupridge_verify_ajax_request();
 		\update_user_meta( \get_current_user_id(), 'backupridge_onboarding_dismissed', 1 );
-		\delete_user_meta( \get_current_user_id(), 'backupridge_onboarding_last_step' );
 		$this->send_success( [ 'message' => \__( 'Onboarding dismissed.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Soft-dismiss the onboarding wizard ("not now": X / Esc / backdrop / welcome
+	 * bar). Stops the auto-open on later Dashboard loads without declining
+	 * onboarding and without clearing saved progress (#710).
+	 *
+	 * @return void
+	 */
+	public function handle_snooze_onboarding(): void {
+		\backupridge_verify_ajax_request();
+		\update_user_meta( \get_current_user_id(), 'backupridge_onboarding_snoozed', 1 );
+		$this->send_success( [ 'message' => \__( 'Setup guide hidden.', 'backupridge' ) ] );
 	}
 
 	/**
@@ -525,6 +543,45 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\backupridge_verify_ajax_request();
 		\update_user_meta( \get_current_user_id(), 'backupridge_setup_strip_dismissed', 1 );
 		$this->send_success( [ 'message' => \__( 'Setup checklist dismissed.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Persist permanent dismissal of the one-time offsite-protection card (#311).
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_offsite_card(): void {
+		\backupridge_verify_ajax_request();
+		\update_user_meta( \get_current_user_id(), 'backupridge_offsite_card_dismissed', 1 );
+		$this->send_success( [ 'message' => \__( 'Dismissed.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Persist a dismissal of the WP.org review-request notice (#311).
+	 *
+	 * `reason` distinguishes the three dismiss actions the notice offers:
+	 * - 'already_did': permanent, the user says they already left a review.
+	 * - 'snooze': re-ask in 30 days.
+	 * - 'dismiss': permanent, the user opted out ("No thanks").
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_review_request(): void {
+		\backupridge_verify_ajax_request();
+		$reason = isset( $_POST['reason'] ) ? \sanitize_text_field( \wp_unslash( $_POST['reason'] ) ) : '';
+		if ( ! \in_array( $reason, [ 'already_did', 'snooze', 'dismiss' ], true ) ) {
+			$reason = 'dismiss';
+		}
+
+		$user_id = \get_current_user_id();
+		if ( 'snooze' === $reason ) {
+			\update_user_meta( $user_id, 'backupridge_review_request_snoozed_until', \time() + 30 * \DAY_IN_SECONDS );
+		} else {
+			\update_user_meta( $user_id, 'backupridge_review_request_dismissed', 1 );
+			\delete_user_meta( $user_id, 'backupridge_review_request_snoozed_until' );
+		}
+
+		$this->send_success( [ 'message' => \__( 'Preference saved.', 'backupridge' ) ] );
 	}
 
 	/**
@@ -675,4 +732,5 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\status_header( 200 );
 		\wp_die( 'ok' );
 	}
+
 }

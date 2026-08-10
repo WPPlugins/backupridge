@@ -139,6 +139,15 @@ class ResumptionManager {
 	private $resumption_count = 0;
 
 	/**
+	 * How many times the watchdog has restarted this job after a slice ended without a
+	 * hand-off (#700). Read-only here: Scheduler owns the increment. Exposed so the
+	 * kill detectors can agree on which kill episode they are looking at (#749).
+	 *
+	 * @var int
+	 */
+	private $unscheduled_restart_count = 0;
+
+	/**
 	 * Resume interval in seconds
 	 *
 	 * @var int
@@ -295,10 +304,11 @@ class ResumptionManager {
 	 * @return void
 	 */
 	public function init_for_job( array $job, ?\Closure $logger = null ): void {
-		$this->job_id           = $job['id'];
-		$this->resumption_count = (int) ( $job['resumption_count'] ?? 0 );
-		$this->resume_interval  = (int) ( $job['resume_interval'] ?? 120 );
-		$this->job_logger       = $logger;
+		$this->job_id                    = $job['id'];
+		$this->resumption_count          = (int) ( $job['resumption_count'] ?? 0 );
+		$this->unscheduled_restart_count = (int) ( $job['unscheduled_restart_count'] ?? 0 );
+		$this->resume_interval           = (int) ( $job['resume_interval'] ?? 120 );
+		$this->job_logger                = $logger;
 
 		$settings           = \get_option( 'backupridge_settings', [] );
 		$this->min_interval = (int) ( $settings['resume_interval_min'] ?? 60 );
@@ -424,6 +434,21 @@ class ResumptionManager {
 	}
 
 	/**
+	 * Get how long the current slice has been running.
+	 *
+	 * Exposed for FileBackup's in-flight close marker (#737): the marker has to carry
+	 * the slice position a close started at, because if the host kills the process
+	 * mid-close there is no later opportunity to measure it -- the next slice can only
+	 * read what the dead one wrote down.
+	 *
+	 * @since 1.34.0
+	 * @return float Elapsed seconds since this slice started.
+	 */
+	public function get_elapsed_seconds(): float {
+		return $this->timeout->get_elapsed();
+	}
+
+	/**
 	 * Record useful activity and ping PHP execution timer to avoid timeout on slow hosts.
 	 *
 	 * @return void
@@ -498,11 +523,13 @@ class ResumptionManager {
 			$this->resume_interval = (int) ceil( $elapsed * 1.5 );
 
 			// This slice used most of its budget and still handed off voluntarily --
-			// concrete evidence the host tolerates at least $elapsed seconds. Feed it
-			// into the cross-job profile (#520) alongside watchdog-observed kills
-			// (Scheduler::shrink_resume_interval_after_kill()) so future jobs can start
-			// from what this host has actually been observed to allow.
-			HostPerformanceProfile::record_kill_window_sample( $elapsed );
+			// concrete evidence the host tolerates at least $elapsed seconds, so future
+			// jobs can start from what this host has actually been observed to allow
+			// (#520). Recorded against the tolerated window, never the kill window: the
+			// two are opposite bounds, and until #726 this observation went into the kill
+			// window, where -- being capped by the very budget that produced it -- it
+			// could only ever ratchet the slice budget down.
+			HostPerformanceProfile::record_tolerated_window_sample( $elapsed );
 		}
 
 		// Step 2: Recent activity → enforce at least resume_interval_min (respects admin setting).
@@ -1094,5 +1121,22 @@ class ResumptionManager {
 	 */
 	public function get_resumption_count(): int {
 		return $this->resumption_count;
+	}
+
+	/**
+	 * Get the job's unscheduled restart count as of this slice's start (#749).
+	 *
+	 * Scheduler bumps this once per kill episode, immediately before it records the
+	 * kill, and only then restarts the job -- so the value a restarted slice loads is
+	 * the same one the watchdog used. That makes "<job id>:<this count>" an identity
+	 * both kill detectors can compute for the same event without either knowing about
+	 * the other. See HostPerformanceProfile::record_slice_outcome()'s $kill_key.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return int Unscheduled restart count.
+	 */
+	public function get_unscheduled_restart_count(): int {
+		return $this->unscheduled_restart_count;
 	}
 }

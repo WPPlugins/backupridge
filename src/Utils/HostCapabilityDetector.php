@@ -542,6 +542,15 @@ class HostCapabilityDetector {
 	 * set_time_limit() success (probe says 270s) that in practice kills PHP after
 	 * ~150s. Once real data exists, it wins regardless of what any probe says.
 	 *
+	 * A fresh *tolerated* window (#726) sits underneath, and only where no kill has
+	 * been observed. That measurement is the opposite bound -- slices this host ran to
+	 * completion and handed off from -- so it can only raise the window above what the
+	 * probes would allow, never lower it. Before #726 both observations were blended
+	 * into the kill window and consumed here as a ceiling, which is how a host with no
+	 * execution limit and 100% slice survival ended up capped at whatever slice length
+	 * it happened to be running: the tolerance samples could never exceed the budget
+	 * that produced them, so the value had no path back up.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param array<string, mixed> $capabilities Raw capabilities from probe methods.
@@ -556,18 +565,21 @@ class HostCapabilityDetector {
 		$max_exec  = (int) ( $capabilities['max_execution_time'] ?? 0 );
 		$stl_works = ! empty( $capabilities['set_time_limit_works'] );
 
-		if ( $stl_works ) {
-			// set_time_limit works: we can extend to 300-900s; effective window is large.
-			return 270;
+		if ( $stl_works || 0 === $max_exec ) {
+			// set_time_limit works (we can extend to 300-900s), or execution time is
+			// unlimited (CLI or permissive host): the effective window is large.
+			$window = 270;
+		} else {
+			// Restricted: effective window = max_execution_time minus 15s safety buffer.
+			$window = max( 15, $max_exec - 15 );
 		}
 
-		if ( 0 === $max_exec ) {
-			// Unlimited execution time (CLI or permissive host).
-			return 270;
+		$tolerated = HostPerformanceProfile::get_fresh_tolerated_window_seconds();
+		if ( null !== $tolerated ) {
+			$window = max( $window, $tolerated );
 		}
 
-		// Restricted: effective window = max_execution_time minus 15s safety buffer.
-		return max( 15, $max_exec - 15 );
+		return $window;
 	}
 
 	/**

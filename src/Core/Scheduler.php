@@ -268,8 +268,12 @@ class Scheduler {
 		\add_action( \BackupRidge\Storage\ParallelUploadCoordinator::WORKER_CRON_HOOK, [ $this, 'run_upload_worker' ], 10, 2 );
 		\add_action( 'backupridge_backup_watchdog', [ $this, 'run_watchdog' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_old_backups' ] );
+		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_pre_update_snapshots' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_old_failed_jobs' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_orphaned_temp_dirs' ] );
+		// Trim the pre-update snapshot bucket right after one finalizes, not just on the
+		// daily cron -- see cleanup_pre_update_snapshots() (#780).
+		\add_action( 'backupridge_backup_finalized', [ $this, 'maybe_cleanup_pre_update_snapshots' ], 20, 1 );
 		// Fired by BackupEngine at the start of a run: the ideal moment to notice dead weight
 		// in the directory the job is about to write several GB into (#605).
 		\add_action( 'backupridge_sweep_orphaned_temp_dirs', [ $this, 'purge_orphaned_temp_dirs' ] );
@@ -842,11 +846,12 @@ class Scheduler {
 					// hand-off -- the host killed the slice first -- can be counted.
 					// resumption_count never sees these, and the completion summary built
 					// from it alone made a kill-riddled run read as an unremarkable backup.
+					$kill_episode = (int) ( $job['unscheduled_restart_count'] ?? 0 ) + 1;
 					$this->task_manager->update_job(
 						$job_id,
-						[ 'unscheduled_restart_count' => (int) ( $job['unscheduled_restart_count'] ?? 0 ) + 1 ]
+						[ 'unscheduled_restart_count' => $kill_episode ]
 					);
-					$this->shrink_resume_interval_after_kill( $job_id, $job, $log_manager );
+					$this->shrink_resume_interval_after_kill( $job_id, $job, $log_manager, $kill_episode );
 					// Baseline for the retry-exhaustion progress check, captured AFTER the
 					// update_job() writes above: update_job() bumps the job's updated_at, so
 					// a baseline taken before them would read the watchdog's own bookkeeping
@@ -893,47 +898,64 @@ class Scheduler {
 	}
 
 	/**
-	 * Shrink a job's resume_interval the first time the watchdog observes it ended
-	 * without a voluntary hand-off (#473).
+	 * Record a watchdog-observed kill and, where there is still room, shrink the job's
+	 * resume_interval (#473).
 	 *
 	 * A clean slice reaches ResumptionManager::schedule_resumption(), which calls
 	 * adjust_interval() and persists the result; that path only ever grows the interval.
 	 * Reaching this method means the previous slice never got there -- the host almost
-	 * certainly killed the PHP process mid-run -- so nothing has ever fed that
-	 * observation back into the budget. Left alone, a host whose real kill window is
-	 * shorter than resume_interval keeps re-losing the same slice indefinitely. No-op
-	 * once the interval is already at (or below) resume_interval_min; there is nothing
-	 * left to learn once pinned to the admin's configured floor.
+	 * certainly killed the PHP process mid-run. That observation is recorded in the
+	 * cross-job profile unconditionally: a host that killed a slice killed a slice, and
+	 * that fact does not stop being true once resume_interval is already pinned at
+	 * resume_interval_min (#750). Only the interval write and the log line are gated on
+	 * there being room left to shrink; left alone, a host whose real kill window is
+	 * shorter than resume_interval keeps re-losing the same slice indefinitely.
 	 *
 	 * @since 1.30.0
 	 *
-	 * @param string               $job_id      Job ID.
-	 * @param array<string, mixed> $job         Job array (pre-update).
-	 * @param LogManager           $log_manager Log manager for the job's backup log.
+	 * @param string               $job_id       Job ID.
+	 * @param array<string, mixed> $job          Job array (pre-update).
+	 * @param LogManager           $log_manager  Log manager for the job's backup log.
+	 * @param int                  $kill_episode This job's unscheduled_restart_count *after* the
+	 *                                           caller's increment, identifying the kill being
+	 *                                           reported so the restarted slice's own detector
+	 *                                           does not count it a second time (#749).
 	 * @return void
 	 */
-	private function shrink_resume_interval_after_kill( string $job_id, array $job, LogManager $log_manager ): void {
+	private function shrink_resume_interval_after_kill( string $job_id, array $job, LogManager $log_manager, int $kill_episode ): void {
 		$settings     = \get_option( 'backupridge_settings', [] );
 		$min_interval = (int) ( $settings['resume_interval_min'] ?? 60 );
 		$current      = (int) ( $job['resume_interval'] ?? $min_interval );
 
-		if ( $current <= $min_interval ) {
-			return;
+		// Default ceiling sample: the budget the killed slice actually had. Used as-is
+		// whenever there is no room to shrink further; a real, if unrefined, upper bound.
+		$ceiling_sample = (float) $current;
+		$shrunk         = null;
+
+		if ( $current > $min_interval ) {
+			$candidate = max( $min_interval, (int) floor( $current * self::KILL_INTERVAL_SHRINK_FACTOR ) );
+			if ( $candidate < $current ) {
+				$shrunk         = $candidate;
+				$ceiling_sample = (float) $shrunk;
+			}
 		}
 
-		$shrunk = max( $min_interval, (int) floor( $current * self::KILL_INTERVAL_SHRINK_FACTOR ) );
-		if ( $shrunk >= $current ) {
+		// Feed the real, host-observed kill window and the negative outcome back into
+		// the cross-job profile so the next backup does not start optimistic and
+		// re-lose the same slice (#520). Recorded unconditionally (#750): whether or not
+		// the interval itself had room to shrink, a kill was observed.
+		//
+		// Recorded as a ceiling (#726): a kill bounds the window from above and must
+		// never widen it. The keyed slice outcome lets the restarted slice's own
+		// incomplete-hand-off detector recognise this kill as already counted (#749).
+		HostPerformanceProfile::record_kill_window_ceiling_sample( $ceiling_sample );
+		HostPerformanceProfile::record_slice_outcome( false, $job_id . ':' . $kill_episode );
+
+		if ( null === $shrunk ) {
 			return;
 		}
 
 		$this->task_manager->update_job( $job_id, [ 'resume_interval' => $shrunk ] );
-
-		// Feed the real, host-observed kill window and the negative outcome back into
-		// the cross-job profile so the next backup does not start optimistic and
-		// re-lose the same slice (#520). The shrunk value -- not $current -- is the
-		// actual new estimate of what this host tolerates.
-		HostPerformanceProfile::record_kill_window_sample( (float) $shrunk );
-		HostPerformanceProfile::record_slice_outcome( false );
 
 		$log_manager->log(
 			$job_id,
@@ -1189,6 +1211,9 @@ class Scheduler {
 	 * is presented to the user as a purely additive, read-only operation, so it must never
 	 * itself trigger deletion of the site's real backups by pushing them past retention.
 	 *
+	 * `type => 'pre_update'` jobs (#780) are excluded the same way: they have their own
+	 * independent retention bucket, {@see cleanup_pre_update_snapshots()}.
+	 *
 	 *
 	 * @since 1.30.0 Routed through {@see RetentionPolicy} so GFS and count mode share one
 	 *               keep/delete code path (#413).
@@ -1206,6 +1231,12 @@ class Scheduler {
 				}
 				// Adopted/imported backups never count toward or against retention (#429).
 				if ( 'import' === ( $j['type'] ?? '' ) ) {
+					return false;
+				}
+				// Pre-update snapshots have their own bucket (keep-last-N + max-age; see
+				// cleanup_pre_update_snapshots()) so a burst of plugin/theme/core updates can
+				// never push a user's real scheduled/manual backups past retention_count (#780).
+				if ( 'pre_update' === ( $j['type'] ?? '' ) ) {
 					return false;
 				}
 				$sid = $j['schedule_id'] ?? null;
@@ -1317,6 +1348,86 @@ class Scheduler {
 
 		foreach ( $candidate_delete as $job_id ) {
 			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
+		}
+	}
+
+	/**
+	 * Enforce the pre-update snapshot bucket's own retention (#780, part of epic #778).
+	 *
+	 * `type => 'pre_update'` jobs are excluded from {@see cleanup_old_backups()}'s pool
+	 * entirely (a burst of plugin updates must never push a user's real scheduled/manual
+	 * backups past their configured retention_count), so they need an independent cap of
+	 * their own or they would otherwise accumulate on disk forever.
+	 *
+	 * Two caps, evaluated independently — a snapshot outside *either* is deleted:
+	 * - **keep-last-N** (default 3, `backupridge_pre_update_retention_count`): bounds disk
+	 *   growth from a burst of updates in a short window.
+	 * - **max-age** (default 30 days, `backupridge_pre_update_retention_max_age_days`):
+	 *   bounds how long a snapshot from an infrequently-updated site lingers unrolled-back.
+	 *
+	 * Pinned stems ({@see PinManager}) are protected here exactly as in
+	 * cleanup_old_backups() — a user can pin a pre-update snapshot to keep it past either cap.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return void
+	 */
+	public function cleanup_pre_update_snapshots(): void {
+		$result    = $this->task_manager->list_jobs( 1, 1000 );
+		$snapshots = \array_filter(
+			$result['jobs'],
+			static function ( $j ) {
+				$s = $j['status'] ?? '';
+				return 'pre_update' === ( $j['type'] ?? '' ) && ( 'complete' === $s || 'complete_with_warnings' === $s );
+			}
+		);
+
+		// Newest first: index position doubles as "how many are kept ahead of this one" for the count cap.
+		\usort(
+			$snapshots,
+			static function ( $a, $b ) {
+				$ts_a = (int) ( $a['backup_start_time'] ?? $a['created_at'] ?? 0 );
+				$ts_b = (int) ( $b['backup_start_time'] ?? $b['created_at'] ?? 0 );
+				return $ts_b <=> $ts_a;
+			}
+		);
+
+		$protected_stems = array_fill_keys( PinManager::get_pinned_stems(), true );
+
+		$keep_count   = \max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_count', 3 ) );
+		$max_age_days = \max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_max_age_days', 30 ) );
+		$cutoff       = \time() - ( $max_age_days * \DAY_IN_SECONDS );
+
+		$index = 0;
+		foreach ( $snapshots as $job_row ) {
+			$stem = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
+			if ( '' !== $stem && isset( $protected_stems[ $stem ] ) ) {
+				++$index;
+				continue;
+			}
+			$ts             = (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 );
+			$within_count   = $index < $keep_count;
+			$within_max_age = $ts >= $cutoff;
+			if ( ! $within_count || ! $within_max_age ) {
+				$this->delete_job_with_files( $job_row );
+			}
+			++$index;
+		}
+	}
+
+	/**
+	 * Hook: backupridge_backup_finalized. Trims the pre-update snapshot bucket immediately
+	 * after a pre-update snapshot completes (#780), so a burst of same-day plugin updates
+	 * self-trims instead of waiting for the next daily backupridge_cleanup pass.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param array<string, mixed> $job Finalized job.
+	 * @return void
+	 */
+	public function maybe_cleanup_pre_update_snapshots( array $job ): void {
+		if ( 'pre_update' === ( $job['type'] ?? '' ) ) {
+			$this->cleanup_pre_update_snapshots();
 		}
 	}
 

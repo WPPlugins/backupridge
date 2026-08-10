@@ -366,7 +366,7 @@ class RestoreEngine {
 
 			// 4. URL search-and-replace when site URL changed (REST-F-004).
 			$this->set_restore_status( $job_id, [ 'phase' => 'search_replace', 'progress' => 85, 'message' => __( 'Checking for URL changes...', 'backupridge' ) ] );
-			$this->maybe_run_search_replace( $job_id, $source_options, $saved_current_site_url, $saved_current_home_url, $manifest );
+			$search_replace_result = $this->maybe_run_search_replace( $job_id, $source_options, $saved_current_site_url, $saved_current_home_url, $manifest, in_array( 'database', $components, true ) );
 
 			$warnings        = $this->verify_restore( $job_id, $components );
 			$complete_status = [
@@ -377,6 +377,16 @@ class RestoreEngine {
 			];
 			if ( ! empty( $warnings ) ) {
 				$complete_status['warnings'] = $warnings;
+			}
+			// #718: manifest-less URL detection is a recovery scenario, not a hard failure —
+			// surface the best-effort old/new URLs so the UI can offer a manual fix-up path.
+			if ( false === $search_replace_result['manifest_reliable'] ) {
+				$complete_status['search_replace'] = [
+					'old_site_url' => $search_replace_result['old_site_url'],
+					'new_site_url' => $search_replace_result['new_site_url'],
+					'old_home_url' => $search_replace_result['old_home_url'],
+					'new_home_url' => $search_replace_result['new_home_url'],
+				];
 			}
 			$this->set_restore_status( $job_id, $complete_status );
 			$this->log_manager->log( $job_id, 'info', 'Restore completed successfully.' );
@@ -673,7 +683,7 @@ class RestoreEngine {
 				continue;
 			}
 
-			// ZIP (preferred handler).
+			// ZIP — the only archive format the plugin produces (#729).
 			$zip = new \ZipArchive();
 			if ( true === $zip->open( $path, \ZipArchive::RDONLY ) ) {
 				$content = $zip->getFromName( FullStateManifest::FILENAME );
@@ -683,25 +693,6 @@ class RestoreEngine {
 					if ( null !== $parsed ) {
 						return $parsed;
 					}
-				}
-			}
-
-			// tar.gz via Phar stream wrapper.
-			if ( preg_match( '/\.(tar\.gz|tgz)$/i', $path ) && class_exists( '\PharData' ) ) {
-				try {
-					$phar = new \PharData( $path );
-					if ( isset( $phar[ FullStateManifest::FILENAME ] ) ) {
-						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading an entry from a local archive via the phar wrapper.
-						$content = file_get_contents( 'phar://' . $path . '/' . FullStateManifest::FILENAME );
-						if ( is_string( $content ) && '' !== $content ) {
-							$parsed = FullStateManifest::parse( $content );
-							if ( null !== $parsed ) {
-								return $parsed;
-							}
-						}
-					}
-				} catch ( \Throwable $e ) {
-					continue;
 				}
 			}
 		}
@@ -2361,6 +2352,17 @@ class RestoreEngine {
 	 * avoid partial matches.  Also replaces http/https protocol variants so
 	 * mixed-content references are corrected.
 	 *
+	 * When the restore just imported a database, the resolved old/new pair is also
+	 * written directly to the siteurl/home options before the full sweep below runs
+	 * (#721): import_sql_file() leaves wp_options holding the source site's own URLs,
+	 * and the full sweep here can take minutes on a large site. Until it finishes,
+	 * any front-end request hits redirect_canonical() and gets a genuine 301 to the
+	 * source site, which browsers cache — so a user watching the restore progress
+	 * screen can get stuck on a stale redirect even after the restore completes.
+	 * Fixing the two options that drive canonical redirects first shrinks that
+	 * window from minutes to effectively zero; the full sweep still runs afterwards
+	 * for every other table.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string               $job_id                 Job ID.
@@ -2368,44 +2370,77 @@ class RestoreEngine {
 	 * @param string               $saved_current_site_url Current site URL saved before restore.
 	 * @param string               $saved_current_home_url Current home URL saved before restore.
 	 * @param array<string, mixed> $manifest               Job manifest (may contain host_environment).
-	 * @return void
+	 * @param bool                 $database_restored      Whether this restore just imported the database (#721 early fix-up only applies then).
+	 * @return array{manifest_reliable: bool, ran: bool, old_site_url: string, new_site_url: string, old_home_url: string, new_home_url: string}
+	 *     manifest_reliable is false when either URL had to fall back to the just-imported
+	 *     DB option instead of the manifest (#718: the signal a manual fix-up prompt is built on).
 	 */
-	private function maybe_run_search_replace( string $job_id, array $source_options, string $saved_current_site_url, string $saved_current_home_url, array $manifest ): void {
+	private function maybe_run_search_replace( string $job_id, array $source_options, string $saved_current_site_url, string $saved_current_home_url, array $manifest, bool $database_restored = false ): array {
+		$no_op_result = [
+			'manifest_reliable' => true,
+			'ran'               => false,
+			'old_site_url'      => '',
+			'new_site_url'      => '',
+			'old_home_url'      => '',
+			'new_home_url'      => '',
+		];
+
 		if ( false === ( $source_options['search_replace'] ?? true ) ) {
-			return;
+			return $no_op_result;
 		}
 
 		$manifest_site_url = $manifest['host_environment']['wordpress']['site_url'] ?? '';
 		$manifest_home_url = $manifest['host_environment']['wordpress']['home_url'] ?? '';
+		$manifest_reliable = '' !== $manifest_site_url && '' !== $manifest_home_url;
 
-		$old_site_url = '' !== $manifest_site_url
-			? $manifest_site_url
-			: get_option( 'siteurl', '' );
-		$old_home_url = '' !== $manifest_home_url
-			? $manifest_home_url
-			: get_option( 'home', '' );
+		if ( '' !== $manifest_site_url ) {
+			$old_site_url = $manifest_site_url;
+		} else {
+			$old_site_url = get_option( 'siteurl', '' );
+			// #722: no manifest site_url means we're trusting the just-imported DB, which is
+			// unreliable — a failed/partial options import or a previously stuck restore can
+			// leave this value missing or already equal to the destination, silently skipping S&R.
+			$this->log_manager->log( $job_id, 'warning', __( 'URL search-and-replace: manifest has no site_url; falling back to the just-imported siteurl option (less reliable -- a partial DB import can leave this wrong or unchanged).', 'backupridge' ) );
+		}
 
+		if ( '' !== $manifest_home_url ) {
+			$old_home_url = $manifest_home_url;
+		} else {
+			$old_home_url = get_option( 'home', '' );
+			$this->log_manager->log( $job_id, 'warning', __( 'URL search-and-replace: manifest has no home_url; falling back to the just-imported home option (less reliable -- a partial DB import can leave this wrong or unchanged).', 'backupridge' ) );
+		}
+
+		$old_site_url = (string) $old_site_url;
+		$old_home_url = (string) $old_home_url;
 		$new_site_url = $saved_current_site_url;
 		$new_home_url = $saved_current_home_url;
 
-		$pairs = $this->build_search_replace_pairs(
-			(string) $old_site_url,
-			$new_site_url,
-			(string) $old_home_url,
-			$new_home_url
-		);
+		$result = [
+			'manifest_reliable' => $manifest_reliable,
+			'ran'               => false,
+			'old_site_url'      => $old_site_url,
+			'new_site_url'      => $new_site_url,
+			'old_home_url'      => $old_home_url,
+			'new_home_url'      => $new_home_url,
+		];
+
+		if ( $database_restored ) {
+			$this->fix_up_site_urls_early( $job_id, $old_site_url, $old_home_url, $new_site_url, $new_home_url );
+		}
+
+		$pairs = $this->build_search_replace_pairs( $old_site_url, $new_site_url, $old_home_url, $new_home_url );
 
 		if ( empty( $pairs ) ) {
 			$this->log_manager->log( $job_id, 'info', __( 'URL search-and-replace skipped: URLs unchanged.', 'backupridge' ) );
-			return;
+			return $result;
 		}
 
 		$search_replace      = new SearchReplace();
 		$total_replacements  = 0;
 		$plugin_replacements = 0;
 		foreach ( $pairs as $pair ) {
-			$result              = $search_replace->run( $pair[0], $pair[1] );
-			$total_replacements += $result['replacements'];
+			$replace_result      = $search_replace->run( $pair[0], $pair[1] );
+			$total_replacements += $replace_result['replacements'];
 
 			// Also rewrite plugin (custom) tables so pushed migrations land on
 			$plugin_result        = $search_replace->run_plugin_tables( $pair[0], $pair[1] );
@@ -2421,6 +2456,67 @@ class RestoreEngine {
 				count( $pairs ),
 				$total_replacements,
 				$plugin_replacements
+			)
+		);
+
+		$result['ran'] = true;
+		return $result;
+	}
+
+	/**
+	 * Directly correct siteurl/home right after a database import, ahead of the full
+	 * search-and-replace sweep (#721).
+	 *
+	 * The database import ({@see import_sql_file()}) leaves wp_options holding the
+	 * source site's own siteurl/home until the full sweep in
+	 * {@see maybe_run_search_replace()} gets to those rows —
+	 * which, on a large site, can take minutes. redirect_canonical() 301s any front-end
+	 * request in that window to the source site, and browsers cache the redirect, so a
+	 * user watching the restore progress screen can get stuck on it even after the
+	 * restore finishes. Writing the two options that drive canonical redirects first
+	 * closes that window immediately; every other table is still handled by the full
+	 * sweep that follows.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param string $job_id       Job ID (for logging).
+	 * @param string $old_site_url Resolved pre-restore site URL.
+	 * @param string $old_home_url Resolved pre-restore home URL.
+	 * @param string $new_site_url Current (destination) site URL.
+	 * @param string $new_home_url Current (destination) home URL.
+	 * @return void
+	 */
+	private function fix_up_site_urls_early( string $job_id, string $old_site_url, string $old_home_url, string $new_site_url, string $new_home_url ): void {
+		$old_site_n = untrailingslashit( $old_site_url );
+		$new_site_n = untrailingslashit( $new_site_url );
+		$old_home_n = untrailingslashit( $old_home_url );
+		$new_home_n = untrailingslashit( $new_home_url );
+
+		$fixed_up = [];
+
+		if ( '' !== $new_site_n && $old_site_n !== $new_site_n ) {
+			update_option( 'siteurl', $new_site_n );
+			$fixed_up[] = 'siteurl';
+		}
+
+		if ( '' !== $new_home_n && $old_home_n !== $new_home_n ) {
+			update_option( 'home', $new_home_n );
+			$fixed_up[] = 'home';
+		}
+
+		if ( empty( $fixed_up ) ) {
+			return;
+		}
+
+		wp_cache_delete( 'alloptions', 'options' );
+
+		$this->log_manager->log(
+			$job_id,
+			'info',
+			sprintf(
+				/* translators: %s: comma-separated list of option names ("siteurl", "home", or "siteurl, home") */
+				__( 'Early URL fix-up: corrected %s immediately after the database import, ahead of the full search-and-replace sweep.', 'backupridge' ),
+				implode( ', ', $fixed_up )
 			)
 		);
 	}

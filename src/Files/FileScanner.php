@@ -55,6 +55,13 @@ class FileScanner {
 		$directory                  = rtrim( wp_normalize_path( $directory ), '/' );
 		$exclusions                 = $override ?? $this->exclusions;
 
+		// Emitted every N filesystem entries visited so a caller can tell a long scan is
+		// still moving from a stalled one, and refresh its own activity/watchdog signals
+		// -- a scan pass has the same "is anything happening" ambiguity a killed slice
+		// left silent for 228s in the field log that motivated this (#741).
+		$progress_interval = max( 1, (int) apply_filters( 'backupridge_file_scan_progress_interval', 5000 ) );
+		$scanned_count     = 0;
+
 		try {
 			$iterator = new \RecursiveIteratorIterator(
 				new \RecursiveDirectoryIterator(
@@ -65,6 +72,11 @@ class FileScanner {
 			);
 
 			foreach ( $iterator as $item ) {
+				++$scanned_count;
+				if ( 0 === ( $scanned_count % $progress_interval ) ) {
+					do_action( 'backupridge_file_scan_progress', $directory, $scanned_count );
+				}
+
 				// LEAVES_ONLY already ensures we only get files, but verify for safety.
 				if ( ! $item->isFile() ) {
 					continue;

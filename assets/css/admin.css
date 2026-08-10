@@ -281,6 +281,17 @@ a.backupridge-btn--secondary:focus-visible {
   background: var(--backupridge-error-light);
 }
 
+/* Adopt-from-another-site action (#717) -- visually distinct from the primary "Add to Backup
+   History" button, since a foreign-classified group is a guess the user must confirm every time. */
+.backupridge-btn--warning {
+  background: var(--backupridge-warning);
+  color: var(--backupridge-text-inverse);
+}
+
+.backupridge-btn--warning:hover:not(:disabled):not(.is-disabled) {
+  background: #7a5300;
+}
+
 .backupridge-btn--ghost {
   background: transparent;
   color: var(--backupridge-text-secondary);
@@ -1758,6 +1769,24 @@ button:focus .backupridge-tooltip {
   margin: 0 0 var(--backupridge-space-md);
   font-size: var(--backupridge-font-body);
   color: var(--backupridge-text-secondary);
+}
+
+/* ── Empty-state recovery branch (#716): routes for a site being rebuilt, not set up ── */
+.backupridge-history-empty-inline__recovery-lead,
+.backupridge-empty-state__recovery-lead {
+  margin: var(--backupridge-space-lg) 0 var(--backupridge-space-sm);
+  padding-top: var(--backupridge-space-lg);
+  border-top: 1px solid var(--backupridge-border-light);
+  width: 100%;
+  max-width: 32rem;
+}
+
+.backupridge-history-empty-inline__recovery,
+.backupridge-empty-state__recovery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--backupridge-space-sm);
+  justify-content: center;
 }
 
 /* ── Table loading row with spinner ── */
@@ -3658,13 +3687,47 @@ input[type="range"].backupridge-input::-moz-range-thumb {
   color: var(--backupridge-text-secondary);
   font-size: var(--backupridge-font-small);
   font-weight: 600;
-  cursor: default;
+  cursor: pointer;
 }
 
 .backupridge-onboarding-stepper__dot.is-active {
   border-color: var(--backupridge-primary);
   background: var(--backupridge-primary-light);
   color: var(--backupridge-primary);
+}
+
+.backupridge-onboarding-stepper__dot.is-complete {
+  border-color: var(--backupridge-success);
+  color: var(--backupridge-success);
+}
+
+.backupridge-onboarding-stepper__dot.is-complete.is-active {
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-onboarding-stepper__done {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-xxs);
+  margin: 0 0 var(--backupridge-space-sm);
+  color: var(--backupridge-success);
+  font-weight: 600;
+}
+
+.backupridge-onboarding-stepper__done .dashicons {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+.backupridge-onboarding-stepper__heading:focus {
+  outline: none;
+}
+
+.backupridge-onboarding-stepper__heading:focus-visible {
+  outline: 2px solid var(--backupridge-primary);
+  outline-offset: 2px;
 }
 
 .backupridge-onboarding-stepper__heading {
@@ -3680,6 +3743,10 @@ input[type="range"].backupridge-input::-moz-range-thumb {
 }
 
 .backupridge-onboarding-stepper__cta {
+  margin: var(--backupridge-space-sm) 0 0;
+}
+
+.backupridge-onboarding-stepper__restore-branch {
   margin: var(--backupridge-space-sm) 0 0;
 }
 
@@ -5995,6 +6062,11 @@ html[dir="rtl"] .backupridge-schedule-modal__panel {
   color: var(--backupridge-text-secondary);
 }
 
+.backupridge-setup-strip__open-guide {
+  margin-top: var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-small);
+}
+
 .backupridge-setup-strip__list {
   flex: 3 1 320px;
   display: flex;
@@ -6051,4 +6123,186 @@ html[dir="rtl"] .backupridge-schedule-modal__panel {
 .backupridge-setup-strip__dismiss:focus-visible {
   color: var(--backupridge-text-primary);
   background: var(--backupridge-bg-card);
+}
+
+/* ── Setup-guide guided landing (#708) ── */
+/*
+ * Shown on Settings / Remote Storage when the onboarding wizard hands the user
+ * off with ?bur_setup=<step>. Rendered hidden by PHP and revealed by core JS.
+ */
+.backupridge-setup-guide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--backupridge-space-sm);
+  margin: 0 0 var(--backupridge-space-md);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  background: var(--backupridge-primary-light);
+  border: 1px solid var(--backupridge-primary-border);
+  border-inline-start-width: 4px;
+  border-radius: var(--backupridge-radius-md);
+}
+
+.backupridge-setup-guide:focus-visible {
+  outline: 2px solid var(--backupridge-primary);
+  outline-offset: 2px;
+}
+
+.backupridge-setup-guide__icon {
+  flex-shrink: 0;
+  color: var(--backupridge-primary);
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+}
+
+.backupridge-setup-guide__body {
+  flex: 1 1 260px;
+  min-width: min(100%, 260px);
+}
+
+.backupridge-setup-guide__title {
+  margin: 0 0 var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--backupridge-primary);
+}
+
+.backupridge-setup-guide__text {
+  margin: 0;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-setup-guide__back {
+  flex-shrink: 0;
+  align-self: center;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.backupridge-setup-guide__dismiss {
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  align-self: flex-start;
+  padding: var(--backupridge-space-xxs);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  border-radius: var(--backupridge-radius-sm);
+}
+
+.backupridge-setup-guide__dismiss:hover,
+.backupridge-setup-guide__dismiss:focus-visible {
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-bg-card);
+}
+
+/* ── Offsite-protection card (#311) ── */
+/* Shown once on the dashboard after the first successful backup, while no
+   remote storage destination is configured yet. */
+.backupridge-offsite-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--backupridge-space-sm);
+  margin: 0 0 var(--backupridge-space-md);
+  padding: var(--backupridge-space-sm) var(--backupridge-space-md);
+  background: var(--backupridge-primary-light);
+  border: 1px solid var(--backupridge-primary-border);
+  border-inline-start-width: 4px;
+  border-radius: var(--backupridge-radius-md);
+}
+
+.backupridge-offsite-card__icon {
+  flex-shrink: 0;
+  color: var(--backupridge-primary);
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+}
+
+.backupridge-offsite-card__body {
+  flex: 1 1 320px;
+  min-width: min(100%, 320px);
+}
+
+.backupridge-offsite-card__title {
+  margin: 0 0 var(--backupridge-space-xxs);
+  font-size: var(--backupridge-font-body-large);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-offsite-card__text {
+  margin: 0 0 var(--backupridge-space-sm);
+  color: var(--backupridge-text-secondary);
+}
+
+.backupridge-offsite-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  margin: 0;
+}
+
+.backupridge-offsite-card__dismiss {
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  align-self: flex-start;
+  padding: var(--backupridge-space-xxs);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: var(--backupridge-text-secondary);
+  border-radius: var(--backupridge-radius-sm);
+}
+
+.backupridge-offsite-card__dismiss:hover,
+.backupridge-offsite-card__dismiss:focus-visible {
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-bg-card);
+}
+
+/* ── WP.org review-request notice (#311) ── */
+.backupridge-review-request-notice__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+}
+
+/*
+ * Attention pulse on the section the wizard pointed at. The Schedule section is
+ * the first, already-expanded section on Settings, so an anchor jump alone is a
+ * visual no-op — this makes the destination unmistakable.
+ */
+.backupridge-setup-guide-pulse {
+  animation: backupridge-setup-guide-pulse 1.2s ease-out 2;
+  border-radius: var(--backupridge-radius-md);
+}
+
+@keyframes backupridge-setup-guide-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(34, 113, 177, 0.45);
+  }
+
+  70% {
+    box-shadow: 0 0 0 8px rgba(34, 113, 177, 0);
+  }
+
+  100% {
+    box-shadow: 0 0 0 0 rgba(34, 113, 177, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backupridge-setup-guide-pulse {
+    animation: none;
+    outline: 2px solid var(--backupridge-primary);
+    outline-offset: 4px;
+  }
 }

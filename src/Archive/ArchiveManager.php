@@ -2,7 +2,8 @@
 /**
  * Archive manager for selecting and managing archive handlers
  *
- * Selects the appropriate archive handler based on format and availability.
+ * Selects the best available ZIP handler for this host. ZIP is the only archive
+ * format the plugin produces (#729).
  *
  * @package BackupRidge
  * @since 1.0.0
@@ -50,19 +51,18 @@ class ArchiveManager {
 	}
 
 	/**
-	 * Get archive handler for the specified format
+	 * Get the best available ZIP archive handler for this host
 	 *
 	 *
-	 * @param string $format Archive format ('zip', 'tar.gz', etc.).
 	 * @return ArchiveHandlerInterface Archive handler instance.
 	 * @throws \RuntimeException If no suitable handler is available.
 	 */
-	public function get_handler( string $format = 'zip' ): ArchiveHandlerInterface {
+	public function get_handler(): ArchiveHandlerInterface {
 		$cache_key = 'backupridge_archive_handler_cache';
 		$cached    = get_transient( $cache_key );
 
-		if ( $cached && isset( $cached[ $format ] ) ) {
-			$class = $cached[ $format ];
+		if ( $cached && isset( $cached['zip'] ) ) {
+			$class = $cached['zip'];
 			if ( class_exists( $class ) ) {
 				$max_size = $this->get_max_size();
 				// Handle different constructor signatures.
@@ -80,94 +80,70 @@ class ArchiveManager {
 			}
 		}
 
-		$handler = $this->detect_handler( $format );
+		$handler = $this->detect_handler();
 		$class   = get_class( $handler );
 
 		// Cache the result.
-		$cache            = is_array( $cached ) ? $cached : [];
-		$cache[ $format ] = $class;
+		$cache        = is_array( $cached ) ? $cached : [];
+		$cache['zip'] = $class;
 		set_transient( $cache_key, $cache, DAY_IN_SECONDS );
 
 		if ( \function_exists( 'backupridge_debug_log' ) ) {
-			\backupridge_debug_log( \sprintf( 'BackupRidge: Selected archive handler: %s for format %s', $class, $format ) );
+			\backupridge_debug_log( \sprintf( 'BackupRidge: Selected archive handler: %s', $class ) );
 		}
 
 		return $handler;
 	}
 
 	/**
-	 * Detect the best available handler for the given format
+	 * Detect the best available ZIP handler
 	 *
 	 * The plugin does not install zip extensions or system packages. It checks all known
-	 * handlers and selects the first that is available and functional. For zip format:
-	 * ZipArchive (PHP extension) first, then BinZip (system zip), then PclZip (WordPress
-	 * core) as last fallback so a default WP install always has at least one handler.
+	 * handlers and selects the first that is available and functional: ZipArchive (PHP
+	 * extension) first, then BinZip (system zip), then PclZip (WordPress core) as last
+	 * fallback so a default WP install always has at least one handler.
 	 *
 	 *
-	 * @param string $format Archive format.
 	 * @return ArchiveHandlerInterface Archive handler instance.
 	 * @throws \RuntimeException If no suitable handler is available.
 	 */
-	private function detect_handler( string $format ): ArchiveHandlerInterface {
+	private function detect_handler(): ArchiveHandlerInterface {
 		$max_size    = $this->get_max_size();
 		$max_size_mb = round( $max_size / 1024 / 1024, 2 );
 
-		if ( 'zip' === $format ) {
-			$this->ensure_tmp_dir_writable();
+		$this->ensure_tmp_dir_writable();
 
-			// Priority 1: ZipArchiveHandler (PHP zip extension — preferred: native, fast).
-			if ( class_exists( '\ZipArchive' ) && $this->test_zip_archive() ) {
-				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					\backupridge_debug_log( \sprintf( 'BackupRidge: Selected ZipArchiveHandler with max_size=%s MB', $max_size_mb ) );
-				}
-				return new ZipArchiveHandler( $max_size, $this->get_compression_level() );
+		// Priority 1: ZipArchiveHandler (PHP zip extension — preferred: native, fast).
+		if ( class_exists( '\ZipArchive' ) && $this->test_zip_archive() ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( \sprintf( 'BackupRidge: Selected ZipArchiveHandler with max_size=%s MB', $max_size_mb ) );
 			}
-
-			// Priority 2: BinZipHandler (system zip command).
-			$zip_binary = self::find_system_zip();
-			if ( $zip_binary ) {
-				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					\backupridge_debug_log( \sprintf( 'BackupRidge: Selected BinZipHandler with max_size=%s MB', $max_size_mb ) );
-				}
-				return new BinZipHandler( $max_size, $zip_binary );
-			}
-
-			// Priority 3: PclZipHandler (WordPress core — last fallback; always on default WP).
-			if ( $this->test_pclzip() ) {
-				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					\backupridge_debug_log( \sprintf( 'BackupRidge: Selected PclZipHandler with max_size=%s MB', $max_size_mb ) );
-				}
-				return new PclZipHandler( $max_size );
-			}
-
-			delete_transient( 'backupridge_archive_handler_cache' );
-			throw new \RuntimeException(
-				sprintf(
-					/* translators: %s: Path to the backup temporary directory. */
-					\__( 'No suitable archive handler available for format zip. WordPress includes PclZip by default; if this error appears, the backup temporary directory may not be writable (%s) or the WordPress installation may be incomplete.', 'backupridge' ),
-					$this->tmp_dir
-				)
-			);
+			return new ZipArchiveHandler( $max_size, $this->get_compression_level() );
 		}
 
-		if ( 'tar.gz' === $format ) {
-			if ( class_exists( '\PharData' ) ) {
-				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					\backupridge_debug_log( \sprintf( 'BackupRidge: Selected TarGzHandler with max_size=%s MB', $max_size_mb ) );
-				}
-				return new TarGzHandler( $max_size );
+		// Priority 2: BinZipHandler (system zip command).
+		$zip_binary = self::find_system_zip();
+		if ( $zip_binary ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( \sprintf( 'BackupRidge: Selected BinZipHandler with max_size=%s MB', $max_size_mb ) );
 			}
-
-			throw new \RuntimeException(
-				\__( 'No suitable archive handler available for format tar.gz. PharData extension required.', 'backupridge' )
-			);
+			return new BinZipHandler( $max_size, $zip_binary );
 		}
 
+		// Priority 3: PclZipHandler (WordPress core — last fallback; always on default WP).
+		if ( $this->test_pclzip() ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( \sprintf( 'BackupRidge: Selected PclZipHandler with max_size=%s MB', $max_size_mb ) );
+			}
+			return new PclZipHandler( $max_size );
+		}
+
+		delete_transient( 'backupridge_archive_handler_cache' );
 		throw new \RuntimeException(
 			sprintf(
-				/* translators: %s: Archive format */
-				\__( 'Unsupported archive format: %s', 'backupridge' ),
-				$format
+				/* translators: %s: Path to the backup temporary directory. */
+				\__( 'No suitable archive handler available. WordPress includes PclZip by default; if this error appears, the backup temporary directory may not be writable (%s) or the WordPress installation may be incomplete.', 'backupridge' ),
+				$this->tmp_dir
 			)
 		);
 	}

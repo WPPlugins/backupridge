@@ -390,26 +390,30 @@ class S3Provider extends AbstractProvider implements MultipartUploadInterface {
 		);
 
 		if ( \is_wp_error( $response ) ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Diagnostic string surfaced via get_last_multipart_error(), not echoed.
+			$this->last_multipart_error = 'Request error: ' . $response->get_error_message();
 			return false;
 		}
 
 		$code = \wp_remote_retrieve_response_code( $response );
 		if ( 200 !== (int) $code ) {
+			$body_snippet = \substr( (string) \wp_remote_retrieve_body( $response ), 0, 300 );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Diagnostic string surfaced via get_last_multipart_error(), not echoed.
+			$this->last_multipart_error = "HTTP {$code}: {$body_snippet}";
 			if ( \function_exists( 'backupridge_debug_log' ) ) {
-				$body_snippet = \substr( (string) \wp_remote_retrieve_body( $response ), 0, 300 );
 				\backupridge_debug_log(
 					\sprintf(
-						'S3Provider complete_multipart_upload: key=%s upload_id=%s HTTP %s: %s',
+						'S3Provider complete_multipart_upload: key=%s upload_id=%s %s',
 						$key,
 						$upload_id,
-						$code,
-						$body_snippet
+						$this->last_multipart_error
 					)
 				);
 			}
 			return false;
 		}
 
+		$this->last_multipart_error = '';
 		return true;
 	}
 

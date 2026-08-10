@@ -45,6 +45,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_upload_backup_finish', [ $this, 'handle_upload_backup_finish' ] );
 		\add_action( 'wp_ajax_backupridge_cancel_upload', [ $this, 'handle_cancel_upload' ] );
 		\add_action( 'wp_ajax_backupridge_scan_unregistered_backups', [ $this, 'handle_scan_unregistered_backups' ] );
+		\add_action( 'wp_ajax_backupridge_get_restore_points', [ $this, 'handle_get_restore_points' ] );
 	}
 
 	/**
@@ -88,6 +89,91 @@ class BackupListAjaxHandler extends AjaxHandler {
 		];
 
 		$this->send_success( $result );
+	}
+
+	/**
+	 * Handle get_restore_points AJAX request (#783, part of epic #778).
+	 *
+	 * Lists completed `type => 'pre_update'` jobs -- the restore points a pre-update snapshot
+	 * (#780/#781) leaves behind -- newest first, for the dashboard's "Restore points" widget.
+	 * Unlike the main Backup History list, this endpoint filters server-side rather than
+	 * asking the client to sift the full job list for one type.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return void
+	 */
+	public function handle_get_restore_points(): void {
+		\backupridge_verify_ajax_request();
+
+		$result = $this->task_manager->list_jobs( 1, 9999 );
+		$points = [];
+		foreach ( $result['jobs'] as $job ) {
+			if ( 'pre_update' !== ( $job['type'] ?? '' ) ) {
+				continue;
+			}
+			$status = $job['status'] ?? '';
+			if ( 'complete' !== $status && 'complete_with_warnings' !== $status ) {
+				continue;
+			}
+			$points[] = $this->format_restore_point_for_display( $job );
+		}
+
+		\usort(
+			$points,
+			static function ( $a, $b ) {
+				return $b['timestamp'] <=> $a['timestamp'];
+			}
+		);
+
+		$this->send_success( [ 'points' => $points ] );
+	}
+
+	/**
+	 * Format a `pre_update` job for the restore-points widget.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param array<string, mixed> $job Raw job data from TaskManager.
+	 * @return array<string, mixed>
+	 */
+	private function format_restore_point_for_display( array $job ): array {
+		$components_raw = \is_array( $job['backup_components'] ?? null ) ? $job['backup_components'] : [];
+		$components     = [];
+		// Canonical order, not insertion order: backup_components is an associative array
+		// whose key order depends on how the caller built it, which would otherwise leak
+		// into this endpoint's response and make it order-dependent on an implementation
+		// detail no consumer should rely on.
+		foreach ( [ 'database', 'plugins', 'themes', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ] as $key ) {
+			if ( ! empty( $components_raw[ $key ] ) ) {
+				$components[] = $key;
+			}
+		}
+
+		$metadata = \is_array( $job['update_metadata'] ?? null ) ? $job['update_metadata'] : [];
+
+		// Authoritative pin state, mirroring format_job_for_display()'s rationale: the job
+		// record's own `pinned` field can be stale, PinManager's stem registry cannot.
+		$pin_stem = '';
+		if ( ! empty( $job['backup_name_stem'] ) && \is_string( $job['backup_name_stem'] ) ) {
+			$pin_stem = $job['backup_name_stem'];
+		} elseif ( ! empty( $job['backup_name'] ) && \is_string( $job['backup_name'] ) ) {
+			$pin_stem = $job['backup_name'];
+		}
+
+		return [
+			'job_id'             => $job['id'] ?? '',
+			// Already the human-readable "Pre-update snapshot: X 1.2.3 -> 1.3.0" label built by
+			// PreUpdateSnapshotManager::request_snapshot() at creation time -- no need to
+			// reformat it here.
+			'label'              => $job['note'] ?? '',
+			'initiator'          => $metadata['initiator'] ?? 'interactive',
+			'targets'            => $metadata['targets'] ?? [],
+			'components'         => $components,
+			'includes_database'  => \in_array( 'database', $components, true ),
+			'timestamp'          => (int) ( $job['backup_start_time'] ?? $job['created_at'] ?? 0 ),
+			'pinned'             => '' !== $pin_stem && \BackupRidge\Core\PinManager::is_stem_pinned( $pin_stem ),
+		];
 	}
 
 	/**
@@ -992,7 +1078,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 			}
 			// Fallback: job may store tmp paths (deleted after finalize) or mixed; resolve by stem + part index.
 			if ( false === $real_path && '' !== $stem ) {
-				$ext = ( \strlen( $filename ) >= 7 && '.tar.gz' === \substr( $filename, -7 ) ) ? 'tar.gz' : \pathinfo( $path, PATHINFO_EXTENSION );
+				$ext = \pathinfo( $path, PATHINFO_EXTENSION );
 				if ( '' === $ext ) {
 					$ext = 'zip';
 				}
@@ -1089,7 +1175,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 
 		$stem = ! empty( $job['backup_name_stem'] ) ? (string) $job['backup_name_stem'] : '';
 		if ( false === $real_path && '' !== $stem ) {
-			$ext = ( \strlen( $filename ) >= 7 && '.tar.gz' === \substr( $filename, -7 ) ) ? 'tar.gz' : \pathinfo( $path, PATHINFO_EXTENSION );
+			$ext = \pathinfo( $path, PATHINFO_EXTENSION );
 			if ( '' === $ext ) {
 				$ext = 'zip';
 			}
@@ -1151,7 +1237,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 		}
 		$handler = new \BackupRidge\Restore\ChunkedUploadHandler( $backupridge_dir );
 		if ( ! $handler->validate_extension( $filename ) ) {
-			$this->send_error( \__( 'Invalid file type. Allowed: .zip, .tar, .tar.gz, .gz', 'backupridge' ), 400 );
+			$this->send_error( \__( 'Invalid file type. Only .zip archives are supported.', 'backupridge' ), 400 );
 			return;
 		}
 		$result_path = $handler->assemble_chunk( $filename, $chunk, $chunks, $chunk_path );
@@ -1270,10 +1356,12 @@ class BackupListAjaxHandler extends AjaxHandler {
 				continue;
 			}
 
-			$backup_components = $this->detect_backup_components_for_dataset( $archive_paths, $backups_dir );
+			$manifest          = $this->resolve_manifest_for_dataset( $archive_paths, $backups_dir );
+			$backup_components = $this->components_from_manifest( $manifest );
 
-			$stem    = $this->derive_import_backup_stem( $archive_paths );
-			$display = '' !== $stem ? $stem : __( 'Imported backup', 'backupridge' );
+			$stem       = $this->derive_import_backup_stem( $archive_paths );
+			$display    = '' !== $stem ? $stem : __( 'Imported backup', 'backupridge' );
+			$archive_ts = $this->derive_import_created_at( $archive_paths );
 
 			$job = $this->task_manager->create_job(
 				[
@@ -1281,8 +1369,10 @@ class BackupListAjaxHandler extends AjaxHandler {
 					'status'            => 'complete',
 					'backup_components' => $backup_components,
 					'remote_destinations' => [ 'local' ],
-					// See register_dataset_as_import_job() for why this uses archive mtime (#429).
-					'created_at'        => $this->derive_import_created_at( $archive_paths ),
+					// See register_dataset_as_import_job() for why both timestamps use archive
+					// mtime rather than import time (#429).
+					'created_at'        => $archive_ts,
+					'backup_start_time' => $archive_ts,
 					'note'              => sprintf(
 						/* translators: %s: imported backup name */
 						__( 'Imported: %s', 'backupridge' ),
@@ -1300,6 +1390,10 @@ class BackupListAjaxHandler extends AjaxHandler {
 						'storage'       => [ 'local' ],
 						'backup_name'   => $display,
 						'backup_name_stem' => $stem,
+						// Persist the archive's own manifest (#722) so RestoreEngine can prefer
+						// host_environment site_url/home_url/table_prefix over re-reading the
+						// just-imported (possibly partially-failed) DB.
+						'manifest'      => $manifest ?? [],
 					]
 				);
 				$created[] = $job_id;
@@ -1345,20 +1439,17 @@ class BackupListAjaxHandler extends AjaxHandler {
 	}
 
 	/**
-	 * Scan both uploads/ and backups/ for datasets and register missing ones.
+	 * Resolve the standard scan directories: the protected uploads folder and the backups
+	 * folder. Shared with `wp backupridge discover` (#776), which scans the same locations.
 	 *
-	 * @since 1.16.1
+	 * @since 1.34.0
 	 *
-	 * @return array<string, mixed> Scan summary.
+	 * @return array<int, string> Existing directories to scan (uploads first, then backups).
 	 */
-	private function scan_and_register_unregistered_backup_datasets(): array {
+	public function resolve_scan_dirs(): array {
 		$base_dir = $this->get_backupridge_upload_base_dir();
 		if ( '' === $base_dir ) {
-			return [
-				'registered' => 0,
-				'skipped'    => 0,
-				'message'    => __( 'Backup directory not configured.', 'backupridge' ),
-			];
+			return [];
 		}
 
 		$uploads_dir = rtrim( $base_dir, '/\\' ) . '/uploads';
@@ -1372,7 +1463,28 @@ class BackupListAjaxHandler extends AjaxHandler {
 			$dirs[] = $backups_dir;
 		}
 
-		$datasets = $this->scan_backup_dirs_for_datasets( $dirs );
+		return $dirs;
+	}
+
+	/**
+	 * Scan both uploads/ and backups/ for datasets and register missing ones.
+	 *
+	 * @since 1.16.1
+	 *
+	 * @return array<string, mixed> Scan summary.
+	 */
+	private function scan_and_register_unregistered_backup_datasets(): array {
+		$dirs = $this->resolve_scan_dirs();
+		if ( empty( $dirs ) ) {
+			return [
+				'registered' => 0,
+				'skipped'    => 0,
+				'message'    => __( 'Backup directory not configured.', 'backupridge' ),
+			];
+		}
+
+		$service  = new \BackupRidge\Restore\BackupDiscoveryService();
+		$datasets = $service->scan_dirs( $dirs );
 		if ( empty( $datasets ) ) {
 			return [
 				'registered' => 0,
@@ -1393,12 +1505,12 @@ class BackupListAjaxHandler extends AjaxHandler {
 				continue;
 			}
 
-			if ( $this->is_dataset_already_registered( $archive_paths, $existing ) ) {
+			if ( $service->is_dataset_registered( $archive_paths, $existing ) ) {
 				++$skipped;
 				continue;
 			}
 
-			$created_job_id = $this->register_dataset_as_import_job( $dataset );
+			$created_job_id = $service->register_dataset( $this->task_manager, $dataset );
 			if ( '' !== $created_job_id ) {
 				$created[] = $created_job_id;
 				++$registered;
@@ -1410,73 +1522,6 @@ class BackupListAjaxHandler extends AjaxHandler {
 			'skipped'      => $skipped,
 			'created_jobs' => $created,
 		];
-	}
-
-	/**
-	 * Scan directories for datasets: groups parts and detects components when possible.
-	 *
-	 * @since 1.16.1
-	 *
-	 * @param array<int, string> $dirs Directories to scan.
-	 * @return array<int, array{archives: array<int, string>, backup_components: array<string, bool>, display_name: string}>
-	 */
-	private function scan_backup_dirs_for_datasets( array $dirs ): array {
-		$finalizer = new \BackupRidge\Restore\UploadFinalizer();
-		$out       = [];
-
-		foreach ( $dirs as $dir ) {
-			if ( ! is_string( $dir ) || '' === $dir || ! is_dir( $dir ) ) {
-				continue;
-			}
-
-			$list = glob( rtrim( $dir, '/\\' ) . '/*' );
-			if ( ! is_array( $list ) ) {
-				continue;
-			}
-
-			$names = [];
-			$paths = [];
-			foreach ( $list as $path ) {
-				if ( ! is_file( $path ) ) {
-					continue;
-				}
-				$name = basename( $path );
-				if ( str_starts_with( $name, '.' ) ) {
-					continue;
-				}
-				$names[]        = $name;
-				$paths[ $name ] = $path;
-			}
-
-			$groups = $finalizer->group_by_naming_convention( $names );
-			foreach ( $groups as $group_names ) {
-				if ( ! is_array( $group_names ) || empty( $group_names ) ) {
-					continue;
-				}
-
-				$archive_paths = [];
-				foreach ( $group_names as $name ) {
-					$path = $paths[ $name ] ?? '';
-					if ( '' !== $path && $finalizer->validate_file( $path ) ) {
-						$archive_paths[] = $path;
-					}
-				}
-				if ( empty( $archive_paths ) ) {
-					continue;
-				}
-
-				$components = $this->detect_backup_components_for_dataset( $archive_paths, $dir );
-				$display    = $this->build_display_name_for_dataset( $archive_paths );
-
-				$out[] = [
-					'archives'          => $archive_paths,
-					'backup_components' => $components,
-					'display_name'      => $display,
-				];
-			}
-		}
-
-		return $out;
 	}
 
 	/**
@@ -1512,117 +1557,62 @@ class BackupListAjaxHandler extends AjaxHandler {
 	}
 
 	/**
-	 * Determine whether a dataset is already registered by comparing archive basenames.
-	 *
-	 * @since 1.16.1
-	 *
-	 * @param array<int, string>               $archive_paths Paths for the candidate dataset.
-	 * @param array<int, array<string, mixed>> $existing_jobs Existing job arrays.
-	 * @return bool True if already registered.
-	 */
-	private function is_dataset_already_registered( array $archive_paths, array $existing_jobs ): bool {
-		$candidate = array_map( 'basename', array_filter( $archive_paths, 'is_string' ) );
-		sort( $candidate );
-
-		foreach ( $existing_jobs as $job ) {
-			if ( ! is_array( $job ) ) {
-				continue;
-			}
-			$job_archives = $job['archives'] ?? [];
-			if ( ! is_array( $job_archives ) || empty( $job_archives ) ) {
-				continue;
-			}
-			$existing = array_map( 'basename', array_filter( $job_archives, 'is_string' ) );
-			sort( $existing );
-			if ( $existing === $candidate ) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Register a scanned dataset as a completed import job.
-	 *
-	 * @since 1.16.1
-	 *
-	 * @param array{archives: array<int, string>, backup_components: array<string, bool>, display_name: string} $dataset Dataset info.
-	 * @return string Created job ID or empty string.
-	 */
-	private function register_dataset_as_import_job( array $dataset ): string {
-		$archives   = $dataset['archives'];
-		$components = $dataset['backup_components'];
-		$display    = $dataset['display_name'];
-
-		if ( ! is_array( $archives ) || empty( $archives ) ) {
-			return '';
-		}
-		if ( ! is_array( $components ) || empty( $components ) ) {
-			$components = [
-				'database'         => true,
-				'themes'           => true,
-				'plugins'          => true,
-				'mu_plugins'       => true,
-				'uploads'          => true,
-				'wp_content_other' => true,
-				'wp_core'          => true,
-			];
-		}
-
-		$stem = $this->derive_import_backup_stem( $archives );
-
-		$job = $this->task_manager->create_job(
-			[
-				'type'                => 'import',
-				'status'              => 'complete',
-				'backup_components'   => $components,
-				'remote_destinations' => [ 'local' ],
-				// The archive's own mtime, not import time — retention sorts oldest-first on
-				// created_at, so a stale value here would let a years-old adopted archive
-				// outrank genuinely newer backups (#429).
-				'created_at'          => $this->derive_import_created_at( $archives ),
-				'note'                => sprintf(
-					/* translators: %s: imported backup name */
-					__( 'Imported: %s', 'backupridge' ),
-					$display
-				),
-			]
-		);
-
-		$job_id = $job['id'] ?? '';
-		if ( ! is_string( $job_id ) || '' === $job_id ) {
-			return '';
-		}
-
-		$this->task_manager->update_job(
-			$job_id,
-			[
-				'archives'          => $archives,
-				'storage'           => [ 'local' ],
-				'backup_name'       => $display,
-				'backup_name_stem'  => $stem,
-				'backup_components' => $components,
-			]
-		);
-
-		return $job_id;
-	}
-
-	/**
-	 * Detect backup components for a dataset.
+	 * Resolve the full backupridge manifest for a dataset (#722).
 	 *
 	 * Priority:
-	 * - TAR bundle manifest (`backupridge-manifest.json` inside tar)
+	 * - ZIP archive manifest (`backupridge-manifest.json` at the archive root)
 	 * - Sidecar `{stem}_manifest.json` in the same directory
-	 * - Fallback: assume all components available (best-effort for manual uploads).
+	 *
+	 * Returns the whole parsed manifest (not just `backup_components`) so callers can
+	 * persist it on the job and let RestoreEngine prefer its `host_environment`
+	 * site_url/home_url/table_prefix over re-reading the just-imported DB.
 	 *
 	 * @since 1.16.1
 	 *
 	 * @param array<int, string> $archive_paths Dataset archive paths.
 	 * @param string             $dir          Directory for sidecar manifest lookup.
+	 * @return array<string, mixed>|null Parsed manifest, or null when unavailable.
+	 */
+	private function resolve_manifest_for_dataset( array $archive_paths, string $dir ): ?array {
+		// ZIP archives embed backupridge-manifest.json at the root.
+		foreach ( $archive_paths as $path ) {
+			if ( ! is_string( $path ) || '' === $path || ! preg_match( '/\.zip$/i', $path ) ) {
+				continue;
+			}
+
+			$zip_manifest = $this->read_zip_manifest( $path );
+			if ( is_array( $zip_manifest ) ) {
+				return $zip_manifest;
+			}
+		}
+
+		$first = $archive_paths[0] ?? '';
+		$stem  = $this->guess_dataset_stem_from_filename( basename( (string) $first ) );
+		if ( '' !== $stem ) {
+			$sidecar = rtrim( $dir, '/\\' ) . '/' . $stem . '_manifest.json';
+			if ( is_readable( $sidecar ) ) {
+				$decoded = json_decode( (string) file_get_contents( $sidecar ), true );
+				if ( is_array( $decoded ) ) {
+					return $decoded;
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Detect backup components from a resolved manifest.
+	 *
+	 * Fallback: assume all components available (best-effort for manual uploads, or
+	 * archives whose manifest doesn't declare `backup_components`/`components`).
+	 *
+	 * @since 1.16.1
+	 *
+	 * @param array<string, mixed>|null $manifest Manifest resolved via resolve_manifest_for_dataset().
 	 * @return array<string, bool> Component map.
 	 */
-	private function detect_backup_components_for_dataset( array $archive_paths, string $dir ): array {
+	private function components_from_manifest( ?array $manifest ): array {
 		$all_true  = [
 			'database'         => true,
 			'themes'           => true,
@@ -1642,55 +1632,10 @@ class BackupListAjaxHandler extends AjaxHandler {
 			'wp_core'          => false,
 		];
 
-		$finalizer = new \BackupRidge\Restore\UploadFinalizer();
-
-		$first = $archive_paths[0] ?? '';
-		foreach ( $archive_paths as $path ) {
-			if ( ! is_string( $path ) || '' === $path || ! preg_match( '/\.tar(\.gz)?$/i', $path ) ) {
-				continue;
-			}
-
-			$tar_manifest = $finalizer->read_tar_manifest( $path );
-			if ( ! is_array( $tar_manifest ) ) {
-				continue;
-			}
-
-			$from = $tar_manifest['components'] ?? $tar_manifest['backup_components'] ?? null;
+		if ( is_array( $manifest ) ) {
+			$from = $manifest['backup_components'] ?? $manifest['components'] ?? null;
 			if ( is_array( $from ) ) {
 				return $this->normalize_component_map( $from, $all_false );
-			}
-
-			break;
-		}
-
-		// ZIP archives embed the same backupridge-manifest.json at the root.
-		foreach ( $archive_paths as $path ) {
-			if ( ! is_string( $path ) || '' === $path || ! preg_match( '/\.zip$/i', $path ) ) {
-				continue;
-			}
-
-			$zip_manifest = $this->read_zip_manifest( $path );
-			if ( ! is_array( $zip_manifest ) ) {
-				continue;
-			}
-
-			$from = $zip_manifest['backup_components'] ?? $zip_manifest['components'] ?? null;
-			if ( is_array( $from ) ) {
-				return $this->normalize_component_map( $from, $all_false );
-			}
-		}
-
-		$stem = $this->guess_dataset_stem_from_filename( basename( (string) $first ) );
-		if ( '' !== $stem ) {
-			$sidecar = rtrim( $dir, '/\\' ) . '/' . $stem . '_manifest.json';
-			if ( is_readable( $sidecar ) ) {
-				$decoded = json_decode( (string) file_get_contents( $sidecar ), true );
-				if ( is_array( $decoded ) ) {
-					$from = $decoded['backup_components'] ?? $decoded['components'] ?? null;
-					if ( is_array( $from ) ) {
-						return $this->normalize_component_map( $from, $all_false );
-					}
-				}
 			}
 		}
 
@@ -1702,24 +1647,19 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 *
 	 * @since 1.16.1
 	 *
-	 * @param array<string, mixed> $raw Raw component array.
-	 * @param array<string, bool>  $defaults Default map (also defines allowed keys).
+	 * @param array<int|string, mixed> $raw Raw component array (associative map, or a list of component-key strings).
+	 * @param array<string, bool>      $defaults Default map (also defines allowed keys).
 	 * @return array<string, bool> Normalized map.
 	 */
 	private function normalize_component_map( array $raw, array $defaults ): array {
 		$out = $defaults;
 
-		// Manifest sometimes encodes components as a list of component keys.
-		$keys     = array_keys( $raw );
-		$is_list  = true;
-		$expected = range( 0, (int) ( count( $raw ) - 1 ) );
-		foreach ( $expected as $idx => $exp ) {
-			$key = $keys[ $idx ] ?? null;
-			if ( null === $key || (int) $key !== (int) $exp ) {
-				$is_list = false;
-				break;
-			}
-		}
+		// Manifest sometimes encodes components as a list of component keys. Compare the actual
+		// keys against a 0-based sequence directly rather than (int)-casting each key: casting a
+		// non-numeric string key (e.g. 'database') truncates to 0, which spuriously matches
+		// index 0 whenever $raw has exactly one entry, misreading an associative single-component
+		// override as a list and silently discarding it (#776).
+		$is_list = array_keys( $raw ) === range( 0, count( $raw ) - 1 );
 		if ( $is_list ) {
 			foreach ( $raw as $value ) {
 				if ( is_string( $value ) && array_key_exists( $value, $defaults ) ) {
@@ -1803,26 +1743,11 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 * @return string Stem or empty string.
 	 */
 	private function guess_dataset_stem_from_filename( string $filename ): string {
-		if ( preg_match( '/^(?P<stem>.+)_\d{3}\.(zip|tar\.gz|tar|gz)$/i', $filename, $m ) ) {
+		if ( preg_match( '/^(?P<stem>.+)_\d{3}\.zip$/i', $filename, $m ) ) {
 			return (string) $m['stem'];
 		}
-		$stem = preg_replace( '/\.(zip|tar\.gz|tar|gz)$/i', '', $filename );
+		$stem = preg_replace( '/\.zip$/i', '', $filename );
 		return is_string( $stem ) ? $stem : '';
-	}
-
-	/**
-	 * Build a human display name for an imported dataset.
-	 *
-	 * @since 1.16.1
-	 *
-	 * @param array<int, string> $archive_paths Archive paths.
-	 * @return string
-	 */
-	private function build_display_name_for_dataset( array $archive_paths ): string {
-		$first = $archive_paths[0] ?? '';
-		$name  = basename( $first );
-		$stem  = $this->guess_dataset_stem_from_filename( $name );
-		return '' !== $stem ? $stem : __( 'Imported backup', 'backupridge' );
 	}
 
 	/**

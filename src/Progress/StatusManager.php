@@ -138,6 +138,30 @@ class StatusManager {
 	private const ARCHIVE_CLOSE_MIN_SAMPLE_BYTES = 100 * 1024;
 
 	/**
+	 * Minimum total wall-clock seconds the archive-close series must span before it is
+	 * trusted to drive a degradation verdict (#713). On a fast host each close takes
+	 * 0.02-0.2s, dominated by fixed overhead, so mb_per_second is proportional to close
+	 * size rather than host speed until enough closes have accumulated to be a real
+	 * measurement -- mirrors the evidence-duration guard already used on the ETA path,
+	 * {@see THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS} (#548).
+	 *
+	 * @var float
+	 */
+	private const ARCHIVE_CLOSE_MIN_DURATION_FOR_DECAY_SECONDS = 30.0;
+
+	/**
+	 * Absolute sanity floor, in seconds/MB, at or below which recent archive-close
+	 * throughput is too fast to be a real sustained-decay signal (#713). No real
+	 * archive write sustains the 100+ MB/s an overhead-dominated close reports (the
+	 * #713 repro measured 105-340 MB/s apparent); recent closes at or below this floor
+	 * mean the series is still overhead noise, not a real host-speed measurement, no
+	 * matter how much evidence duration has accumulated.
+	 *
+	 * @var float
+	 */
+	private const ARCHIVE_CLOSE_ABSOLUTE_FLOOR_SECONDS_PER_MB = 0.2;
+
+	/**
 	 * Log manager instance
 	 *
 	 * @var LogManager
@@ -255,6 +279,18 @@ class StatusManager {
 				'measured kill window %ds (%s)',
 				(int) \round( (float) $kill_window ),
 				empty( $profile['kill_window_fresh'] ) ? 'stale, not used' : 'fresh'
+			);
+		}
+
+		// The opposite bound, reported alongside it (#726). A reader comparing the two
+		// can tell a host that genuinely kills from one that has simply never been
+		// observed to -- the distinction the single blended number used to hide.
+		$tolerated_window = $profile['tolerated_window_seconds'] ?? null;
+		if ( null !== $tolerated_window ) {
+			$parts[] = \sprintf(
+				'tolerated window %ds (%s)',
+				(int) \round( (float) $tolerated_window ),
+				empty( $profile['tolerated_window_fresh'] ) ? 'stale, not used' : 'fresh'
 			);
 		}
 
@@ -510,17 +546,34 @@ class StatusManager {
 		}
 		$this->status['completed_phases'][] = $phase;
 		$this->status['phase_progress']     = 100.0;
-		// Preserve file count for session summary; upload phase overwrites items_* with bytes.
-		// Never decrease session total (later segments must not overwrite with a lower value).
 		if ( 'files' === $phase ) {
-			$current_processed                       = (int) ( $this->status['items_processed'] ?? 0 );
-			$current_total                           = (int) ( $this->status['items_total'] ?? 0 );
-			$existing_session                        = (int) ( $this->status['session_items_total'] ?? 0 );
-			$this->status['session_items_processed'] = $current_processed;
-			$this->status['session_items_total']     = $current_total > $existing_session ? $current_total : $existing_session;
+			$this->preserve_file_phase_session_totals();
 		}
 		$this->persist( true );
 		// Note: Phase completion logging is handled in BackupEngine to avoid duplicate logs.
+	}
+
+	/**
+	 * Preserve the current items_processed/items_total as the file phase's session
+	 * totals, without marking the phase complete.
+	 *
+	 * Complete_phase( 'files' ) normally captures these once BackupEngine's phase loop
+	 * confirms the files phase returned successfully. A failure that happens after all
+	 * files are processed but before that -- archive-entry verification, for instance --
+	 * throws first, so the completion line's accounting was never captured and a failure
+	 * summary built from the raw items_* counters could read a finished file phase as
+	 * incomplete, or (once a later phase overwrites items_* with its own units, e.g.
+	 * upload's byte offsets) as something else's numbers entirely (#740). Never decrease
+	 * session total: later segments must not overwrite with a lower value.
+	 *
+	 * @return void
+	 */
+	public function preserve_file_phase_session_totals(): void {
+		$current_processed                       = (int) ( $this->status['items_processed'] ?? 0 );
+		$current_total                           = (int) ( $this->status['items_total'] ?? 0 );
+		$existing_session                        = (int) ( $this->status['session_items_total'] ?? 0 );
+		$this->status['session_items_processed'] = $current_processed;
+		$this->status['session_items_total']     = $current_total > $existing_session ? $current_total : $existing_session;
 	}
 
 	/**
@@ -832,11 +885,22 @@ class StatusManager {
 		}
 		$progress = isset( $snapshot['progress'] ) ? round( (float) $snapshot['progress'], 1 ) : null;
 		$phase    = $snapshot['phase'] ?? '';
-		$items_p  = (int) ( $snapshot['items_processed'] ?? 0 );
-		$items_t  = (int) ( $snapshot['items_total'] ?? 0 );
-		$bytes_p  = (int) ( $snapshot['bytes_processed'] ?? 0 );
-		$bytes_t  = (int) ( $snapshot['bytes_total'] ?? 0 );
-		$parts    = [ $prefix ];
+		// Prefer the file phase's preserved session totals over the raw items_* counters,
+		// same as the completion line: a failure that happens once all files are already
+		// processed (verification, or any later phase where upload's byte-offset writes
+		// have since overwritten items_*) must report the file count that was actually
+		// reached, not whatever items_processed/items_total happen to hold now (#740).
+		$session_items_total = isset( $snapshot['session_items_total'] ) ? (int) $snapshot['session_items_total'] : 0;
+		if ( $session_items_total > 0 ) {
+			$items_p = (int) ( $snapshot['session_items_processed'] ?? $session_items_total );
+			$items_t = $session_items_total;
+		} else {
+			$items_p = (int) ( $snapshot['items_processed'] ?? 0 );
+			$items_t = (int) ( $snapshot['items_total'] ?? 0 );
+		}
+		$bytes_p = (int) ( $snapshot['bytes_processed'] ?? 0 );
+		$bytes_t = (int) ( $snapshot['bytes_total'] ?? 0 );
+		$parts   = [ $prefix ];
 		if ( null !== $progress ) {
 			$parts[] = 'Progress: ' . $progress . '%';
 		}
@@ -874,6 +938,41 @@ class StatusManager {
 	 */
 	public function log( string $job_id, string $level, string $message ): void {
 		$this->log_manager->log( $job_id, $level, $message );
+	}
+
+	/**
+	 * Log the execution-window line unconditionally, bypassing the per-key dedup that
+	 * normally collapses it to one line per actual change (#737).
+	 *
+	 * The dedup (#539) is right for the steady state and wrong immediately after a
+	 * kill: that is the one moment the reader needs the line, and it is exactly when
+	 * the string is most likely to be unchanged (a kill the learner has already
+	 * converged on repeats the same numbers). Suppressing it there hides whether the
+	 * window responded to the event at all -- the observability gap #737 documents
+	 * from the field log, where every post-kill `Execution window:` line was dropped.
+	 *
+	 * Records the emitted line as the dedup baseline, so the next ordinary
+	 * log_if_changed() call still measures "changed" against what was really last
+	 * written to the log.
+	 *
+	 * @since 1.34.0
+	 *
+	 * Takes the job ID explicitly, like log() and log_if_changed() and unlike the
+	 * instance's own $job_id: callers reach this from the archive-resume path, which
+	 * runs with a job ID in hand and cannot assume init_for_job() has bound this
+	 * instance to it.
+	 *
+	 * @param string $job_id          Job ID.
+	 * @param int    $resume_interval Optional. The job's current resume interval in seconds; 0 to omit.
+	 * @return void
+	 */
+	public function log_execution_window( string $job_id, int $resume_interval = 0 ): void {
+		$message                        = 'Execution window: ' . self::get_execution_window_for_log( $resume_interval );
+		$dedup                          = $this->status['dedup_log_keys'] ?? [];
+		$dedup['execution_window']      = $message;
+		$this->status['dedup_log_keys'] = $dedup;
+		$this->persist( true );
+		$this->log_manager->log( $job_id, 'info', $message );
 	}
 
 	/**
@@ -993,6 +1092,49 @@ class StatusManager {
 	}
 
 	/**
+	 * Whether the archive-close series carries enough evidence to drive a degradation
+	 * verdict on its own (#713).
+	 *
+	 * Two independent guards, both required, keep an overhead-dominated close series
+	 * (fast hosts, sub-second closes) from masquerading as a real throughput decay:
+	 *
+	 * - Evidence duration: mirrors the ETA evidence guard (#548) -- the series must
+	 *   span at least ARCHIVE_CLOSE_MIN_DURATION_FOR_DECAY_SECONDS of total measured
+	 *   close time, not just DegradationDetector::DEFAULT_MIN_SAMPLES samples. A
+	 *   handful of closes that together took under a second cannot distinguish real
+	 *   decay from size-proportional overhead noise.
+	 * - Absolute floor: even once there is enough duration, the recent closes must be
+	 *   slower than ARCHIVE_CLOSE_ABSOLUTE_FLOOR_SECONDS_PER_MB seconds/MB. No real
+	 *   archive write sustains the 100+ MB/s an overhead-dominated close reports;
+	 *   recent throughput at or above that floor means the closes are still overhead
+	 *   noise, not a real measurement of host speed, however many of them there are.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, array{duration_seconds?: float, seconds_per_mb?: float}> $close_history Chronological archive-close samples.
+	 * @return bool
+	 */
+	private function close_series_has_decay_evidence( array $close_history ): bool {
+		if ( count( $close_history ) < DegradationDetector::DEFAULT_MIN_SAMPLES ) {
+			return false;
+		}
+
+		if ( ! ThroughputProjector::has_sufficient_evidence( $close_history, DegradationDetector::DEFAULT_MIN_SAMPLES, self::ARCHIVE_CLOSE_MIN_DURATION_FOR_DECAY_SECONDS ) ) {
+			return false;
+		}
+
+		$half         = (int) floor( count( $close_history ) / 2 );
+		$recent_slice = array_slice( $close_history, count( $close_history ) - $half );
+		$recent_rates = array_column( $recent_slice, 'seconds_per_mb' );
+		if ( empty( $recent_rates ) ) {
+			return false;
+		}
+		$recent_avg_seconds_per_mb = array_sum( $recent_rates ) / count( $recent_rates );
+
+		return $recent_avg_seconds_per_mb > self::ARCHIVE_CLOSE_ABSOLUTE_FLOOR_SECONDS_PER_MB;
+	}
+
+	/**
 	 * Update rolling throughput, ETA projection, degradation detection and the
 	 * early advisory (#522).
 	 *
@@ -1079,7 +1221,7 @@ class StatusManager {
 		// that artifact. Below the evidence threshold, or outside the files phase (e.g.
 		// upload, where no archive closes happen), fall back to the original signal.
 		$close_history = $this->status['archive_close_history'] ?? [];
-		if ( 'files' === $phase && count( $close_history ) >= DegradationDetector::DEFAULT_MIN_SAMPLES ) {
+		if ( 'files' === $phase && $this->close_series_has_decay_evidence( $close_history ) ) {
 			$rate_series = array_column( $close_history, 'mb_per_second' );
 		} else {
 			// Files/min is the primary decay signal (matches the field case); fall back to

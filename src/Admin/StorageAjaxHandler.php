@@ -38,6 +38,8 @@ class StorageAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_scan_remote_orphans', [ $this, 'handle_scan_remote_orphans' ] );
 		\add_action( 'wp_ajax_backupridge_delete_remote_orphan_group', [ $this, 'handle_delete_remote_orphan_group' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_orphan_group', [ $this, 'handle_dismiss_orphan_group' ] );
+		\add_action( 'wp_ajax_backupridge_adopt_remote_backup', [ $this, 'handle_adopt_remote_backup' ] );
+		\add_action( 'wp_ajax_backupridge_adopt_foreign_backup', [ $this, 'handle_adopt_foreign_backup' ] );
 		\add_action( 'wp_ajax_backupridge_scan_temp_dirs', [ $this, 'handle_scan_temp_dirs' ] );
 		\add_action( 'wp_ajax_backupridge_delete_temp_dir', [ $this, 'handle_delete_temp_dir' ] );
 	}
@@ -112,15 +114,7 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
-		$security       = new Security();
-		$upload_dir     = \wp_upload_dir()['basedir'];
-		$clock          = new \BackupRidge\Utils\SystemClock();
-		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
-		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
-		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
-		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
-		$uploader       = new ChunkedUploader( $resumption, $status_manager );
-		$manager        = new StorageManager( $uploader, $security );
+		$manager = $this->create_storage_manager();
 
 		$result = $manager->test_provider_connection( $provider_config );
 
@@ -450,7 +444,8 @@ class StorageAjaxHandler extends AjaxHandler {
 	 *
 	 * Scans exactly one provider's remote storage for archive groups this site's job history no
 	 * longer tracks, classified via {@see StorageManager::find_orphan_groups()} (#457). Read-only
-	 * — no delete or adopt action is taken here; those are separate sub-issues of #422. Groups
+	 * — no delete or adopt action is taken here; each group carries an `adoptable` flag so the UI
+	 * knows whether to offer {@see handle_adopt_remote_backup()}, but nothing is written. Groups
 	 * previously dismissed via {@see handle_dismiss_orphan_group()} (#460) are excluded from the
 	 * response, and the dismissed-groups store is pruned of any key no longer present in this
 	 * scan so it never grows unbounded once the underlying archive is gone.
@@ -480,15 +475,7 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
-		$security       = new Security();
-		$upload_dir     = \wp_upload_dir()['basedir'];
-		$clock          = new \BackupRidge\Utils\SystemClock();
-		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
-		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
-		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
-		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
-		$uploader       = new ChunkedUploader( $resumption, $status_manager );
-		$manager        = new StorageManager( $uploader, $security );
+		$manager = $this->create_storage_manager();
 
 		try {
 			$provider = $manager->instantiate_provider( $provider_config );
@@ -513,13 +500,23 @@ class StorageAjaxHandler extends AjaxHandler {
 				'provider_id'   => $provider_id,
 				'provider_name' => \sanitize_text_field( (string) ( $provider_config['name'] ?? $provider_id ) ),
 				'groups'        => \array_map(
-					static function ( array $group ): array {
+					static function ( array $group ) use ( $manager ): array {
+						$classification = \sanitize_text_field( (string) $group['classification'] );
 						return [
-							'key'            => \sanitize_text_field( (string) $group['key'] ),
-							'part_count'     => (int) $group['part_count'],
-							'total_size'     => (int) $group['total_size'],
-							'modified'       => (int) $group['modified'],
-							'classification' => \sanitize_text_field( (string) $group['classification'] ),
+							'key'               => \sanitize_text_field( (string) $group['key'] ),
+							'part_count'        => (int) $group['part_count'],
+							'total_size'        => (int) $group['total_size'],
+							'modified'          => (int) $group['modified'],
+							'classification'    => $classification,
+							// Whether to offer the "Add to Backup History" action (#462/#716).
+							// Decided here from StorageManager's single source of truth rather
+							// than by the admin JS carrying its own copy of the rule; the adopt
+							// endpoint re-checks it server-side regardless.
+							'adoptable'         => StorageManager::is_adoptable_orphan_class( $classification ),
+							// Whether to offer the separate, always-confirmed "Adopt from another
+							// site" action (#717) — foreign only, and only when the part sequence
+							// has no gap; see StorageManager::is_foreign_adoptable_orphan_group().
+							'foreign_adoptable' => $manager->is_foreign_adoptable_orphan_group( $group ),
 						];
 					},
 					$groups
@@ -561,15 +558,7 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
-		$security       = new Security();
-		$upload_dir     = \wp_upload_dir()['basedir'];
-		$clock          = new \BackupRidge\Utils\SystemClock();
-		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
-		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
-		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
-		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
-		$uploader       = new ChunkedUploader( $resumption, $status_manager );
-		$manager        = new StorageManager( $uploader, $security );
+		$manager = $this->create_storage_manager();
 
 		try {
 			$provider = $manager->instantiate_provider( $provider_config );
@@ -626,15 +615,7 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
-		$security       = new Security();
-		$upload_dir     = \wp_upload_dir()['basedir'];
-		$clock          = new \BackupRidge\Utils\SystemClock();
-		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
-		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
-		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
-		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
-		$uploader       = new ChunkedUploader( $resumption, $status_manager );
-		$manager        = new StorageManager( $uploader, $security );
+		$manager = $this->create_storage_manager();
 
 		$manager->dismiss_orphan_group( $provider_id, $key );
 
@@ -643,6 +624,361 @@ class StorageAjaxHandler extends AjaxHandler {
 				'message' => \__( 'Orphan group ignored. It will no longer appear in scan results.', 'backupridge' ),
 			]
 		);
+	}
+
+	/**
+	 * Handle adopt_remote_backup AJAX request (#462) — the disaster-recovery path of #716.
+	 *
+	 * Re-attaches one archive set that exists in remote storage but has no job record here,
+	 * creating a `type => 'import'` job whose only artifact is `remote_archives[$provider_id]`.
+	 * That is the single missing link for the scenario this feature exists for: a site rebuilt
+	 * on a blank WordPress install connects the storage its predecessor backed up to, finds its
+	 * backups, and restores. No new restore code is needed — `RestoreEngine::run()` with
+	 * `source => 'remote'` already ignores `job['archives']` entirely and sources from
+	 * `remote_archives` via `RemoteArchiveDownloader` (spike #461, REST-F-002,
+	 * `docs/RESTORE_REMOTE_ONLY_SPIKE.md`), and `maybe_run_search_replace()` runs by default, so
+	 * an adopted backup restores cross-domain without extra steps.
+	 *
+	 * Every safety decision is delegated to
+	 * {@see StorageManager::describe_adoptable_orphan_group()}, which re-lists the provider and
+	 * re-derives the classification server-side rather than trusting whatever the request carries.
+	 * Two-step by design: when adopting would push the provider's retention pool past
+	 * `retention_count`, the first call answers `requires_confirmation` and writes nothing (#462
+	 * — the warning must reach the user *before* they confirm, because the next remote retention
+	 * pass could otherwise prune a real backup to get back under the limit).
+	 *
+	 * Adoption itself never triggers a retention pass (#462): it only calls create_job/update_job,
+	 * neither of which enforces retention.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return void
+	 */
+	public function handle_adopt_remote_backup(): void {
+		\backupridge_verify_ajax_request();
+
+		$provider_id = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
+		$group_key   = \sanitize_text_field( \wp_unslash( $_POST['group_key'] ?? '' ) );
+		if ( '' === $provider_id || '' === $group_key ) {
+			$this->send_error( \__( 'Missing provider_id or group_key.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$confirmed = ! empty( $_POST['confirmed'] );
+
+		$settings_manager = new SettingsManager();
+		$settings         = $settings_manager->get_all();
+		$provider_config  = $settings['storage_providers'][ $provider_id ] ?? null;
+
+		if ( null === $provider_config ) {
+			$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$manager = $this->create_storage_manager();
+
+		try {
+			$provider  = $manager->instantiate_provider( $provider_config );
+			$described = $manager->describe_adoptable_orphan_group( $provider, $group_key );
+		} catch ( \Throwable $e ) {
+			$this->send_error( \esc_html( $e->getMessage() ), 409 );
+			return;
+		}
+
+		// Belt-and-braces against a double adopt from two tabs: find_orphan_groups() already
+		// excludes stems owned by a complete job, but that snapshot was taken before this
+		// request's own write could land.
+		if ( $this->stem_already_registered( $group_key ) ) {
+			$this->send_error( \__( 'This backup is already in Backup History.', 'backupridge' ), 409 );
+			return;
+		}
+
+		if ( $described['exceeds_retention'] && ! $confirmed ) {
+			$this->send_success(
+				[
+					'requires_confirmation' => true,
+					'message'               => \sprintf(
+						/* translators: 1: number of backup runs this storage would hold after adding this one, 2: configured retention limit. */
+						\__( 'Adding this backup gives this storage %1$d backups, above your retention limit of %2$d. The next cleanup may delete the oldest backup here. Add it anyway?', 'backupridge' ),
+						(int) $described['pool_after_adoption'],
+						(int) $described['retention_count']
+					),
+				]
+			);
+			return;
+		}
+
+		$job_id = $this->register_remote_group_as_import_job(
+			$provider_id,
+			(string) ( $provider_config['name'] ?? $provider_id ),
+			$provider,
+			$described['group']
+		);
+
+		if ( '' === $job_id ) {
+			$this->send_error( \__( 'Could not add this backup to Backup History.', 'backupridge' ), 500 );
+			return;
+		}
+
+		$this->send_success(
+			[
+				'job_id'  => $job_id,
+				'message' => \__( 'Backup added to Backup History. You can now restore it from this storage.', 'backupridge' ),
+			]
+		);
+	}
+
+	/**
+	 * Handle adopt_foreign_backup AJAX request (#717) — the cross-domain counterpart of
+	 * {@see handle_adopt_remote_backup()}.
+	 *
+	 * A `foreign`-classified group does not match this site's own filename convention, so unlike
+	 * the purged_job path this is always a guess the user must confirm — not just when adopting
+	 * would exceed retention. The first (unconfirmed) call therefore always answers with
+	 * `requires_confirmation`, folding in the retention warning too when that also applies, so the
+	 * user sees everything relevant in one prompt rather than confirming twice.
+	 *
+	 * Every safety decision is otherwise delegated to
+	 * {@see StorageManager::describe_foreign_adoptable_orphan_group()}, which re-lists the
+	 * provider and re-derives the classification server-side — the request's own classification,
+	 * if it carried one, is never trusted.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return void
+	 */
+	public function handle_adopt_foreign_backup(): void {
+		\backupridge_verify_ajax_request();
+
+		$provider_id = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
+		$group_key   = \sanitize_text_field( \wp_unslash( $_POST['group_key'] ?? '' ) );
+		if ( '' === $provider_id || '' === $group_key ) {
+			$this->send_error( \__( 'Missing provider_id or group_key.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$confirmed = ! empty( $_POST['confirmed'] );
+
+		$settings_manager = new SettingsManager();
+		$settings         = $settings_manager->get_all();
+		$provider_config  = $settings['storage_providers'][ $provider_id ] ?? null;
+
+		if ( null === $provider_config ) {
+			$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$manager = $this->create_storage_manager();
+
+		try {
+			$provider  = $manager->instantiate_provider( $provider_config );
+			$described = $manager->describe_foreign_adoptable_orphan_group( $provider, $group_key );
+		} catch ( \Throwable $e ) {
+			$this->send_error( \esc_html( $e->getMessage() ), 409 );
+			return;
+		}
+
+		// Belt-and-braces against a double adopt from two tabs, same as handle_adopt_remote_backup().
+		if ( $this->stem_already_registered( $group_key ) ) {
+			$this->send_error( \__( 'This backup is already in Backup History.', 'backupridge' ), 409 );
+			return;
+		}
+
+		if ( ! $confirmed ) {
+			$message = \__( 'This archive\'s name does not match this site\'s backups — it may belong to a different site, or this site used different filename settings when it was created. Only continue if you recognize this as your own backup.', 'backupridge' );
+			if ( $described['exceeds_retention'] ) {
+				$message .= ' ' . \sprintf(
+					/* translators: 1: number of backup runs this storage would hold after adding this one, 2: configured retention limit. */
+					\__( 'Adding it also gives this storage %1$d backups, above your retention limit of %2$d, and the next cleanup may delete the oldest backup here.', 'backupridge' ),
+					(int) $described['pool_after_adoption'],
+					(int) $described['retention_count']
+				);
+			}
+			$this->send_success(
+				[
+					'requires_confirmation' => true,
+					'message'               => $message,
+				]
+			);
+			return;
+		}
+
+		$job_id = $this->register_remote_group_as_import_job(
+			$provider_id,
+			(string) ( $provider_config['name'] ?? $provider_id ),
+			$provider,
+			$described['group'],
+			true
+		);
+
+		if ( '' === $job_id ) {
+			$this->send_error( \__( 'Could not adopt this backup.', 'backupridge' ), 500 );
+			return;
+		}
+
+		$this->send_success(
+			[
+				'job_id'  => $job_id,
+				'message' => \__( 'Backup adopted from another site. You can now restore it from this storage.', 'backupridge' ),
+			]
+		);
+	}
+
+	/**
+	 * Create the `import` job record for an adopted remote archive group.
+	 *
+	 * Writes the job in exactly the shape `ArchiveAvailability::check()`,
+	 * `RemoteArchiveDownloader::download()` and `handle_delete_backup()`'s remote-delete path
+	 * already expect, so an adopted backup is indistinguishable from a natively-uploaded one
+	 * everywhere downstream. In particular:
+	 *
+	 * - `remote_archives[$provider_id]` is populated — required, or the remote copy can never be
+	 *   found again for restore *or* delete. Its absence in the pre-existing local adopters was
+	 *   defect 4 in #422.
+	 * - Paths are the canonical `get_remote_path( basename )` form `BackupEngine` writes, not the
+	 *   raw provider listing ids. Both resolve for S3 (`build_object_key()` is prefix-idempotent),
+	 *   but only one form keeps the record byte-comparable with a natively-created job.
+	 * - Parts are sorted naturally. Nothing downstream re-sorts them —
+	 *   `RemoteArchiveDownloader` returns local paths in this order and the extractor consumes
+	 *   split parts in it — and provider listing order is only incidentally sorted (S3 lists
+	 *   lexicographically; FTP need not).
+	 * - `backup_name_stem` is the group key, which `group_files_for_retention()` already produced
+	 *   via `get_retention_run_key_from_identifier()`. This is the same canonical run key the
+	 *   local adopters route through `derive_retention_run_key()` to obtain — no third stem
+	 *   computation is introduced here (#429 item 3).
+	 * - Both timestamps come from the provider's reported mtime, never adoption time (#429).
+	 *
+	 * Components fall back to all-true. The archive manifest is embedded *inside* the archive
+	 * (`backupridge-manifest.json`), so reading it for a remote-only set would mean downloading a
+	 * full multi-GB part before the user has decided to restore — the same all-true fallback the
+	 * local adopter uses when no manifest is retrievable. The real manifest is read at restore
+	 * time by `ArchiveExtractor`; see #722 for persisting it onto imported/adopted jobs.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param string                                                     $provider_id   Provider ID (destination key).
+	 * @param string                                                     $provider_name Human-readable provider name, for the job note.
+	 * @param \BackupRidge\Storage\AbstractProvider                      $provider      Instantiated provider, for canonical remote paths.
+	 * @param array{key: string, modified: int, ids: array<int, string>} $group       Adoptable group from {@see StorageManager::describe_adoptable_orphan_group()} or {@see StorageManager::describe_foreign_adoptable_orphan_group()}.
+	 * @param bool                                                       $is_foreign  Whether this group was classified `foreign` (#717) — only changes the job note so an adopted-from-another-site job is distinguishable in Backup History and support logs.
+	 * @return string Created job ID, or empty string on failure.
+	 */
+	private function register_remote_group_as_import_job( string $provider_id, string $provider_name, \BackupRidge\Storage\AbstractProvider $provider, array $group, bool $is_foreign = false ): string {
+		$stem = (string) $group['key'];
+
+		$remote_paths = [];
+		foreach ( $group['ids'] as $id ) {
+			if ( ! \is_string( $id ) || '' === $id ) {
+				continue;
+			}
+			$remote_paths[] = $provider->get_remote_path( \basename( $id ) );
+		}
+		if ( [] === $remote_paths ) {
+			return '';
+		}
+		\sort( $remote_paths, SORT_NATURAL );
+
+		$components = [
+			'database'         => true,
+			'themes'           => true,
+			'plugins'          => true,
+			'mu_plugins'       => true,
+			'uploads'          => true,
+			'wp_content_other' => true,
+			'wp_core'          => true,
+		];
+
+		$archive_ts = (int) $group['modified'];
+		if ( $archive_ts <= 0 ) {
+			$archive_ts = \time();
+		}
+
+		$job = $this->task_manager->create_job(
+			[
+				'type'                => 'import',
+				'status'              => 'complete',
+				'backup_components'   => $components,
+				'remote_destinations' => [ $provider_id ],
+				'created_at'          => $archive_ts,
+				'backup_start_time'   => $archive_ts,
+				'note'                => $is_foreign
+					? \sprintf(
+						/* translators: 1: storage destination name, 2: backup archive name. */
+						\__( 'Adopted from another site, found in %1$s: %2$s', 'backupridge' ),
+						$provider_name,
+						$stem
+					)
+					: \sprintf(
+						/* translators: 1: storage destination name, 2: backup archive name. */
+						\__( 'Found in %1$s: %2$s', 'backupridge' ),
+						$provider_name,
+						$stem
+					),
+			]
+		);
+
+		$job_id = $job['id'] ?? '';
+		if ( ! \is_string( $job_id ) || '' === $job_id ) {
+			return '';
+		}
+
+		$this->task_manager->update_job(
+			$job_id,
+			[
+				// No local copy exists; restore sources from remote_archives (source => 'remote').
+				'archives'          => [],
+				'storage'           => [ $provider_id ],
+				'remote_archives'   => [ $provider_id => $remote_paths ],
+				'backup_name'       => $stem,
+				'backup_name_stem'  => $stem,
+				'backup_components' => $components,
+			]
+		);
+
+		return $job_id;
+	}
+
+	/**
+	 * Whether any existing job already claims this archive stem, in any status.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param string $stem Archive stem (backup_name_stem).
+	 * @return bool
+	 */
+	private function stem_already_registered( string $stem ): bool {
+		$result = $this->task_manager->list_jobs( 1, 1000 );
+		$jobs   = \is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+
+		foreach ( $jobs as $job ) {
+			if ( ! \is_array( $job ) ) {
+				continue;
+			}
+			if ( ( $job['backup_name_stem'] ?? null ) === $stem ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Build a StorageManager with the collaborators the orphan/adopt endpoints need.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return StorageManager
+	 */
+	private function create_storage_manager(): StorageManager {
+		$upload_dir     = \wp_upload_dir()['basedir'];
+		$clock          = new \BackupRidge\Utils\SystemClock();
+		$timeout        = new \BackupRidge\Utils\TimeoutManager( $clock );
+		$lock           = new \BackupRidge\Utils\LockManager( $upload_dir . '/backupridge-locks' );
+		$resumption     = new \BackupRidge\Utils\ResumptionManager( $clock, $timeout, $lock );
+		$status_manager = new \BackupRidge\Progress\StatusManager( $this->log_manager );
+		$uploader       = new ChunkedUploader( $resumption, $status_manager );
+
+		return new StorageManager( $uploader, new Security() );
 	}
 
 	/**

@@ -92,6 +92,24 @@ class FileBackup {
 	private const CHECKPOINT_STALL_MAX = 10;
 
 	/**
+	 * Checkpoint key recording that the archive container has been opened.
+	 *
+	 * The `_zip` suffix is historical: the key used to be built from the job's
+	 * archive_format, which is gone now that ZIP is the only format (#729). The
+	 * literal is kept so a job checkpointed by an earlier version resumes cleanly.
+	 *
+	 * @var string
+	 */
+	private const CHECKPOINT_ARCHIVE_OPEN = 'archive_open_zip';
+
+	/**
+	 * Checkpoint key recording the current archive part number.
+	 *
+	 * @var string
+	 */
+	private const CHECKPOINT_ARCHIVE_PART = 'archive_part_zip';
+
+	/**
 	 * Minimum fractional difference between the currently active archive part-size
 	 * cap and a mid-job recomputed one for the recompute to actually be applied
 	 * (#665). Damps a recompute that would land on essentially the same value as
@@ -103,11 +121,48 @@ class FileBackup {
 	private const MID_JOB_CAP_CHANGE_MARGIN = 0.1;
 
 	/**
+	 * How many replaced-entry names to keep for the verification log line (#735).
+	 *
+	 * Enough to show the operator what a killed slice re-archived without letting a
+	 * pathological run write thousands of paths into the checkpoint option (which is
+	 * persisted on every hand-off) or into a single log line.
+	 *
+	 * @var int
+	 */
+	private const REPLACED_ENTRY_NAME_SAMPLE = 10;
+
+	/**
 	 * Last time checkpoint option was persisted (microtime).
 	 *
 	 * @var float
 	 */
 	private $last_checkpoint_persist_time = 0.0;
+
+	/**
+	 * Cumulative adds that replaced an entry the open archive part already held,
+	 * rather than creating a new one (#735).
+	 *
+	 * A resumption after a slice that was killed mid-close re-archives files the dead
+	 * slice had already written. Re-adding a name the part already holds succeeds and
+	 * is counted as an added file, but the writer replaces the existing entry instead
+	 * of appending a second one, so the archive's entry count does not move. Left
+	 * untracked, each such collapse makes the finalized archive look one entry short
+	 * of what was tracked as added -- which is how a complete, restorable backup was
+	 * failed at 100% over a single re-archived file. Carried across slices in the
+	 * checkpoint so the correction survives the resumption that caused it.
+	 *
+	 * @var int
+	 */
+	private int $entries_replaced_total = 0;
+
+	/**
+	 * Bounded sample of the archive-entry names counted in $entries_replaced_total,
+	 * so the verification log can name what was re-archived instead of reporting a
+	 * bare count the operator cannot act on (#735).
+	 *
+	 * @var array<int, string>
+	 */
+	private array $replaced_entry_names = [];
 
 	/**
 	 * Whether this job pinned the configured part size, bypassing every derived
@@ -225,9 +280,8 @@ class FileBackup {
 			];
 		}
 
-		$components     = $job['backup_components'] ?? [];
-		$archive_format = $job['archive_format'] ?? 'zip';
-		$archive_path   = $job['archive_path'] ?? '';
+		$components   = $job['backup_components'] ?? [];
+		$archive_path = $job['archive_path'] ?? '';
 
 		$exclusion_override = null;
 		if ( null !== $this->exclusion_manager && ! empty( $job['settings_snapshot'] ) && is_array( $job['settings_snapshot'] ) ) {
@@ -265,6 +319,16 @@ class FileBackup {
 		// archive-entry total is made of, instead of leaving the operator to reconcile it
 		// against the completion line's source-file count by hand (#603).
 		$db_entries_added_total = (int) ( $checkpoints['db_entries_added_total'] ?? 0 );
+		// Subset of files_added_total whose add replaced an entry the open part already
+		// held instead of creating a new one, so verification compares against the number
+		// of entries the archive can actually contain (#735). See the property docblock.
+		$this->entries_replaced_total = (int) ( $checkpoints['entries_replaced_total'] ?? 0 );
+		$this->replaced_entry_names   = [];
+		foreach ( (array) ( $checkpoints['replaced_entry_names'] ?? [] ) as $replaced_name ) {
+			if ( \is_string( $replaced_name ) ) {
+				$this->replaced_entry_names[] = $replaced_name;
+			}
+		}
 		foreach ( $components as $component => $enabled ) {
 			if ( ! $enabled || 'database' === $component ) {
 				continue;
@@ -281,7 +345,7 @@ class FileBackup {
 		// not yet finalized, so we must still embed the database and close it (finalize
 		// is resumable, #280); or this is a database-only backup whose SQL file still
 		// needs an archive container.
-		$archive_open_key = 'archive_open_' . $archive_format;
+		$archive_open_key = self::CHECKPOINT_ARCHIVE_OPEN;
 		$finalize_pending = ! empty( $checkpoints[ $archive_open_key ] )
 			&& '' !== $archive_path
 			&& \file_exists( $archive_path . '.building' );
@@ -289,7 +353,7 @@ class FileBackup {
 		$max_size_bytes   = 0;
 		$max_size_mb      = 0;
 		if ( $has_uncompleted_components || $finalize_pending || ( ! empty( $components['database'] ) && ! $this->has_file_components( $components ) ) ) {
-			$handler = $this->archive->get_handler( $archive_format );
+			$handler = $this->archive->get_handler();
 
 			// Log archive handler selection and max size setting.
 			$settings    = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
@@ -327,21 +391,14 @@ class FileBackup {
 					$job_id,
 					'info',
 					'part_size_objective',
-					sprintf(
-						/* translators: 1: measured close throughput in seconds per MB, 2: measured per-part upload overhead in seconds, 3: formatted average flush increment, 4: formatted derived optimal part size */
-						__( 'Part-size objective: measured close throughput %1$.2f s/MB, per-part upload overhead %2$.1f s, average flush increment %3$s -- derived optimal part size %4$s.', 'backupridge' ),
-						ArchiveOperationEstimator::get_close_seconds_per_mb(),
-						$part_overhead,
-						size_format( max( 1, ArchiveOperationEstimator::get_average_flush_increment_bytes() ), 2 ),
-						size_format( ArchiveOperationEstimator::throughput_target_bytes(), 2 )
-					)
+					self::describe_part_size_objective( $part_overhead )
 				);
 			}
 			if ( $max_size_bytes < $max_size_mb * 1024 * 1024 ) {
 				$effective_limits['archive_max_size_mb'] = [
 					'configured' => $max_size_mb,
 					'effective'  => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
-					'bound_by'   => 'measured_close_throughput',
+					'bound_by'   => ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
 				];
 				$this->status->log(
 					$job_id,
@@ -365,8 +422,8 @@ class FileBackup {
 			// Open archive if not already open (checkpoint might indicate it's open).
 			// Use a .building path so the final file is written atomically (avoids 0-byte zip on some hosts/libzip).
 			$building_path    = ( '' !== $archive_path ) ? $archive_path . '.building' : '';
-			$archive_open_key = 'archive_open_' . $archive_format;
-			$archive_part_key = 'archive_part_' . $archive_format;
+			$archive_open_key = self::CHECKPOINT_ARCHIVE_OPEN;
+			$archive_part_key = self::CHECKPOINT_ARCHIVE_PART;
 			if ( empty( $checkpoints[ $archive_open_key ] ) && '' !== $building_path ) {
 				$handler->open( $building_path );
 				$checkpoints[ $archive_open_key ] = true;
@@ -377,12 +434,9 @@ class FileBackup {
 				// Resuming: handler is a new instance; reopen current part for append (same .building path).
 				$part = (int) ( $checkpoints[ $archive_part_key ] ?? 1 );
 				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					$dir  = \dirname( $archive_path );
-					$base = \pathinfo( $archive_path, \PATHINFO_FILENAME );
-					$ext  = \pathinfo( $archive_path, \PATHINFO_EXTENSION );
 					$info = [];
 					for ( $p = 1; $p <= $part + 2; $p++ ) {
-						$path   = ( 1 === $p ) ? $building_path : $dir . '/' . $base . '.part' . $p . '.' . $ext . '.building';
+						$path   = self::building_part_path( $archive_path, $p );
 						$info[] = 'p' . $p . '=' . ( \file_exists( $path ) ? ( \filesize( $path ) . 'b' ) : 'MISSING' );
 					}
 					\backupridge_debug_log(
@@ -395,58 +449,104 @@ class FileBackup {
 						)
 					);
 				}
-				$handler->reopen_for_resumption( $building_path, $part );
-				$actual_part = $handler->get_part_count();
-				$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $actual_part ) );
-				$this->detect_and_log_unfinished_close( $job_id );
-				if ( \function_exists( 'backupridge_debug_log' ) && $actual_part !== $part ) {
-					\backupridge_debug_log( sprintf( 'FileBackup resume: reopened part %d (checkpoint had %d)', $actual_part, $part ) );
-				}
 
-				// If the reopened part already exceeds the split threshold (e.g. duplicate writes
-				// from lost checkpoints), split immediately so ZipArchive::close() stays bounded.
-				// Uses the same slice-aware $max_size_bytes set on the handler above (#518), not
-				// the raw user setting, so a tightened cap is honored immediately on resumption too.
-				if ( $max_size_bytes > 0 ) {
-					$current_part_size = $handler->get_current_part_disk_size();
-					$split_threshold   = (int) ( $max_size_bytes * 0.95 );
-					if ( $current_part_size >= $split_threshold ) {
-						$handler->end_batch();
-						$checkpoints[ $archive_part_key ] = $handler->get_part_count();
-						$this->persist_checkpoints( $job_id, $checkpoints, true );
-						$this->status->log(
-							$job_id,
-							'info',
-							sprintf(
-								/* translators: 1: formatted current part size, 2: formatted maximum part size */
-								__( 'Resumed archive part reached the split threshold (%1$s of %2$s max); starting a new part.', 'backupridge' ),
-								size_format( $current_part_size, 2 ),
-								size_format( $max_size_bytes, 2 )
-							)
-						);
-					} elseif ( ! $this->part_size_pinned && ArchiveOperationEstimator::close_cost_exceeds_marginal_fraction( $current_part_size, $this->resumption->get_slice_budget_seconds() ) ) {
-						// Marginal-throughput escape hatch (#580), a strictly earlier-firing
-						// sibling of the #545 fresh-slice-budget extreme below: the part is
-						// under the size threshold and its close could still technically fit a
-						// slice, but the close alone would already eat most of that slice's
-						// usable budget for comparatively little data gained — the field log's
-						// "10 slices, 21 minutes, 5.6 MB gained" pattern. Reopening for append
-						// would keep paying a near-full-slice rewrite every time; rotate to a
-						// new part instead, capping that cost at one final close. Nothing is
-						// buffered at this point (the part was just reopened), so the
-						// rotation's close is not recorded as a throughput sample.
-						$handler->rotate_part();
-						$checkpoints[ $archive_part_key ] = $handler->get_part_count();
-						$this->persist_checkpoints( $job_id, $checkpoints, true );
-						$this->status->log(
-							$job_id,
-							'info',
-							sprintf(
-								/* translators: %s: formatted current part size */
-								__( 'Closing the resumed archive part (%s) would consume most of this slice\'s time budget for comparatively little data; starting a new part to keep throughput up.', 'backupridge' ),
-								size_format( $current_part_size, 2 )
-							)
-						);
+				// Decide rotate-vs-reopen *before* reopening (#724). The #545 and #580
+				// hatches below both run after reopen_for_resumption(), which is harmless
+				// only while reopening is cheap — for ZipArchive the cost is in the close,
+				// not the reopen. It is not cheap for the PclZip fallback, which rewrites
+				// the whole part in pure PHP before a single file can be added, so once the
+				// part is large enough the guard that exists to avoid that cost only ever
+				// runs after paying it. Every slice is then killed inside the reopen having
+				// committed nothing, and the job cannot converge (the field case: 4.5 of 6.2
+				// hours in dead reopen gaps). Probing the part's size on disk needs no
+				// archive to be open, so the same marginal-throughput test can be applied
+				// first and the part left untouched on a fresh one.
+				$resume_part_path = self::building_part_path( $archive_path, $part );
+				\clearstatcache( true, $resume_part_path );
+				$resume_part_size  = \file_exists( $resume_part_path ) ? (int) \filesize( $resume_part_path ) : 0;
+				$reopen_too_costly = ! $this->part_size_pinned
+					&& $resume_part_size > 0
+					&& ArchiveOperationEstimator::close_cost_exceeds_marginal_fraction( $resume_part_size, $this->resumption->get_slice_budget_seconds() );
+
+				// Read the parts before either branch touches them, so the measurement sees
+				// exactly what the killed slice committed and nothing this slice has done
+				// since (#735). Logging stays below, after the resumed-archive line.
+				$unfinished_close_uncounted = $this->consume_unfinished_close_marker( $job_id, $handler, $archive_path, $files_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ) );
+
+				if ( $reopen_too_costly ) {
+					$handler->resume_with_new_part( $building_path, $part );
+					$checkpoints[ $archive_part_key ] = $handler->get_part_count();
+					$this->persist_checkpoints( $job_id, $checkpoints, true );
+					$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $handler->get_part_count() ) );
+					$this->log_unfinished_close( $job_id, $unfinished_close_uncounted, $checkpoints );
+					$this->status->log(
+						$job_id,
+						'info',
+						sprintf(
+							/* translators: 1: part number left as it is, 2: formatted size of that part */
+							__( 'Resuming on a new archive part: reopening part %1$d (%2$s) would cost most of this slice before a single file could be added, so it is left as it is.', 'backupridge' ),
+							$part,
+							size_format( $resume_part_size, 2 )
+						)
+					);
+				} else {
+					$handler->reopen_for_resumption( $building_path, $part );
+					$actual_part = $handler->get_part_count();
+					$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $actual_part ) );
+					$this->log_unfinished_close( $job_id, $unfinished_close_uncounted, $checkpoints );
+					if ( \function_exists( 'backupridge_debug_log' ) && $actual_part !== $part ) {
+						\backupridge_debug_log( sprintf( 'FileBackup resume: reopened part %d (checkpoint had %d)', $actual_part, $part ) );
+					}
+
+					// If the reopened part already exceeds the split threshold (e.g. duplicate writes
+					// from lost checkpoints), split immediately so ZipArchive::close() stays bounded.
+					// Uses the same slice-aware $max_size_bytes set on the handler above (#518), not
+					// the raw user setting, so a tightened cap is honored immediately on resumption too.
+					if ( $max_size_bytes > 0 ) {
+						$current_part_size = $handler->get_current_part_disk_size();
+						$split_threshold   = (int) ( $max_size_bytes * 0.95 );
+						if ( $current_part_size >= $split_threshold ) {
+							$handler->end_batch();
+							$checkpoints[ $archive_part_key ] = $handler->get_part_count();
+							$this->persist_checkpoints( $job_id, $checkpoints, true );
+							$this->status->log(
+								$job_id,
+								'info',
+								sprintf(
+									/* translators: 1: formatted current part size, 2: formatted maximum part size */
+									__( 'Resumed archive part reached the split threshold (%1$s of %2$s max); starting a new part.', 'backupridge' ),
+									size_format( $current_part_size, 2 ),
+									size_format( $max_size_bytes, 2 )
+								)
+							);
+						} elseif ( ! $this->part_size_pinned && ArchiveOperationEstimator::close_cost_exceeds_marginal_fraction( $current_part_size, $this->resumption->get_slice_budget_seconds() ) ) {
+							// Marginal-throughput escape hatch (#580), a strictly earlier-firing
+							// sibling of the #545 fresh-slice-budget extreme below: the part is
+							// under the size threshold and its close could still technically fit a
+							// slice, but the close alone would already eat most of that slice's
+							// usable budget for comparatively little data gained — the field log's
+							// "10 slices, 21 minutes, 5.6 MB gained" pattern. Reopening for append
+							// would keep paying a near-full-slice rewrite every time; rotate to a
+							// new part instead, capping that cost at one final close. Nothing is
+							// buffered at this point (the part was just reopened), so the
+							// rotation's close is not recorded as a throughput sample.
+							// Still reachable after the #724 pre-reopen check: that one reads the
+							// part's compressed size on disk, while this one reads the size the
+							// handler reports once open, which can differ (e.g. a handler that
+							// resolved a different part than the checkpoint named).
+							$handler->rotate_part();
+							$checkpoints[ $archive_part_key ] = $handler->get_part_count();
+							$this->persist_checkpoints( $job_id, $checkpoints, true );
+							$this->status->log(
+								$job_id,
+								'info',
+								sprintf(
+									/* translators: %s: formatted current part size */
+									__( 'Closing the resumed archive part (%s) would consume most of this slice\'s time budget for comparatively little data; starting a new part to keep throughput up.', 'backupridge' ),
+									size_format( $current_part_size, 2 )
+								)
+							);
+						}
 					}
 				}
 			}
@@ -466,14 +566,17 @@ class FileBackup {
 		// (e.g. 27K entries instead of 193K).
 		$manifest_path       = $this->get_manifest_path( $job );
 		$manifest_dir        = $this->get_manifest_dir( $job );
-		$component_index     = [];
-		$total_file_count    = 0;
-		$needs_manifest_save = false;
+		$component_index  = [];
+		$total_file_count = 0;
 
 		// In-memory cache for component scan data that was freshly scanned (not from manifest).
 		$fresh_scan_data = [];
 		// V2 component summaries loaded from manifest (already have .dat files on disk).
 		$cached_components = [];
+		// Components freshly scanned by *this* segment whose .dat file has already been
+		// written (via the per-component checkpoint below); merged into cached_components
+		// on later save_scan_manifest() calls this segment so they are not rewritten (#741).
+		$flushed_this_run = [];
 
 		$manifest = $this->load_scan_manifest( $manifest_path, $job_id );
 
@@ -560,8 +663,25 @@ class FileBackup {
 			}
 
 			$this->status->update_sub_phase( 'Scanning ' . $component );
+
+			// Heartbeat during a long scan (#741): FileScanner has no other way to signal
+			// "still walking the tree" back to the job that owns activity/watchdog state,
+			// and a long single-component scan otherwise produces no output at all between
+			// "Starting backup of component" and "Found N files" -- indistinguishable from
+			// a stalled slice, and the watchdog's staleness window can lapse with no heartbeat.
+			$scan_progress_listener = function ( string $scanned_root, int $count ) use ( $job_id, $component ): void {
+				$this->resumption->record_activity();
+				$this->status->log_if_changed(
+					$job_id,
+					'info',
+					'scan_progress_' . $component,
+					sprintf( 'Scanning %s: %d entries visited so far...', $component, $count )
+				);
+			};
+			add_action( 'backupridge_file_scan_progress', $scan_progress_listener, 10, 2 );
 			$scan_and_filter_result = $this->scan_and_filter_component( $component, $root, $exclusion_override );
-			$files                  = $scan_and_filter_result['files'];
+			remove_action( 'backupridge_file_scan_progress', $scan_progress_listener, 10 );
+			$files = $scan_and_filter_result['files'];
 			$this->status->log( $job_id, 'info', sprintf( 'Starting backup of component: %s (root: %s)', $component, $root ) );
 			$this->status->log( $job_id, 'info', sprintf( 'Component %s: Found %d files', $component, count( $files ) ) );
 			$this->log_builtin_exclusions(
@@ -588,8 +708,23 @@ class FileBackup {
 				'file_count' => count( $files ),
 				'total_size' => array_sum( array_column( $files, 'size' ) ),
 			];
-			$total_file_count             += count( $files );
-			$needs_manifest_save           = true;
+			$total_file_count += count( $files );
+
+			// Checkpoint this component's scan result immediately, rather than waiting for
+			// should_resume() (a graceful hand-off) or the end of the whole scan loop: a
+			// slice can be hard-killed by the host between components, or mid-component
+			// with no graceful hand-off at all, and previously nothing had been written to
+			// disk yet in either case, so the next slice re-scanned every component this
+			// one had already finished (#741). Already-flushed components are folded into
+			// cached_components so this call only (re)writes the one that just finished.
+			$this->save_scan_manifest(
+				$manifest_path,
+				[ $component => $fresh_scan_data[ $component ] ],
+				$total_file_count,
+				$job_id,
+				$cached_components + $flushed_this_run
+			);
+			$flushed_this_run[ $component ] = $component_index[ $component ];
 
 			// Scanning a component is forward progress -- it walks the filesystem and can
 			// itself consume most of a slice on a large component -- but nothing here
@@ -612,18 +747,14 @@ class FileBackup {
 			}
 
 			// Check time after each component to avoid spending entire budget on scanning.
+			// The manifest is already fully up to date (checkpointed per component above),
+			// so all that remains here is deciding whether to hand off.
 			if ( $this->resumption->should_resume() ) {
-				$this->save_scan_manifest( $manifest_path, $fresh_scan_data, $total_file_count, $job_id, $cached_components );
 				$this->record_auto_tune( 0 );
 				$this->status->log( $job_id, 'info', __( 'Approaching time limit during scan; stopping and scheduling resumption.', 'backupridge' ) );
 				$this->resumption->schedule_resumption( $job_id );
 				return []; // Unreachable: schedule_resumption throws.
 			}
-		}
-
-		// Persist manifest after scanning new components so next run can skip them.
-		if ( $needs_manifest_save ) {
-			$this->save_scan_manifest( $manifest_path, $fresh_scan_data, $total_file_count, $job_id, $cached_components );
 		}
 
 		// Set progress total so "Data: X MB / Y MB" reflects all selected components (including completed).
@@ -644,9 +775,9 @@ class FileBackup {
 		$this->status->update_phase_progress( $base_processed, max( 1, $total_file_count ) );
 
 		$stall_request_fingerprint = '';
-		$archive_open_stall_key    = 'archive_open_' . $archive_format;
+		$archive_open_stall_key    = self::CHECKPOINT_ARCHIVE_OPEN;
 		if ( null !== $handler && $has_uncompleted_components && ! empty( $checkpoints[ $archive_open_stall_key ] ) ) {
-			$stall_request_fingerprint = $this->build_checkpoint_stall_fingerprint( $checkpoints, $archive_format );
+			$stall_request_fingerprint = $this->build_checkpoint_stall_fingerprint( $checkpoints );
 			$prev_fp                   = (string) ( $checkpoints['stall_last_http_start_fingerprint'] ?? '' );
 			$stall_count               = (int) ( $checkpoints['stall_count'] ?? 0 );
 			if ( '' !== $prev_fp && $stall_request_fingerprint === $prev_fp ) {
@@ -691,7 +822,14 @@ class FileBackup {
 
 		foreach ( $component_index as $component => $comp_summary ) {
 			$this->status->set_current_component( $component );
-			$component_skipped = 0;
+			// Skips are cumulative across resumption segments, exactly like files_added_total:
+			// a component that spans several slices must report its whole-job skip count on
+			// the completion line below, not just whatever the slice that happened to finish
+			// it saw. Initialising this to 0 each slice silently dropped every earlier
+			// slice's skips, which on a multi-slice job (the norm on the hosts this plugin
+			// targets) means the line never appears at all (#736).
+			$component_skipped_key = 'files_' . $component . '_skipped';
+			$component_skipped     = (int) ( $checkpoints[ $component_skipped_key ] ?? 0 );
 			// Lazy-load file list: from fresh scan memory, or from per-component manifest file.
 			if ( isset( $fresh_scan_data[ $component ] ) ) {
 				$root  = $fresh_scan_data[ $component ]['root'];
@@ -724,20 +862,19 @@ class FileBackup {
 					$i,
 					$batch_cp_key,
 					$offset_cp_key,
-					$archive_format,
 					$handler,
 					$stall_fp_arg
 				): void {
-					$checkpoints[ $batch_cp_key ]                     = $i;
-					$checkpoints[ $offset_cp_key ]                    = $next_file_index;
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$checkpoints[ $batch_cp_key ]                 = $i;
+					$checkpoints[ $offset_cp_key ]                = $next_file_index;
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 				};
 				$start_offset      = ( $i === $current_batch ) ? $current_offset : 0;
 				if ( null !== $abort_check && $abort_check() ) {
-					$checkpoints[ $batch_cp_key ]                     = $i;
-					$checkpoints[ $offset_cp_key ]                    = $start_offset;
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$checkpoints[ $batch_cp_key ]                 = $i;
+					$checkpoints[ $offset_cp_key ]                = $start_offset;
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					$this->status->force_persist();
 					throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
@@ -749,8 +886,8 @@ class FileBackup {
 						$total_unflushed_bytes = 0;
 						$this->maybe_recompute_mid_job_cap( $handler, $max_size_bytes, $max_size_mb, $checkpoints, $job_id );
 					}
-					$checkpoints[ $batch_cp_key ]                     = $i;
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$checkpoints[ $batch_cp_key ]                 = $i;
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					unset( $checkpoints[ $offset_cp_key ] );
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
@@ -770,8 +907,8 @@ class FileBackup {
 						$total_unflushed_bytes = 0;
 						$this->maybe_recompute_mid_job_cap( $handler, $max_size_bytes, $max_size_mb, $checkpoints, $job_id );
 					}
-					$checkpoints[ $batch_cp_key ]                     = $i;
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$checkpoints[ $batch_cp_key ]                 = $i;
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					unset( $checkpoints[ $offset_cp_key ] );
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
@@ -797,30 +934,35 @@ class FileBackup {
 					$total_file_count,
 					$abort_check,
 					$persist_mid_batch,
-					$close_seconds_per_mb
+					$close_seconds_per_mb,
+					$max_size_bytes
 				);
-				$files_added_total                 += $written;
-				$checkpoints['files_added_total']   = $files_added_total;
-				$files_skipped_total               += $skipped;
-				$checkpoints['files_skipped_total'] = $files_skipped_total;
-				$component_skipped                 += $skipped;
-				$cumulative_processed              += $processed;
-				$made_progress                      = true;
+				$files_added_total                     += $written;
+				$checkpoints['files_added_total']       = $files_added_total;
+				$files_skipped_total                   += $skipped;
+				$checkpoints['files_skipped_total']     = $files_skipped_total;
+				$component_skipped                     += $skipped;
+				$checkpoints[ $component_skipped_key ]  = $component_skipped;
+				$cumulative_processed                  += $processed;
+				$made_progress                          = true;
+				// Adds that replaced an existing entry are inside $written; record them
+				// alongside it so verification can subtract them again (#735).
+				$this->sync_replaced_entry_checkpoints( $checkpoints );
 
 				if ( ! empty( $aborted ) ) {
-					$total_unflushed_bytes                            = 0;
-					$checkpoints[ $batch_cp_key ]                     = $i;
-					$checkpoints[ $offset_cp_key ]                    = $start_offset + $processed;
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$total_unflushed_bytes                        = 0;
+					$checkpoints[ $batch_cp_key ]                 = $i;
+					$checkpoints[ $offset_cp_key ]                = $start_offset + $processed;
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					$this->status->force_persist();
 					throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
 				}
 				if ( $stopped_early ) {
-					$total_unflushed_bytes                            = 0;
-					$checkpoints[ $batch_cp_key ]                     = $i;
-					$checkpoints[ $offset_cp_key ]                    = $start_offset + $processed;
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$total_unflushed_bytes                        = 0;
+					$checkpoints[ $batch_cp_key ]                 = $i;
+					$checkpoints[ $offset_cp_key ]                = $start_offset + $processed;
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
 						throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
@@ -876,7 +1018,7 @@ class FileBackup {
 					$this->close_and_record( $handler, $total_unflushed_bytes, $job_id );
 					$total_unflushed_bytes = 0;
 					$this->maybe_recompute_mid_job_cap( $handler, $max_size_bytes, $max_size_mb, $checkpoints, $job_id );
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
 						throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
@@ -910,7 +1052,7 @@ class FileBackup {
 					$this->maybe_recompute_mid_job_cap( $handler, $max_size_bytes, $max_size_mb, $checkpoints, $job_id );
 					$flush_threshold = $this->calculate_flush_threshold( $handler, $max_size_bytes );
 
-					$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					$last_checkpoint_time = $now;
 				}
@@ -921,7 +1063,7 @@ class FileBackup {
 				$this->end_batch_and_record( $handler, $total_unflushed_bytes, $job_id );
 				$total_unflushed_bytes = 0;
 				$this->maybe_recompute_mid_job_cap( $handler, $max_size_bytes, $max_size_mb, $checkpoints, $job_id );
-				$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+				$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 				$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 			}
 
@@ -1010,7 +1152,7 @@ class FileBackup {
 					// case of a small or database-only job.
 					if ( $handler->get_current_part_disk_size() > $db_embed_part_size ) {
 						$handler->rotate_part();
-						$checkpoints[ 'archive_part_' . $archive_format ] = $handler->get_part_count();
+						$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					}
 
 					$checkpoints['db_embed_part_size'] = $db_embed_part_size;
@@ -1069,6 +1211,7 @@ class FileBackup {
 					++$db_entries_added_total;
 					$checkpoints['files_added_total']      = $files_added_total;
 					$checkpoints['db_entries_added_total'] = $db_entries_added_total;
+					$this->sync_replaced_entry_checkpoints( $checkpoints );
 					$this->status->add_bytes_processed( $chunk_bytes );
 
 					$db_embed_offset += $chunk_bytes;
@@ -1234,10 +1377,39 @@ class FileBackup {
 				$paths[] = \file_exists( $final ) ? $final : $src;
 			}
 			if ( count( $paths ) > 1 ) {
-				$this->status->log( $job_id, 'info', sprintf( 'Archive split into %d parts', count( $paths ) ) );
+				$this->status->log( $job_id, 'info', self::describe_archive_split( count( $paths ), $max_size_bytes, $max_size_mb ) );
 			}
 
-			$this->verify_archive_entry_count( $job_id, $handler, $paths, $files_added_total, $embedded_files, $db_entries_added_total );
+			// Job-level skip total, logged once here so the headline number is present even
+			// when no component boundary happened to fall in this final slice — the
+			// per-component lines above are only emitted by the slice that completes a
+			// component (#736). Deliberately sits immediately before the entry-count
+			// verification: that is where a reader chasing a shortfall needs it, since
+			// skipped files never enter expected_entries and so can be ruled out as the
+			// cause rather than guessed at.
+			if ( $files_skipped_total > 0 ) {
+				$this->status->log(
+					$job_id,
+					LogManager::LEVEL_WARNING,
+					sprintf(
+						/* translators: %d: number of files skipped across the whole job */
+						_n(
+							'%d file disappeared or became unreadable between scan and archive and was skipped (whole job). Skipped files are excluded from the archive-entry verification below.',
+							'%d files disappeared or became unreadable between scan and archive and were skipped (whole job). Skipped files are excluded from the archive-entry verification below.',
+							$files_skipped_total,
+							'backupridge'
+						),
+						$files_skipped_total
+					)
+				);
+			}
+
+			// All files have been attempted and the archive is closed: preserve the file
+			// count now, before verification can throw, so a failure summary built from
+			// this point on reports the file phase as done rather than in progress (#740).
+			$this->status->preserve_file_phase_session_totals();
+
+			$this->verify_archive_entry_count( $job_id, $handler, $paths, $files_added_total, $embedded_files, $db_entries_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $files_skipped_total );
 
 			// Record the finalized archive so a redundant resumption (e.g. a watchdog-
 			// spawned duplicate worker) returns these paths via the early-out instead of
@@ -1272,10 +1444,17 @@ class FileBackup {
 	 *                                                     backupridge_archive_embedded_files filter.
 	 * @param int                     $db_entries_added    Subset of $files_added_total that are chunked
 	 *                                                     database parts, for the breakdown in the log (#603).
+	 * @param int                     $rearchive_allowance Entries a killed slice had written without accounting
+	 *                                                     for them, banked by log_unfinished_close() (#735). Bounds
+	 *                                                     how far short the archive may legitimately come in.
+	 * @param int                     $files_skipped       Files skipped across the whole job (vanished or
+	 *                                                     unreadable between scan and archive), for the
+	 *                                                     failure message (#736).
 	 * @return void
-	 * @throws \RuntimeException When the archive contains fewer entries than were tracked as added.
+	 * @throws \RuntimeException When the archive contains fewer entries than were tracked as added,
+	 *                          by more than re-archiving after an interrupted hand-off can explain.
 	 */
-	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0 ): void {
+	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0, int $rearchive_allowance = 0, int $files_skipped = 0 ): void {
 		if ( empty( $paths ) ) {
 			// Nothing to verify against; a real handler with files_added_total > 0 always
 			// yields at least one part path here (guaranteed by the empty-archive guard above).
@@ -1287,13 +1466,17 @@ class FileBackup {
 		if ( is_array( $embedded_files ) ) {
 			$metadata_entries += count( $embedded_files );
 		}
-		$expected_entries = $files_added_total + $metadata_entries;
+		// Compare against the entry count the job's own counters imply, not the raw add
+		// tally: an add that replaced an entry the part already held produced no entry to
+		// be short of (#735). See implied_entry_count() for why only the replacements
+		// beyond what a killed slice left uncounted are a genuine over-count.
+		$expected_entries = $this->implied_entry_count( $files_added_total, $rearchive_allowance ) + $metadata_entries;
 
 		$verified_entries = 0;
 		foreach ( $paths as $part_path ) {
 			$part_entries = $handler->count_entries( $part_path );
 			if ( $part_entries < 0 ) {
-				// Could not verify this part on this host (no ZipArchive/PclZip/PharData
+				// Could not verify this part on this host (no ZipArchive/PclZip
 				// available for reading, or the part is unreadable). Skip verification
 				// entirely rather than risk a false failure from an inconclusive read.
 				return;
@@ -1302,14 +1485,63 @@ class FileBackup {
 		}
 
 		if ( $verified_entries < $expected_entries ) {
+			$deficit = $expected_entries - $verified_entries;
+			if ( $deficit <= $rearchive_allowance ) {
+				// The same event as the surplus branch below, and it must not get the
+				// opposite verdict (#735). A slice killed mid-close leaves entries on disk
+				// that no checkpoint accounted for; the retry re-archives exactly those
+				// files, and each one either duplicates into a later part (a surplus, warned
+				// about below) or replaces its earlier copy in the same part (this shortfall).
+				// Which one you get is decided by nothing more than where the part boundary
+				// fell. The file is in the archive either way, so failing here destroyed
+				// complete, restorable backups -- a 3.26 GB one in the field report. The
+				// allowance is measured from what the killed slice actually left behind, so
+				// a shortfall beyond it is still unexplained and still fails, below.
+				$this->status->log(
+					$job_id,
+					LogManager::LEVEL_WARNING,
+					sprintf(
+						/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: shortfall, 5: entries a killed slice re-archived, 6: named entries or a note that none could be named, 7: breakdown of what the expected entries are */
+						__( 'Archive verification: found %1$d/%2$d archive entries across %3$d part(s) -- %4$d fewer than expected (%7$s). A slice was killed mid-close after writing %5$d entries it never accounted for, and re-archiving them replaced those entries instead of adding new ones, so the shortfall is accounting rather than missing data: %6$s. The backup is complete and is being kept.', 'backupridge' ),
+						$verified_entries,
+						$expected_entries,
+						count( $paths ),
+						$deficit,
+						$rearchive_allowance,
+						$this->describe_replaced_entries(),
+						$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
+					)
+				);
+				return;
+			}
+
 			$message = sprintf(
-				/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: number of missing entries */
-				__( 'Archive verification failed: found %1$d of %2$d expected archive entries across %3$d part(s) (%4$d missing). Failing this backup instead of reporting a false success.', 'backupridge' ),
+				/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: number of missing entries, 5: how much of it re-archiving explains, 6: breakdown of what the expected entries are */
+				__( 'Archive verification failed: found %1$d of %2$d expected archive entries across %3$d part(s) (%4$d missing, of which re-archiving after an interrupted hand-off explains at most %5$d; %6$s). Failing this backup instead of reporting a false success.', 'backupridge' ),
 				$verified_entries,
 				$expected_entries,
 				count( $paths ),
-				$expected_entries - $verified_entries
+				$deficit,
+				$rearchive_allowance,
+				$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
 			);
+			// Carry the skip total into the failure itself, not just the log: this message
+			// becomes the job's stored failure reason and the failure notification, and
+			// "how many files were legitimately skipped?" is the first question a deficit
+			// raises. Skipped files are already excluded from expected_entries, so saying
+			// so here rules them out instead of leaving them to be guessed at (#736).
+			if ( $files_skipped > 0 ) {
+				$message .= ' ' . sprintf(
+					/* translators: %d: number of files skipped across the whole job */
+					_n(
+						'%d file was skipped during this backup (disappeared or became unreadable between scan and archive); skipped files are already excluded from the expected count and do not explain this shortfall.',
+						'%d files were skipped during this backup (disappeared or became unreadable between scan and archive); skipped files are already excluded from the expected count and do not explain this shortfall.',
+						$files_skipped,
+						'backupridge'
+					),
+					$files_skipped
+				);
+			}
 			$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
 			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
 			throw new \RuntimeException( $message );
@@ -1327,12 +1559,13 @@ class FileBackup {
 				$job_id,
 				LogManager::LEVEL_WARNING,
 				sprintf(
-					/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: surplus entry count, 5: breakdown of what the expected entries are */
-					__( 'Archive verification: found %1$d/%2$d archive entries across %3$d part(s) -- %4$d more than expected (%5$s). This usually means a resumption slice was killed and its entries were re-archived on retry; restore is not expected to be affected (duplicate ZIP entries extract to the same path), but the surplus was not otherwise investigated.', 'backupridge' ),
+					/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: surplus entry count, 5: entries a killed slice re-archived, 6: breakdown of what the expected entries are */
+					__( 'Archive verification: found %1$d/%2$d archive entries across %3$d part(s) -- %4$d more than expected (%6$s). This usually means a resumption slice was killed and its entries were re-archived on retry (%5$d such entries were recorded for this backup); restore is not expected to be affected (duplicate ZIP entries extract to the same path), but the surplus was not otherwise investigated.', 'backupridge' ),
 					$verified_entries,
 					$expected_entries,
 					count( $paths ),
 					$verified_entries - $expected_entries,
+					$rearchive_allowance,
 					$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
 				)
 			);
@@ -1388,6 +1621,155 @@ class FileBackup {
 	}
 
 	/**
+	 * Name the entries a re-archive replaced, for the verification log line (#735).
+	 *
+	 * "1 missing" out of 121,672 across 119 parts, with no entry name and no part
+	 * number, told the operator of the field report nothing they could act on -- not
+	 * even whether the shortfall was a user file or the manifest. Naming what was
+	 * re-archived turns that into a claim the operator can check against the restored
+	 * site. Only the writers that can report an in-part replacement produce names;
+	 * the pure-PHP and system-`zip` fallbacks say so rather than implying nothing was
+	 * re-archived. Identity-based verification of every entry is #730's job, not this
+	 * line's.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return string Human-readable list of replaced entry names, or a note that none could be named.
+	 */
+	private function describe_replaced_entries(): string {
+		if ( empty( $this->replaced_entry_names ) ) {
+			return __( 'this archive writer cannot report which entries were replaced, so they cannot be named here', 'backupridge' );
+		}
+
+		$named     = implode( ', ', $this->replaced_entry_names );
+		$remaining = $this->entries_replaced_total - count( $this->replaced_entry_names );
+		if ( $remaining > 0 ) {
+			return sprintf(
+				/* translators: 1: comma-separated archive entry names, 2: how many further replaced entries are not listed */
+				__( 'replaced entries include %1$s and %2$d more', 'backupridge' ),
+				$named,
+				$remaining
+			);
+		}
+
+		return sprintf(
+			/* translators: %s: comma-separated archive entry names */
+			__( 'replaced entries: %s', 'backupridge' ),
+			$named
+		);
+	}
+
+	/**
+	 * Build the "Archive split into N parts" summary line logged once finalize()
+	 * closes a multi-part archive.
+	 *
+	 * Self-explains in place when the effective part-size cap that actually
+	 * produced this split sat below the user's configured max (#715): without this,
+	 * a total archive size well under the configured max still shows up split into
+	 * several parts with no reconciliation on this line, and the explanation (the
+	 * part-size objective log line, tens of lines earlier) is easy to miss.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $part_count     Number of parts the archive was split into (> 1).
+	 * @param int $max_size_bytes Effective part-size cap in bytes that was active when this archive was built.
+	 * @param int $max_size_mb    User-configured max part size in MB (the un-derived setting).
+	 * @return string Log message.
+	 */
+	private static function describe_archive_split( int $part_count, int $max_size_bytes, int $max_size_mb ): string {
+		if ( $max_size_bytes > 0 && $max_size_mb > 0 && $max_size_bytes < $max_size_mb * 1024 * 1024 ) {
+			return sprintf(
+				/* translators: 1: number of parts, 2: effective part size that produced the split, 3: user-configured max part size */
+				__( 'Archive split into %1$d parts (effective part size %2$s, below configured max %3$s -- see part-size objective above)', 'backupridge' ),
+				$part_count,
+				size_format( $max_size_bytes, 2 ),
+				size_format( $max_size_mb * 1024 * 1024, 2 )
+			);
+		}
+
+		return sprintf(
+			/* translators: %d: number of parts */
+			__( 'Archive split into %d parts', 'backupridge' ),
+			$part_count
+		);
+	}
+
+	/**
+	 * Build the part-size objective disclosure line logged at job start whenever a
+	 * measured per-part overhead is in play (#689).
+	 *
+	 * Distinguishes a genuinely derived optimum from the MIN_PART_CAP_BYTES floor
+	 * (#715): printing the floor constant as "derived optimal part size" is
+	 * misleading given the stated inputs -- when the objective is floored the line
+	 * says so explicitly, and includes the raw pre-floor value when one was
+	 * actually computed (ArchiveOperationEstimator::throughput_target_raw_bytes()
+	 * is null only when the formula never ran at all).
+	 *
+	 * Also formats the per-part upload overhead with adaptive precision instead of
+	 * a fixed one decimal place: this line only fires when that value is > 0.0
+	 * (the caller's gate), but a small real overhead (e.g. ~0.02 s) rounded to one
+	 * decimal prints as "0.0 s", making the gate look self-contradictory (#715).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $part_overhead Measured per-part upload overhead in seconds; must be > 0.0.
+	 * @return string Log message.
+	 */
+	private static function describe_part_size_objective( float $part_overhead ): string {
+		$is_floored = ArchiveOperationEstimator::throughput_target_is_floored();
+		$raw_bytes  = ArchiveOperationEstimator::throughput_target_raw_bytes();
+
+		if ( $is_floored ) {
+			$target_description = ( null !== $raw_bytes )
+				? sprintf(
+					/* translators: 1: raw derived optimum part size before flooring, 2: floor part size */
+					__( 'derived optimum %1$s, floored at %2$s', 'backupridge' ),
+					size_format( max( 1, $raw_bytes ), 2 ),
+					size_format( ArchiveOperationEstimator::throughput_target_bytes(), 2 )
+				)
+				: sprintf(
+					/* translators: %s: floor part size */
+					__( 'floored at %s (insufficient evidence for a derived optimum)', 'backupridge' ),
+					size_format( ArchiveOperationEstimator::throughput_target_bytes(), 2 )
+				);
+		} else {
+			$target_description = sprintf(
+				/* translators: %s: derived optimal part size */
+				__( 'derived optimal part size %s', 'backupridge' ),
+				size_format( ArchiveOperationEstimator::throughput_target_bytes(), 2 )
+			);
+		}
+
+		return sprintf(
+			/* translators: 1: measured close throughput in seconds per MB, 2: measured per-part upload overhead in seconds (adaptive precision), 3: formatted average flush increment, 4: floored-or-derived part-size description */
+			__( 'Part-size objective: measured close throughput %1$.2f s/MB, per-part upload overhead %2$s s, average flush increment %3$s -- %4$s.', 'backupridge' ),
+			ArchiveOperationEstimator::get_close_seconds_per_mb(),
+			self::format_gating_seconds( $part_overhead ),
+			size_format( max( 1, ArchiveOperationEstimator::get_average_flush_increment_bytes() ), 2 ),
+			$target_description
+		);
+	}
+
+	/**
+	 * Format a seconds value that gates a disclosed decision (#715), with just
+	 * enough decimal precision that a nonzero value never rounds to the literal
+	 * string "0.0" -- which would make the gate that required it to be > 0.0 look
+	 * self-contradictory in the log.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param float $seconds Seconds value; expected > 0.0 (callers gate on this).
+	 * @return string Formatted value, e.g. "0.02" instead of "0.0".
+	 */
+	private static function format_gating_seconds( float $seconds ): string {
+		$precision = 1;
+		while ( $precision < 4 && $seconds > 0.0 && 0.0 === round( $seconds, $precision ) ) {
+			++$precision;
+		}
+		return sprintf( '%.' . $precision . 'f', $seconds );
+	}
+
+	/**
 	 * Process a single batch of files (or a slice from start_offset).
 	 *
 	 * Time checks (should_resume) happen every N files and are cheap (timestamp
@@ -1410,9 +1792,10 @@ class FileBackup {
 	 * @param callable|null                              $abort_check             Optional. Callable(): bool; when true, stop and return aborted flag.
 	 * @param callable|null                              $persist_mid_batch_checkpoint Optional. Callable( int $next_file_index ): void; persists the checkpoint after the inner end_batch() has committed it (#470).
 	 * @param float                                      $close_seconds_per_mb    Optional. Learned close throughput (seconds/MB, from ArchiveOperationEstimator::get_close_seconds_per_mb()); 0.0 disables the budget-aware early flush (#478).
+	 * @param int                                        $max_size_bytes          Optional. Effective part-size ceiling in bytes; 0 disables the per-file projected-ceiling check (#738).
 	 * @return array{0: int, 1: bool, 2: int, 3: bool, 4: int, 5: int} [files_processed, stopped_early, unflushed_bytes, aborted, files_written, files_skipped].
 	 */
-	private function process_batch( array $files, int $start_offset, string $root, string $component, array $job, ArchiveHandlerInterface $handler, int $flush_threshold, int $processed_before_batch = -1, int $total_file_count = 0, ?callable $abort_check = null, ?callable $persist_mid_batch_checkpoint = null, float $close_seconds_per_mb = 0.0 ): array {
+	private function process_batch( array $files, int $start_offset, string $root, string $component, array $job, ArchiveHandlerInterface $handler, int $flush_threshold, int $processed_before_batch = -1, int $total_file_count = 0, ?callable $abort_check = null, ?callable $persist_mid_batch_checkpoint = null, float $close_seconds_per_mb = 0.0, int $max_size_bytes = 0 ): array {
 		$settings     = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
 		$skip_ext_str = $settings['skip_compression_extensions'] ?? 'jpg,jpeg,png,gif,zip,rar,7z,tar,gz,bz2';
 		$skip_exts    = array_map( 'trim', explode( ',', strtolower( $skip_ext_str ) ) );
@@ -1453,13 +1836,37 @@ class FileBackup {
 				continue;
 			}
 
+			// Check the projected part size against the ceiling before adding this file,
+			// not only on the periodic/byte-threshold tick below: that trigger only fires
+			// once $bytes_since_flush reaches $flush_threshold, which calculate_flush_threshold()
+			// can set as high as half the part's remaining budget for a fresh part -- a run
+			// of many medium files can cross the ceiling well before the tick ever notices
+			// (#738). This is two cheap arithmetic ops against values already in scope, and
+			// forces the same flush-and-check path (end_batch_and_record() ->
+			// should_split_part()) just earlier, against the same 95% hard-ceiling fraction
+			// should_split_part() itself uses, instead of adding a second, competing one.
+			if ( $max_size_bytes > 0 && $bytes_since_flush > 0 ) {
+				$projected_size = $current_part_disk_size + $bytes_since_flush + (int) $file_info['size'];
+				if ( $projected_size >= (int) ( $max_size_bytes * 0.95 ) ) {
+					$this->end_batch_and_record( $handler, $bytes_since_flush, (string) ( $job['id'] ?? '' ) );
+					if ( null !== $persist_mid_batch_checkpoint ) {
+						$persist_mid_batch_checkpoint( $idx );
+					}
+					$bytes_since_flush      = 0;
+					$current_part_disk_size = $handler->get_current_part_disk_size();
+					$this->resumption->record_activity();
+				}
+			}
+
 			$rel_path = self::archive_relative_path( $component, $root, $path );
 			$ext      = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
 			$compress = ! in_array( $ext, $skip_exts, true );
 
 			// The handler re-checks existence immediately before writing: the file can
 			// still vanish in the gap between the check above and here (#471).
+			$entries_before_add = $handler->get_open_part_entry_count();
 			if ( $handler->add_file( $path, $rel_path, $compress ) ) {
+				$this->note_add_replaced_existing_entry( $handler, $entries_before_add, $rel_path );
 				$this->status->add_bytes_processed( $file_info['size'] );
 				$bytes_since_flush += $file_info['size'];
 				++$written;
@@ -1620,6 +2027,34 @@ class FileBackup {
 	}
 
 	/**
+	 * On-disk path of a given archive part while the job is still building it.
+	 *
+	 * Every part is written to a ".building" path and only renamed to its final name
+	 * when the job finalizes, so a resuming slice that wants a part's size without
+	 * opening the archive (#724) has to rebuild this name itself. Part 1 is the base
+	 * ".building" path; later parts carry a ".partN" infix inserted before the
+	 * extension, the same rule the handlers use. Kept in one place so the size probe
+	 * and the debug part inventory cannot drift apart.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $archive_path Final archive path (without the ".building" suffix).
+	 * @param int    $part         Part number (1-based).
+	 * @return string Path to that part's ".building" file.
+	 */
+	private static function building_part_path( string $archive_path, int $part ): string {
+		if ( $part <= 1 ) {
+			return $archive_path . '.building';
+		}
+
+		$info      = \pathinfo( $archive_path );
+		$extension = ( ! empty( $info['extension'] ) ) ? '.' . $info['extension'] : '';
+		$part_path = $info['dirname'] . '/' . $info['filename'] . '.part' . $part . $extension;
+
+		return $part_path . '.building';
+	}
+
+	/**
 	 * Record that an uninterruptible archive close/end_batch() is about to start, so a
 	 * host kill mid-operation can be detected on the next resume instead of vanishing
 	 * silently (#661).
@@ -1628,8 +2063,14 @@ class FileBackup {
 	 * be paused or checkpointed: if the host kills the process mid-close, the slice
 	 * never reaches schedule_resumption() to log a hand-off, and nothing before this
 	 * fix recorded that the close was even attempted. mark_close_finished() clears this
-	 * the moment the call returns; detect_and_log_unfinished_close() checks it when the
+	 * the moment the call returns; consume_unfinished_close_marker() checks it when the
 	 * next slice reopens the archive.
+	 *
+	 * The marker also carries how far into the slice the close started (#737). A slice
+	 * that gets killed cannot report anything about itself, so whatever the next slice
+	 * is to learn from the kill has to be written down here, before it happens.
+	 * Pre-#737 markers are a bare float (the wall-clock start), which
+	 * consume_unfinished_close_marker() still reads.
 	 *
 	 * @since 1.0.0
 	 *
@@ -1640,7 +2081,14 @@ class FileBackup {
 		if ( '' === $job_id ) {
 			return;
 		}
-		\update_option( 'backupridge_archive_closing_' . $job_id, \microtime( true ), false );
+		\update_option(
+			'backupridge_archive_closing_' . $job_id,
+			[
+				'at'      => \microtime( true ),
+				'elapsed' => $this->resumption->get_elapsed_seconds(),
+			],
+			false
+		);
 	}
 
 	/**
@@ -1659,31 +2107,250 @@ class FileBackup {
 	}
 
 	/**
+	 * Record that a successful add replaced an entry the open part already held rather
+	 * than creating a new one (#735).
+	 *
+	 * A resumption after a slice killed mid-close re-archives files the dead slice had
+	 * already written. Re-adding a name that is already in the open part succeeds and
+	 * is counted as an added file, but the writer overwrites the existing entry instead
+	 * of appending a second one, so the archive's entry count does not move. Counting
+	 * those adds here is what keeps the finalized-archive verification comparing
+	 * like with like; without it every such collapse looks like one lost entry, and
+	 * the run that logged the hand-off warning is exactly the run that fails on it.
+	 *
+	 * The comparison is deliberately conservative: a handler that cannot report its open
+	 * part's entry count returns -1, and an empty part cannot have anything to replace,
+	 * so both leave the tally untouched and the deficit allowance recorded at the
+	 * interrupted hand-off is the only correction those hosts get.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param ArchiveHandlerInterface $handler        Archive handler the add was made through.
+	 * @param int                     $entries_before Open-part entry count read immediately before the add.
+	 * @param string                  $archive_path   Entry name that was added.
+	 * @return void
+	 */
+	private function note_add_replaced_existing_entry( ArchiveHandlerInterface $handler, int $entries_before, string $archive_path ): void {
+		if ( $entries_before <= 0 ) {
+			return;
+		}
+		$entries_after = $handler->get_open_part_entry_count();
+		if ( $entries_after < 0 || $entries_after !== $entries_before ) {
+			return;
+		}
+
+		++$this->entries_replaced_total;
+		if ( count( $this->replaced_entry_names ) < self::REPLACED_ENTRY_NAME_SAMPLE ) {
+			$this->replaced_entry_names[] = $archive_path;
+		}
+	}
+
+	/**
+	 * Copy the re-archiving corrections tracked on this instance into the checkpoint
+	 * array, so they survive the resumption that produced them (#735).
+	 *
+	 * Called wherever files_added_total is written back, since the two are only
+	 * meaningful together: verification subtracts one from the other.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $checkpoints Checkpoint array, modified in place.
+	 * @return void
+	 */
+	private function sync_replaced_entry_checkpoints( array &$checkpoints ): void {
+		$checkpoints['entries_replaced_total'] = $this->entries_replaced_total;
+		$checkpoints['replaced_entry_names']   = $this->replaced_entry_names;
+	}
+
+	/**
 	 * Detect whether the previous slice was killed mid-close (its in-flight marker is
 	 * still set, meaning the process never reached mark_close_finished()) and log it
 	 * so the event is visible in the job's backup log instead of only being inferable
 	 * by diffing timestamps by hand (#661). Clears the marker either way so this slice
 	 * starts clean.
 	 *
+	 * Also measures how much work the dead slice had committed to disk but not yet
+	 * accounted for, so log_unfinished_close() can bank it as the allowance the
+	 * finalized-archive verification may write off as re-archiving rather than data
+	 * loss (#735). See measure_rearchive_allowance() for why that number bounds the
+	 * damage. Measuring is split from logging so it can run before the caller reopens
+	 * or rotates a part, while the archive on disk is still exactly what the killed
+	 * slice left behind.
+	 *
+	 * And feeds the kill back into the cross-job host profile (#737). This is the
+	 * plugin's best evidence that the host enforces an execution limit: the archive
+	 * layer's own state says a close was in flight, and the process is gone -- no
+	 * inference from timestamps, no waiting for the watchdog to notice a dead worker.
+	 * Recorded as a ceiling (record_kill_window_ceiling_sample()), using the slice
+	 * position the close started at. That is a lower bound on when the host actually
+	 * killed us -- the close ran for some unknown time after it -- and a lower bound is
+	 * the conservative end for a value consumed as a cap on the slice budget: it can
+	 * only ask for slices shorter than the truth, never longer.
+	 *
+	 * The same kill also counts against the slice survival rate (#749). Until now only
+	 * the watchdog fed that metric, so a kill this detector caught and the watchdog did
+	 * not left the log reporting "slice survival 100%" a few lines below a warning that
+	 * the host had killed the previous slice. Keyed by the job's kill-episode identity
+	 * so the common case -- watchdog restarts the job, restarted slice finds the
+	 * dangling marker, both reporting one kill -- is counted once.
+	 *
 	 * @since 1.0.0
 	 *
-	 * @param string $job_id Job ID.
-	 * @return void
+	 * @param string                  $job_id            Job ID.
+	 * @param ArchiveHandlerInterface $handler           Archive handler, for reading the parts already on disk.
+	 * @param string                  $archive_path        Final archive path the building parts derive from.
+	 * @param int                     $files_added_total   Files tracked as added as of the last persisted checkpoint.
+	 * @param int                     $rearchive_allowance Allowance banked by earlier interrupted hand-offs.
+	 * @return int|null Entries the killed slice wrote without accounting for them, or
+	 *                  null when the previous slice handed off cleanly (nothing to report).
 	 */
-	private function detect_and_log_unfinished_close( string $job_id ): void {
+	private function consume_unfinished_close_marker( string $job_id, ArchiveHandlerInterface $handler, string $archive_path, int $files_added_total, int $rearchive_allowance ): ?int {
 		if ( '' === $job_id ) {
-			return;
+			return null;
 		}
-		$started_at = \get_option( 'backupridge_archive_closing_' . $job_id, 0 );
-		if ( ! $started_at ) {
-			return;
+		$marker = \get_option( 'backupridge_archive_closing_' . $job_id, 0 );
+		if ( empty( $marker ) ) {
+			return null;
 		}
 		\delete_option( 'backupridge_archive_closing_' . $job_id );
+
+		// Absent on a pre-#737 marker (a bare wall-clock float), which carries no slice
+		// position; everything else about the kill is still worth recording without it.
+		$killed_at_elapsed = \is_array( $marker ) ? (float) ( $marker['elapsed'] ?? 0.0 ) : 0.0;
+		if ( $killed_at_elapsed > 0.0 ) {
+			HostPerformanceProfile::record_kill_window_ceiling_sample( $killed_at_elapsed );
+		}
+
+		// Unconditional, unlike the ceiling sample above: a pre-#737 marker carries no
+		// slice position, but the kill it evidences is just as real and still belongs in
+		// the survival rate (#749).
+		HostPerformanceProfile::record_slice_outcome(
+			false,
+			$job_id . ':' . $this->resumption->get_unscheduled_restart_count()
+		);
+
+		return '' === $archive_path ? 0 : $this->measure_rearchive_allowance( $handler, $archive_path, $files_added_total, $rearchive_allowance );
+	}
+
+	/**
+	 * Log an interrupted hand-off detected by consume_unfinished_close_marker() and
+	 * bank its re-archiving allowance in the checkpoint (#661, #735).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string               $job_id      Job ID.
+	 * @param int|null             $uncounted   Return value of consume_unfinished_close_marker(); null means nothing to log.
+	 * @param array<string, mixed> $checkpoints Checkpoint array, modified in place.
+	 * @return void
+	 */
+	private function log_unfinished_close( string $job_id, ?int $uncounted, array &$checkpoints ): void {
+		if ( null === $uncounted ) {
+			return;
+		}
 		$this->status->log(
 			$job_id,
 			'warning',
 			__( 'This slice resumed without a completed hand-off from the previous one: an archive part close was still in progress when the process stopped, meaning the host likely killed it before it could finish. If this repeats, lowering the archive part size gives each close less to rewrite.', 'backupridge' )
 		);
+
+		// Re-state the execution window right after the kill, past the dedup that would
+		// normally drop an unchanged line (#737). Without this the log shows the kill
+		// and nothing about whether the budget moved in response -- which is precisely
+		// what a support reader is trying to establish at this point in the file.
+		$this->status->log_execution_window( $job_id, $this->resumption->get_resume_interval() );
+
+		if ( $uncounted <= 0 ) {
+			return;
+		}
+
+		// The measurement reads the whole archive, so it is an absolute count of the
+		// uncounted entries standing on disk right now, not this event's increment --
+		// summing successive events would double-count the ones still left over from an
+		// earlier kill. Kept monotonic instead: a later measurement legitimately shrinks
+		// as the replay pays those entries off, and letting the allowance shrink with it
+		// would retract the correction that replay already earned.
+		$allowance                                 = max( (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $uncounted );
+		$checkpoints['rearchive_allowance']        = $allowance;
+		$checkpoints['rearchive_allowance_events'] = (int) ( $checkpoints['rearchive_allowance_events'] ?? 0 ) + 1;
+		$this->status->log(
+			$job_id,
+			'info',
+			sprintf(
+				/* translators: 1: entries the killed slice had written but not accounted for, 2: cumulative allowance for this backup */
+				__( 'The interrupted slice had already written %1$d archive entries it never accounted for; re-archiving them may replace those entries rather than add new ones (%2$d such entries so far in this backup).', 'backupridge' ),
+				$uncounted,
+				$allowance
+			)
+		);
+	}
+
+	/**
+	 * Measure how many entries the killed slice committed to disk without accounting
+	 * for them, which bounds how far the finalized archive may legitimately fall short
+	 * of what was tracked as added (#735).
+	 *
+	 * The files_added_total tally is only written back once a batch returns, while the
+	 * entries themselves reach disk on the flushes inside that batch. A slice killed mid-close
+	 * therefore leaves the archive holding entries no checkpoint knows about, and the
+	 * retry re-archives exactly those files. Every one of them either lands in the same
+	 * part and replaces its earlier copy (no new entry, but counted as added -- the
+	 * shortfall this allowance covers) or lands in a later part and duplicates it (an
+	 * entry surplus, already tolerated). So the gap measured here is an upper bound on
+	 * the shortfall that re-archiving can produce, and anything beyond it is not
+	 * explained by this event and must still fail the backup.
+	 *
+	 * Reading every part's central directory costs about what the final verification
+	 * pass costs, and only happens on a resume that follows an interrupted close, so it
+	 * is not on any hot path. An unreadable part makes the measurement inconclusive and
+	 * yields no allowance at all, keeping the strict verdict rather than guessing.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param ArchiveHandlerInterface $handler             Archive handler, for count_entries().
+	 * @param string                  $archive_path        Final archive path the building parts derive from.
+	 * @param int                     $files_added_total   Files tracked as added as of the last persisted checkpoint.
+	 * @param int                     $rearchive_allowance Allowance banked by earlier interrupted hand-offs.
+	 * @return int Entries on disk that no checkpoint accounts for; 0 when there are none
+	 *             or the archive could not be read conclusively.
+	 */
+	private function measure_rearchive_allowance( ArchiveHandlerInterface $handler, string $archive_path, int $files_added_total, int $rearchive_allowance ): int {
+		$entries_on_disk = 0;
+		for ( $part = 1; ; $part++ ) {
+			$part_path = self::building_part_path( $archive_path, $part );
+			\clearstatcache( true, $part_path );
+			if ( ! \file_exists( $part_path ) ) {
+				break;
+			}
+			$part_entries = $handler->count_entries( $part_path );
+			if ( $part_entries < 0 ) {
+				return 0;
+			}
+			$entries_on_disk += $part_entries;
+		}
+
+		return max( 0, $entries_on_disk - $this->implied_entry_count( $files_added_total, $rearchive_allowance ) );
+	}
+
+	/**
+	 * How many archive entries the job's own counters say the archive holds (#735).
+	 *
+	 * The files_added_total tally counts successful adds, which is not the same as
+	 * entries: an add that replaced an entry the part already held produced none. Subtracting every such
+	 * replacement would be wrong too, though, because a replacement that overwrote an
+	 * entry a killed slice had written is paying off an entry that was never counted in
+	 * the first place -- the pair nets out to one entry and one add, exactly as a clean
+	 * add would. So only replacements beyond the uncounted entries left on disk are a
+	 * genuine over-count. With no interrupted hand-off both terms are zero and this is
+	 * plain files_added_total, as it always was.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $files_added_total   Files tracked as added.
+	 * @param int $rearchive_allowance Uncounted entries a killed slice left on disk.
+	 * @return int Entry count the counters imply.
+	 */
+	private function implied_entry_count( int $files_added_total, int $rearchive_allowance ): int {
+		return $files_added_total - max( 0, $this->entries_replaced_total - $rearchive_allowance );
 	}
 
 	/**
@@ -1781,7 +2448,7 @@ class FileBackup {
 			$checkpoints['effective_limits']['archive_max_size_mb'] = [
 				'configured' => $max_size_mb,
 				'effective'  => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
-				'bound_by'   => 'measured_close_throughput',
+				'bound_by'   => ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
 			];
 		}
 
@@ -1853,8 +2520,14 @@ class FileBackup {
 		// #577 misattribution that collapsed compute_embed_part_size() to its floor.
 		$basis_bytes = $handler->get_current_part_disk_size() + \strlen( $chunk );
 
-		$embed_started = \microtime( true );
-		$written       = $handler->add_file( $part_temp_path, $part_name, true );
+		$embed_started  = \microtime( true );
+		$entries_before = $handler->get_open_part_entry_count();
+		$written        = $handler->add_file( $part_temp_path, $part_name, true );
+		if ( $written ) {
+			// A retried chunk re-uses its part name, so this add can replace the entry an
+			// interrupted slice already wrote instead of creating a new one (#735).
+			$this->note_add_replaced_existing_entry( $handler, $entries_before, $part_name );
+		}
 		$handler->end_batch();
 		ArchiveOperationEstimator::record_embed_duration( $basis_bytes, \microtime( true ) - $embed_started );
 
@@ -1969,11 +2642,10 @@ class FileBackup {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<string, mixed> $checkpoints    Raw checkpoint option.
-	 * @param string               $archive_format Archive format key (e.g. zip).
+	 * @param array<string, mixed> $checkpoints Raw checkpoint option.
 	 * @return string MD5 hex digest.
 	 */
-	private function build_checkpoint_stall_fingerprint( array $checkpoints, string $archive_format ): string {
+	private function build_checkpoint_stall_fingerprint( array $checkpoints ): string {
 		$payload = [];
 		foreach ( $checkpoints as $key => $value ) {
 			if ( ! \is_string( $key ) ) {
@@ -1983,7 +2655,7 @@ class FileBackup {
 				$payload[ $key ] = $value;
 			}
 		}
-		$part_key = 'archive_part_' . $archive_format;
+		$part_key = self::CHECKPOINT_ARCHIVE_PART;
 		if ( \array_key_exists( $part_key, $checkpoints ) ) {
 			$payload[ $part_key ] = $checkpoints[ $part_key ];
 		}

@@ -117,7 +117,6 @@
     },
     custom_exclusion_patterns: '',
     exclude_files_larger_than_mb: 0,
-    archive_format: 'zip',
     archive_max_size_mb: 100,
     compression_level: 5,
     skip_compression_extensions: 'jpg,jpeg,png,gif,zip,rar,7z,tar,gz,bz2',

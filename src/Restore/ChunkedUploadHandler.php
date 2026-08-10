@@ -29,7 +29,7 @@ class ChunkedUploadHandler {
 	 *
 	 * @var array<int, string>
 	 */
-	private const ALLOWED_EXTENSIONS = [ 'zip', 'tar', 'gz' ];
+	private const ALLOWED_EXTENSIONS = [ 'zip' ];
 
 	/**
 	 * Base directory (e.g. wp-content/backupridge).
@@ -58,7 +58,7 @@ class ChunkedUploadHandler {
 	}
 
 	/**
-	 * Validate filename extension (zip, tar.gz, tar, gz).
+	 * Validate filename extension (zip only, #729).
 	 *
 	 * @since 1.0.0
 	 *
@@ -67,11 +67,7 @@ class ChunkedUploadHandler {
 	 * @return bool True if allowed.
 	 */
 	public function validate_extension( string $filename ): bool {
-		$name = strtolower( $filename );
-		if ( str_ends_with( $name, '.tar.gz' ) ) {
-			return true;
-		}
-		$ext = pathinfo( $name, PATHINFO_EXTENSION );
+		$ext = pathinfo( strtolower( $filename ), PATHINFO_EXTENSION );
 		return in_array( $ext, self::ALLOWED_EXTENSIONS, true );
 	}
 

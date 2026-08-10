@@ -90,18 +90,12 @@ class ArchiveExtractor {
 				);
 			}
 
-			// TAR bundle (e.g. from Import Backup): extract each part on-demand, then process and delete.
-			if ( str_ends_with( $archive_path, '.tar' ) ) {
-				$this->extract_tar_bundle( $archive_path, $dest_base, $options );
-				continue;
-			}
-
 			$zip = new \ZipArchive();
 			$res = $zip->open( $archive_path, \ZipArchive::RDONLY );
 
 			// ZIP bundle (store mode, e.g. zip -0 or ZipArchive CM_STORE): contains
 			// inner backup ZIPs + optional manifest. Extract each inner archive and
-			// process recursively, same approach as TAR bundles.
+			// process recursively.
 			if ( true === $res && $this->is_zip_bundle( $zip ) ) {
 				$zip->close();
 				$this->extract_zip_bundle( $archive_path, $dest_base, $options );
@@ -508,7 +502,7 @@ class ArchiveExtractor {
 				return false;
 			}
 			$ext = strtolower( pathinfo( $name, PATHINFO_EXTENSION ) );
-			if ( 'zip' === $ext || 'tar' === $ext ) {
+			if ( 'zip' === $ext ) {
 				$has_archives = true;
 			} else {
 				return false;
@@ -516,42 +510,6 @@ class ArchiveExtractor {
 		}
 
 		return $has_manifest || $has_archives;
-	}
-
-	/**
-	 * Extract a TAR bundle: extract each inner archive, process recursively, clean up.
-	 *
-	 * @since 1.20.14
-	 *
-	 * @param string               $tar_path  Path to TAR bundle.
-	 * @param string               $dest_base Base extraction directory.
-	 * @param array<string, mixed> $options   Extraction options.
-	 *
-	 * @return void
-	 *
-	 * @throws \RuntimeException If extraction fails.
-	 */
-	private function extract_tar_bundle( string $tar_path, string $dest_base, array $options ): void {
-		$tar_extractor = new TarPartExtractor();
-		$entries       = $tar_extractor->list_entries( $tar_path );
-		$tar_temp      = $dest_base . '/_tar_parts';
-		if ( ! is_dir( $tar_temp ) ) {
-			wp_mkdir_p( $tar_temp );
-		}
-		foreach ( $entries as $entry_name ) {
-			if ( 'backupridge-manifest.json' === $entry_name ) {
-				continue;
-			}
-			$extracted_path = $tar_extractor->extract_entry( $tar_path, $entry_name, $tar_temp );
-			$this->extract_to( [ $extracted_path ], $dest_base, $options );
-			if ( is_file( $extracted_path ) ) {
-				unlink( $extracted_path );
-			}
-		}
-		if ( is_dir( $tar_temp ) ) {
-			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- rmdir may fail if not empty.
-			@rmdir( $tar_temp );
-		}
 	}
 
 	/**

@@ -20,12 +20,6 @@
       }
       return null;
     },
-    'archive_format': function(value) {
-      if (value !== 'zip' && value !== 'tar.gz') {
-        return 'Invalid archive format.';
-      }
-      return null;
-    },
     'db_method': function(value) {
       if (value !== 'auto' && value !== 'mysqldump' && value !== 'php') {
         return 'Invalid database method.';

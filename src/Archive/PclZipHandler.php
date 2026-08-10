@@ -296,4 +296,19 @@ class PclZipHandler implements ArchiveHandlerInterface {
 	public function count_entries( string $part_path ): int {
 		return ZipEntryCounter::count( $part_path );
 	}
+
+	/**
+	 * Not reported by this handler (#735).
+	 *
+	 * PclZip holds no queryable entry list between calls, so answering would mean a
+	 * pure-PHP listContent() parse of the whole part around every add. This is the
+	 * pure-PHP last-resort writer for hosts with neither ZipArchive nor a `zip`
+	 * binary; callers fall back to the re-archiving allowance recorded at an
+	 * interrupted hand-off instead.
+	 *
+	 * @return int Always -1.
+	 */
+	public function get_open_part_entry_count(): int {
+		return -1;
+	}
 }

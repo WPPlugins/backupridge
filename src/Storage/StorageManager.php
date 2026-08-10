@@ -136,6 +136,38 @@ class StorageManager {
 	];
 
 	/**
+	 * Classifications {@see resolve_adoptable_orphan_group()} will act on — the disaster-recovery
+	 * path from #716: a rebuilt site connects the bucket its predecessor backed up to, and this is
+	 * the only classification whose archives are believably a *complete, finished* backup run of
+	 * this site that simply has no job record here.
+	 *
+	 * Every other classification is refused, and each for a reason that would produce a broken
+	 * restore rather than merely an untidy list:
+	 * - {@see self::ORPHAN_CLASS_IN_FLIGHT} — parts are still being written; adopting mid-upload
+	 *   would register a job over an archive set that is not finished.
+	 * - {@see self::ORPHAN_CLASS_PARTIAL_UPLOAD} — a gap in the `_NNN` sequence. A split archive
+	 *   missing a part cannot be extracted, so the adopted job would look restorable and fail at
+	 *   restore time. This signal is only trustworthy because #622's per-part isolation (#600)
+	 *   made a half-delivered destination leave the surviving parts in place instead of nothing.
+	 * - {@see self::ORPHAN_CLASS_FAILED_RUN} — the local record says this run failed; its archives
+	 *   are leftovers, not a backup.
+	 * - {@see self::ORPHAN_CLASS_FOREIGN} — not confidently this site's own object; adopting a
+	 *   stem we cannot attribute would be a guess, and a wrong guess writes another site's archive
+	 *   into this site's retention pool. The cross-domain DR case (old site used a
+	 *   `site_url`/`site_name` prefix, so its stems classify foreign on the rebuilt site) is real
+	 *   and common, so it still gets an adopt path — deliberately a *separate*, explicitly
+	 *   user-confirmed one, {@see describe_foreign_adoptable_orphan_group()} (#717), never folded
+	 *   into this list or any bulk action.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @var string[]
+	 */
+	private const ADOPTABLE_ORPHAN_CLASSES = [
+		self::ORPHAN_CLASS_PURGED_JOB,
+	];
+
+	/**
 	 * Option name backing {@see dismiss_orphan_group()}: `{provider_id: {key: true}}`.
 	 *
 	 * @since 1.30.0
@@ -402,9 +434,9 @@ class StorageManager {
 						// are not re-uploaded: before #600 this block dropped the whole
 						// completed_* set, so one bad part at the end of a 20-part destination
 						// threw away 19 good transfers on every retry.
-						$retry_state    = \get_option( $state_option, [] );
-						$retry_done     = (array) ( $retry_state[ $completed_key ] ?? [] );
-						$retry_pending  = \array_values(
+						$retry_state   = \get_option( $state_option, [] );
+						$retry_done    = (array) ( $retry_state[ $completed_key ] ?? [] );
+						$retry_pending = \array_values(
 							\array_filter(
 								(array) ( $job['archives'] ?? [] ),
 								static function ( $path ) use ( $retry_done ): bool {
@@ -634,16 +666,16 @@ class StorageManager {
 					// provider_upload_max_rounds further rounds, each one slice later, which is
 					// both the retry and the backoff. Only when that budget is gone is failed_*
 					// written — the key that makes later segments skip the destination outright.
-					$rounds_key  = 'rounds_' . $provider_id;
-					$round       = (int) ( $fail_state[ $rounds_key ] ?? 0 ) + 1;
-					$max_rounds  = (int) ( $p_settings['provider_upload_max_rounds'] ?? self::DEFAULT_UPLOAD_MAX_ROUNDS );
-					$can_defer   = null !== $defer_retry && $round <= $max_rounds;
+					$rounds_key = 'rounds_' . $provider_id;
+					$round      = (int) ( $fail_state[ $rounds_key ] ?? 0 ) + 1;
+					$max_rounds = (int) ( $p_settings['provider_upload_max_rounds'] ?? self::DEFAULT_UPLOAD_MAX_ROUNDS );
+					$can_defer  = null !== $defer_retry && $round <= $max_rounds;
 
 					if ( $can_defer ) {
 						$fail_state[ $rounds_key ] = $round;
 						OptionPersistence::persist_with_retry( $state_option, $fail_state, false );
 
-						$results[ $provider_id ]           = [
+						$results[ $provider_id ]            = [
 							'success'        => false,
 							'message'        => $failure_message,
 							'remote_paths'   => [],
@@ -1587,24 +1619,60 @@ class StorageManager {
 	 * @throws \RuntimeException If the provider's listing request fails (propagated from {@see AbstractProvider::list_files()}).
 	 */
 	public function find_orphan_groups( AbstractProvider $provider ): array {
+		return $this->analyze_provider_groups( $provider )['orphan'];
+	}
+
+	/**
+	 * List one provider's file groups once and return them split into the trusted set (stem
+	 * belongs to a complete job record here) and the classified orphan set.
+	 *
+	 * Extracted from {@see find_orphan_groups()} so {@see describe_adoptable_orphan_group()} can
+	 * see *both* halves — it needs the orphan's classification to decide adoptability and the
+	 * trusted count to compute the retention-pool impact — without listing the provider twice. A
+	 * remote listing is slow and network-bound, and both halves must come from the same snapshot
+	 * anyway, or the two answers could describe different states of the bucket.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param AbstractProvider $provider Storage provider to scan.
+	 * @return array{trusted: array<int, array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>}>, orphan: array<int, array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>, classification: string}>}
+	 *
+	 * @throws \RuntimeException If the provider's listing request fails (propagated from {@see AbstractProvider::list_files()}).
+	 */
+	private function analyze_provider_groups( AbstractProvider $provider ): array {
 		$files  = $provider->list_files();
 		$groups = $this->group_files_for_retention( $files );
 
 		$run_map       = $this->get_complete_job_run_map();
 		$trusted_stems = array_keys( $run_map );
 
-		$orphan_groups = $this->partition_groups_by_trusted_stems( $groups, $trusted_stems )['orphan'];
-		if ( [] === $orphan_groups ) {
-			return [];
+		$split = $this->partition_groups_by_trusted_stems( $groups, $trusted_stems );
+
+		$trusted = [];
+		foreach ( $split['trusted'] as $group ) {
+			$trusted[] = [
+				'key'        => (string) $group['key'],
+				'part_count' => count( $group['ids'] ),
+				'total_size' => (int) $group['size'],
+				'modified'   => (int) $group['modified'],
+				'ids'        => $group['ids'],
+			];
+		}
+
+		if ( [] === $split['orphan'] ) {
+			return [
+				'trusted' => $trusted,
+				'orphan'  => [],
+			];
 		}
 
 		$failed_stems     = $this->get_incomplete_job_stems( [ 'failed', 'aborted' ] );
 		$in_flight_cutoff = $this->get_earliest_active_job_start();
 		$prefix_pattern   = $this->get_site_stem_pattern();
 
-		$result = [];
-		foreach ( $orphan_groups as $group ) {
-			$result[] = [
+		$orphan = [];
+		foreach ( $split['orphan'] as $group ) {
+			$orphan[] = [
 				'key'            => (string) $group['key'],
 				'part_count'     => count( $group['ids'] ),
 				'total_size'     => (int) $group['size'],
@@ -1614,7 +1682,189 @@ class StorageManager {
 			];
 		}
 
-		return $result;
+		return [
+			'trusted' => $trusted,
+			'orphan'  => $orphan,
+		];
+	}
+
+	/**
+	 * Resolve one detected orphan group into an adoptable backup, together with the retention
+	 * impact adopting it would have (#462 — the missing link for #716's disaster-recovery path).
+	 *
+	 * Read-only: writes nothing. The caller creates the job record; this method exists so the
+	 * *decision* — is this group adoptable, and will adopting it push the retention pool over the
+	 * limit — is made server-side from a fresh provider listing, never from what the client
+	 * happens to have posted back. That mirrors {@see delete_orphan_group()}, which re-verifies
+	 * classification itself rather than trusting the request: an AJAX handler must not let client
+	 * input decide whether an action is safe.
+	 *
+	 * Deliberately *without* {@see delete_orphan_group()}'s empty-trusted-stem guard. There, an
+	 * empty trusted set is ambiguous — it could mean "no job history" or "could not read job
+	 * history" — and since that path deletes, the ambiguity had to be refused. Here an empty
+	 * trusted set is the normal, expected state of the exact scenario this feature exists for: a
+	 * blank WordPress install that has never run a backup, connecting the bucket its predecessor
+	 * wrote to. Refusing on it would refuse every fresh-install adoption, which is all of #716.
+	 * Adoption writes no remote state and is undone by deleting the job record, so there is
+	 * nothing for such a guard to protect.
+	 *
+	 * The retention warning is not advisory noise.
+	 * {@see \BackupRidge\Core\Scheduler::cleanup_old_backups()} excludes `type === 'import'` jobs
+	 * from *local* retention (#429), but {@see get_complete_job_run_map()} does not — so adopting
+	 * genuinely adds this stem to the *remote* retention pool, and the next pass on this provider
+	 * can prune a real backup to get back under the limit. Per #462 the user must see that before
+	 * confirming.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param AbstractProvider $provider  Storage provider holding the group.
+	 * @param string           $group_key Group key (stem) as returned by {@see find_orphan_groups()}.
+	 * @return array{group: array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>, classification: string}, retention_count: int, pool_after_adoption: int, exceeds_retention: bool}
+	 *
+	 * @throws \RuntimeException If the group is no longer a detected orphan, or its classification
+	 *                            is not adoptable.
+	 */
+	public function describe_adoptable_orphan_group( AbstractProvider $provider, string $group_key ): array {
+		$described = $this->locate_orphan_group_with_retention_impact( $provider, $group_key );
+
+		// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception messages, escaped by the AJAX handler before output.
+		if ( ! \in_array( $described['group']['classification'], self::ADOPTABLE_ORPHAN_CLASSES, true ) ) {
+			throw new \RuntimeException(
+				\__( 'This archive set cannot be added to Backup History: it is not a confirmed complete backup of this site.', 'backupridge' )
+			);
+		}
+		// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+
+		return $described;
+	}
+
+	/**
+	 * Resolve one *foreign*-classified orphan group into an adoptable backup (#717) — the
+	 * cross-domain counterpart to {@see describe_adoptable_orphan_group()}.
+	 *
+	 * {@see self::ORPHAN_CLASS_FOREIGN} exists to protect bulk actions from guessing wrong about
+	 * an object this site cannot confidently attribute to itself (#422/#459) — see
+	 * {@see self::ADOPTABLE_ORPHAN_CLASSES}'s docblock for why that classification is otherwise
+	 * refused everywhere. This method is the sole, deliberate exception: a single, explicitly
+	 * chosen group, adopted only after the caller has shown the user a confirmation (the AJAX
+	 * handler always answers `requires_confirmation` on an unconfirmed call here, unlike the
+	 * purged_job path where that only fires when retention would be exceeded) — never a bulk or
+	 * automatic action.
+	 *
+	 * Still refuses a structurally incomplete set: {@see classify_orphan_group()}'s precedence
+	 * checks `foreign` before the part-gap signal that would otherwise produce
+	 * {@see self::ORPHAN_CLASS_PARTIAL_UPLOAD}, so a foreign group can carry that same defect
+	 * without ever being classified for it. Adopting a set missing a part would register a job
+	 * that looks restorable and fails at restore time, exactly the reason
+	 * {@see describe_adoptable_orphan_group()} refuses `partial_upload`.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param AbstractProvider $provider  Storage provider holding the group.
+	 * @param string           $group_key Group key (stem) as returned by {@see find_orphan_groups()}.
+	 * @return array{group: array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>, classification: string}, retention_count: int, pool_after_adoption: int, exceeds_retention: bool}
+	 *
+	 * @throws \RuntimeException If the group is no longer a detected orphan, is not classified
+	 *                            foreign, or has a gap in its part sequence.
+	 */
+	public function describe_foreign_adoptable_orphan_group( AbstractProvider $provider, string $group_key ): array {
+		$described = $this->locate_orphan_group_with_retention_impact( $provider, $group_key );
+		$group     = $described['group'];
+
+		// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception messages, escaped by the AJAX handler before output.
+		if ( self::ORPHAN_CLASS_FOREIGN !== $group['classification'] ) {
+			throw new \RuntimeException(
+				\__( 'This archive set is not classified as belonging to another site — use "Add to Backup History" instead.', 'backupridge' )
+			);
+		}
+		if ( $this->group_has_partial_upload_signal( $group ) ) {
+			throw new \RuntimeException(
+				\__( 'This archive set is missing a part and cannot be restored, so it cannot be adopted.', 'backupridge' )
+			);
+		}
+		// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+
+		return $described;
+	}
+
+	/**
+	 * Whether a foreign-classified orphan group (from {@see find_orphan_groups()} /
+	 * {@see analyze_provider_groups()}) may be offered the "Adopt from another site" action
+	 * (#717). Exposed so the scan endpoint can flag each row from the same rule
+	 * {@see describe_foreign_adoptable_orphan_group()} enforces, rather than the admin JS
+	 * carrying its own copy. The server still re-checks on adopt; this only decides whether a
+	 * button is rendered.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param array{classification: string, ids: array<int, string>} $group Orphan group.
+	 * @return bool
+	 */
+	public function is_foreign_adoptable_orphan_group( array $group ): bool {
+		return self::ORPHAN_CLASS_FOREIGN === $group['classification']
+			&& ! $this->group_has_partial_upload_signal( $group );
+	}
+
+	/**
+	 * Re-list a provider, locate one orphan group by key, and compute what adopting it would do
+	 * to the retention pool. Shared by {@see describe_adoptable_orphan_group()} and
+	 * {@see describe_foreign_adoptable_orphan_group()} — both re-derive the group from a fresh
+	 * listing rather than trusting client input, and both need the same retention-impact math.
+	 * Does not decide adoptability; callers apply their own eligibility rule to the returned
+	 * group's classification.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param AbstractProvider $provider  Storage provider holding the group.
+	 * @param string           $group_key Group key (stem) as returned by {@see find_orphan_groups()}.
+	 * @return array{group: array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>, classification: string}, retention_count: int, pool_after_adoption: int, exceeds_retention: bool}
+	 *
+	 * @throws \RuntimeException If the group is no longer a detected orphan.
+	 */
+	private function locate_orphan_group_with_retention_impact( AbstractProvider $provider, string $group_key ): array {
+		$analysis = $this->analyze_provider_groups( $provider );
+
+		$group = null;
+		foreach ( $analysis['orphan'] as $candidate ) {
+			if ( $candidate['key'] === $group_key ) {
+				$group = $candidate;
+				break;
+			}
+		}
+
+		if ( null === $group ) {
+			throw new \RuntimeException(
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, escaped by the AJAX handler before output.
+				\__( 'This backup is no longer listed as untracked in this storage — it may already have been added, or removed.', 'backupridge' )
+			);
+		}
+
+		$retention_count     = (int) $this->get_retention_context()['retention_count'];
+		$pool_after_adoption = count( $analysis['trusted'] ) + 1;
+
+		return [
+			'group'               => $group,
+			'retention_count'     => $retention_count,
+			'pool_after_adoption' => $pool_after_adoption,
+			'exceeds_retention'   => $retention_count > 0 && $pool_after_adoption > $retention_count,
+		];
+	}
+
+	/**
+	 * Whether an orphan classification may be offered an "add to Backup History" action.
+	 *
+	 * Exposed so the scan endpoint can mark each row adoptable from the same single source of
+	 * truth {@see describe_adoptable_orphan_group()} enforces, rather than the admin JS carrying
+	 * its own copy of the rule. The server still re-checks on adopt; this only decides whether a
+	 * button is rendered.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param string $classification One of the self::ORPHAN_CLASS_* constants.
+	 * @return bool
+	 */
+	public static function is_adoptable_orphan_class( string $classification ): bool {
+		return \in_array( $classification, self::ADOPTABLE_ORPHAN_CLASSES, true );
 	}
 
 	/**
@@ -1826,7 +2076,7 @@ class StorageManager {
 			if ( preg_match( '/\.part$/i', $filename ) ) {
 				return true;
 			}
-			if ( preg_match( '/_(\d{3})\.(?:zip|tar\.gz)$/i', $filename, $m ) ) {
+			if ( preg_match( '/_(\d{3})\.zip$/i', $filename, $m ) ) {
 				$part_numbers[] = (int) $m[1];
 			}
 		}
@@ -2110,9 +2360,9 @@ class StorageManager {
 	/**
 	 * Derive the retention "run key" (bare stem) from a provider file identifier or filename.
 	 *
-	 * Strips the part suffix (`_001.zip`, `_002.tar.gz`, etc.) so all parts of a split backup
+	 * Strips the part suffix (`_001.zip`, `_002.zip`, etc.) so all parts of a split backup
 	 * are grouped together. For an UNSPLIT, single-file backup — the common case — also strips
-	 * a trailing `.zip`/`.tar.gz` extension so it groups on the same bare stem a split backup's
+	 * a trailing `.zip` extension so it groups on the same bare stem a split backup's
 	 * parts would use.
 	 *
 	 * That second step is the fix for #409 item 1: {@see FilenameTemplate::format_sequence_suffix()}
@@ -2133,14 +2383,14 @@ class StorageManager {
 		$filename = basename( $identifier );
 
 		// Match part suffix format produced by FilenameTemplate: `${stem}_${NNN}.${ext}`.
-		// Examples: mysite_20260317_183726_001.zip, mysite_20260317_183726_012.tar.gz.
-		if ( preg_match( '/^(?P<stem>.+)_\d{3}\.(?P<ext>zip|tar\.gz)$/i', $filename, $m ) ) {
+		// Examples: mysite_20260317_183726_001.zip, mysite_20260317_183726_012.zip.
+		if ( preg_match( '/^(?P<stem>.+)_\d{3}\.zip$/i', $filename, $m ) ) {
 			return (string) $m['stem'];
 		}
 
 		// Unsplit, single-file backup: strip the archive extension so it groups on the same
 		// bare stem a split backup's parts would use, instead of keying on `{stem}.zip`.
-		$stripped = preg_replace( '/\.(?:zip|tar\.gz)$/i', '', $filename );
+		$stripped = preg_replace( '/\.zip$/i', '', $filename );
 		return null !== $stripped ? $stripped : $filename;
 	}
 

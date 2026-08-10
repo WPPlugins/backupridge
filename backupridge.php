@@ -3,7 +3,7 @@
  * Plugin Name: BackupRidge
  * Plugin URI: https://backupridge.com
  * Description: Reliable WordPress backup plugin with resumable backups and remote storage
- * Version: 1.33.0
+ * Version: 1.34.0
  * Author: Stava Tech
  * Author URI: https://stavatech.no
  * License: GPL-2.0-or-later
@@ -19,7 +19,7 @@
 defined( 'ABSPATH' ) || exit;
 
 // Define plugin constants.
-define( 'BACKUPRIDGE_VERSION', '1.33.0' );
+define( 'BACKUPRIDGE_VERSION', '1.34.0' );
 define( 'BACKUPRIDGE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'BACKUPRIDGE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'BACKUPRIDGE_PLUGIN_FILE', __FILE__ );
@@ -33,6 +33,10 @@ register_activation_hook(
 	BACKUPRIDGE_PLUGIN_FILE,
 	static function (): void {
 		update_option( 'backupridge_show_welcome_notice', true, false );
+		// First-activation timestamp for conversion-moment gating (#311, e.g. the
+		// WP.org review request's "≥14 days since activation" condition). add_option()
+		// is a no-op if it already exists, so reactivating never resets the clock.
+		add_option( 'backupridge_activated_at', time(), '', false );
 		// Prevent automatic backups from starting immediately after install/upgrade (slow hosts can stall).
 		set_transient( 'backupridge_install_upgrade_cooldown', time(), 300 );
 		// Ensure a real encryption key exists for credential storage.
@@ -61,3 +65,5 @@ BackupRidge\Core\Plugin::get_instance()->init();
 
 // Run settings migrations on admin load so user settings survive plugin updates.
 add_action( 'admin_init', [ \BackupRidge\Admin\SettingsManager::class, 'maybe_migrate' ] );
+// Priority 1, ahead of maybe_migrate(), so a dismiss-link click redirects before any output starts (#775).
+add_action( 'admin_init', [ \BackupRidge\Admin\SettingsManager::class, 'handle_dismiss_encryption_key_export_notice' ], 1 );

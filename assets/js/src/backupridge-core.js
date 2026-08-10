@@ -102,6 +102,29 @@
       this.initCommandPalette();
       this.initDashboardShortcutsHelp();
       this.initApplyRecommendedSettingsNoticeButtons();
+      this.initSetupGuideLanding();
+      this.initReviewRequestNotice();
+    },
+
+    /**
+     * WP.org review-request notice (#311): can appear on any BackupRidge admin
+     * page (server-side gated by ReviewRequestNotice::should_show()), so this
+     * lives in core.js rather than backupridge-dashboard.js.
+     */
+    initReviewRequestNotice: function() {
+      var notice = document.getElementById('backupridge-review-request-notice');
+      if (!notice) {
+        return;
+      }
+      var buttons = notice.querySelectorAll('[data-backupridge-review-action]');
+      var i;
+      for (i = 0; i < buttons.length; i++) {
+        buttons[i].addEventListener('click', function(e) {
+          var reason = e.currentTarget.getAttribute('data-backupridge-review-action');
+          notice.parentNode.removeChild(notice);
+          BackupridgeAdmin.Core.ajax('backupridge_dismiss_review_request', { reason: reason }, function() {});
+        });
+      }
     },
 
     /**
@@ -152,6 +175,168 @@
           }
         });
       });
+    },
+
+    /**
+     * How long to wait before acting on the setup-guide landing target, in ms:
+     * long enough to clear the 300ms collapsible expand transition on Settings.
+     *
+     * @type {number}
+     */
+    _SETUP_GUIDE_SETTLE_MS: 400,
+
+    /**
+     * How long a collapsible takes to finish opening, in ms: the 300ms max-height
+     * transition in admin.css plus a little slack. Waited out after we expand a
+     * section ourselves, so the scroll is measured against its final height.
+     *
+     * @type {number}
+     */
+    _COLLAPSIBLE_EXPAND_MS: 350,
+
+    /**
+     * The `bur_setup` slug on the current request, i.e. which onboarding setup-guide
+     * step sent the user to this page (#708). Restricted to a safe slug charset so
+     * the value can be used directly in a CSS attribute selector.
+     *
+     * @return {string} Slug (e.g. "schedule", "storage", "resume"), or '' when absent.
+     */
+    getSetupGuideParam: function() {
+      var match = /[?&]bur_setup=([a-z_-]+)/.exec(String(window.location.search || ''));
+      return match ? match[1] : '';
+    },
+
+    /**
+     * Guided landing for a setup-guide hand-off (#708).
+     *
+     * The onboarding wizard sends the user from the Dashboard to Settings (schedule)
+     * or Remote Storage. Both pages render a hidden guidance notice per step; this
+     * reveals the one matching `bur_setup`, pulses the section it points at, scrolls
+     * it into view below the admin bar, and focuses it so screen readers announce
+     * what to do. Lives in core.js because the notice can appear on more than one
+     * page, like initApplyRecommendedSettingsNoticeButtons above.
+     */
+    initSetupGuideLanding: function() {
+      var slug = BackupridgeAdmin.Core.getSetupGuideParam();
+      if ('' === slug) {
+        return;
+      }
+      var notice = document.querySelector('[data-setup-guide="' + slug + '"]');
+      if (!notice) {
+        return;
+      }
+      notice.hidden = false;
+      notice.style.display = '';
+
+      var targetId = notice.getAttribute('data-setup-guide-target') || '';
+      var target = '' !== targetId ? document.getElementById(targetId) : null;
+      // Settings sections are collapsibles. A collapsed one hides the very fields
+      // the notice points at, so it gets expanded below. Pulse the wrapper rather
+      // than the content, whose overflow:hidden would clip the ring.
+      var collapsible = target && typeof target.closest === 'function'
+        ? target.closest('.backupridge-collapsible')
+        : null;
+      var pulsed = collapsible || target || notice;
+      pulsed.classList.add('backupridge-setup-guide-pulse');
+      window.setTimeout(function() {
+        pulsed.classList.remove('backupridge-setup-guide-pulse');
+      }, 2600);
+
+      var reveal = function() {
+        BackupridgeAdmin.Core._scrollIntoViewBelowAdminBar(pulsed);
+        try {
+          notice.focus({ preventScroll: true });
+        } catch (e) {
+          /* focus is a nicety; never block the landing on it. */
+        }
+      };
+
+      // Act only once the page has settled (#744). core.js is a dependency of
+      // backupridge-settings.js, so this DOMContentLoaded handler runs *first* —
+      // expanding here and now would only flip aria-expanded, and initCollapsibles()
+      // would then rewrite every section from its data-default and undo it. Waiting
+      // means the toggle listener exists and the defaults are already applied, so
+      // the click sticks.
+      window.setTimeout(function() {
+        var expanding = collapsible && BackupridgeAdmin.Core._expandCollapsible(collapsible);
+        // Measuring the scroll is a second stage: our own expand starts a fresh
+        // 300ms max-height transition, and anything measured against the still-short
+        // section (including the browser's own anchor jump) lands in the wrong place.
+        // Reveal the pulsed element rather than the notice so the section's own
+        // heading stays on screen above the guidance.
+        if (expanding) {
+          window.setTimeout(reveal, BackupridgeAdmin.Core._COLLAPSIBLE_EXPAND_MS);
+        } else {
+          reveal();
+        }
+      }, BackupridgeAdmin.Core._SETUP_GUIDE_SETTLE_MS);
+
+      var dismiss = notice.querySelector('[data-setup-guide-dismiss]');
+      if (dismiss) {
+        dismiss.addEventListener('click', function() {
+          notice.hidden = true;
+          notice.style.display = 'none';
+          pulsed.classList.remove('backupridge-setup-guide-pulse');
+          // Drop the param so a reload does not bring the notice back.
+          if (window.history && typeof window.history.replaceState === 'function') {
+            var cleaned = String(window.location.search || '').replace(/([?&])bur_setup=[a-z_-]*&?/, '$1').replace(/[?&]$/, '');
+            window.history.replaceState(null, '', window.location.pathname + cleaned);
+          }
+        });
+      }
+    },
+
+    /**
+     * Expand a collapsible settings section if it is currently collapsed.
+     *
+     * Synthesises a click so backupridge-settings.js stays the single owner of
+     * collapsible state (aria-expanded plus the inline max-height/opacity), which
+     * means it only works once that script has bound its toggle listener — see the
+     * deferral in initSetupGuideLanding.
+     *
+     * @param {HTMLElement} collapsible A .backupridge-collapsible element.
+     * @return {boolean} True when a collapsed section was clicked open, false when
+     *                   it was already expanded or has no header to click.
+     */
+    _expandCollapsible: function(collapsible) {
+      var header = collapsible.querySelector('.backupridge-collapsible__header');
+      if (header && 'true' !== header.getAttribute('aria-expanded')) {
+        header.click();
+        return true;
+      }
+      return false;
+    },
+
+    /**
+     * Scroll an element into view, offset by the sticky WordPress admin bar so the
+     * top of the element is not hidden underneath it. No-op when the element is
+     * already comfortably on screen — scrolling then would only push the page
+     * heading and tab navigation out of sight for no gain.
+     *
+     * @param {HTMLElement} el Element to reveal.
+     * @return {void}
+     */
+    _scrollIntoViewBelowAdminBar: function(el) {
+      if (typeof window.scrollTo !== 'function' || typeof el.getBoundingClientRect !== 'function') {
+        return;
+      }
+      var adminBar = document.getElementById('wpadminbar');
+      var offset = (adminBar ? adminBar.offsetHeight || 32 : 0) + 24;
+      var rect = el.getBoundingClientRect();
+      var viewport = window.innerHeight || 0;
+      // Already clear of the admin bar and well inside the viewport: leave the
+      // scroll position alone rather than nudging the page for no gain.
+      if (rect.top >= offset && rect.top < viewport * 0.6) {
+        return;
+      }
+      var top = rect.top + (window.pageYOffset || 0) - offset;
+      var reduceMotion = typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      try {
+        window.scrollTo({ top: Math.max(0, top), behavior: reduceMotion ? 'auto' : 'smooth' });
+      } catch (e) {
+        window.scrollTo(0, Math.max(0, top));
+      }
     },
 
     /**
@@ -366,6 +551,10 @@
    * @param {Function} callback Called with { success, data } on success or error/timeout.
    * @param {Object}   [options] Optional. { timeout: number } overrides default timeout (ms).
    *                             { suppressSlowFeedback: true } skips the 15s "taking longer" toast.
+   *                             { nonce: string } overrides backupridgeAdmin.nonce -- for
+   *                             endpoints gated on a different capability (e.g. the pre-update
+   *                             snapshot action, which uses update_plugins/themes/core rather
+   *                             than manage_options and so needs its own nonce, see #781).
    */
   BackupridgeAdmin.Core.ajax = function(action, data, callback, options) {
     // Check if backupridgeAdmin object is available (localized by WordPress)
@@ -385,7 +574,7 @@
     // Prepare AJAX data
     var ajaxData = {
       action: action,
-      security: backupridgeAdmin.nonce
+      security: (options && typeof options.nonce === 'string') ? options.nonce : backupridgeAdmin.nonce
     };
 
     // Merge additional data

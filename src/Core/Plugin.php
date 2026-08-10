@@ -199,6 +199,15 @@ class Plugin {
 
 		self::maybe_migrate_cron_hooks();
 		self::maybe_set_upgrade_cooldown();
+		// Backfill for installs that predate the activation-timestamp tracking added in
+		// #311 (register_activation_hook() in backupridge.php only runs on activation,
+		// never on a version upgrade of an already-active install). add_option() is a
+		// no-op once the value exists, so this only ever sets it once, using "first
+		// request on a version that tracks it" as the approximation for pre-existing
+		// installs.
+		\add_option( 'backupridge_activated_at', \time(), '', false );
+
+		\BackupRidge\Core\BackupStatsTracker::register();
 
 		// Load translations on init priority 0 (WP 6.7+) so no __() calls run too early.
 		\add_action( 'init', [ $this, 'load_textdomain' ], 0 );
@@ -207,6 +216,13 @@ class Plugin {
 		// job is active (#523). Registered unconditionally: the auto_update_plugin filter
 		// fires from WP-Cron, not just wp-admin.
 		\BackupRidge\Core\UpdateGuard::register_hooks();
+
+		// Pre-update snapshot coverage for background auto-updates (#782, part of epic
+		// #778): defer one cron pass, snapshot, then let the update through. Registered
+		// unconditionally for the same reason as UpdateGuard above; reads
+		// self::get_job_queue_manager() lazily inside its filter callbacks, not here, so
+		// it does not depend on create_scheduler() (below) having already run.
+		\BackupRidge\Core\PreUpdateAutoUpdateGuard::register_hooks();
 
 		if ( is_admin() ) {
 			$admin_page = new \BackupRidge\Admin\AdminPage();
@@ -361,6 +377,14 @@ class Plugin {
 			) )->register_hooks();
 
 			( new \BackupRidge\Admin\SupportAjaxHandler(
+				$task_manager,
+				$log_manager,
+				$lock_manager,
+				$settings_manager,
+				self::get_job_queue_manager()
+			) )->register_hooks();
+
+			( new \BackupRidge\Admin\PreUpdateSnapshotAjaxHandler(
 				$task_manager,
 				$log_manager,
 				$lock_manager,

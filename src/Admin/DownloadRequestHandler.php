@@ -225,10 +225,6 @@ class DownloadRequestHandler {
 		$content_type = 'application/octet-stream';
 		if ( 'zip' === $ext ) {
 			$content_type = 'application/zip';
-		} elseif ( 'tar' === $ext ) {
-			$content_type = 'application/x-tar';
-		} elseif ( 'gz' === $ext || 'tgz' === $ext ) {
-			$content_type = 'application/gzip';
 		}
 
 		header( 'Content-Type: ' . $content_type );

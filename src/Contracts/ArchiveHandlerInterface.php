@@ -126,6 +126,28 @@ interface ArchiveHandlerInterface {
 	public function reopen_for_resumption( string $base_path, int $part_number ): void;
 
 	/**
+	 * Resume onto a brand-new part, leaving the completed part untouched on disk
+	 *
+	 * The O(1) alternative to reopen_for_resumption() for handlers whose reopen is
+	 * O(part size) — PclZip rewrites the whole part in pure PHP before a single new
+	 * file can be added. Once that fixed cost outgrows a slice's time budget the job
+	 * can never converge, because every slice is killed inside the reopen having
+	 * committed nothing (#724). A caller that can tell ahead of time that reopening
+	 * this part would consume the slice calls this instead: nothing about part N is
+	 * read or rewritten, and appending continues on part N+1.
+	 *
+	 * Handlers whose reopen is already cheap (ZipArchive) behave identically either
+	 * way; the choice is the caller's, made from the part's size on disk.
+	 *
+	 * @param string $base_path             Base archive path (same as passed to open() for part 1).
+	 * @param int    $completed_part_number Part number (1-based) that is finished on disk. The
+	 *                                      next part is opened after it; values below 1 are
+	 *                                      treated as part 1, matching reopen_for_resumption().
+	 * @return void
+	 */
+	public function resume_with_new_part( string $base_path, int $completed_part_number ): void;
+
+	/**
 	 * Tighten (or relax) the part-size ceiling used by the close-then-check split
 	 * decision, for the current slice only.
 	 *
@@ -151,4 +173,22 @@ interface ArchiveHandlerInterface {
 	 * @return int Entry count, or -1 if it could not be determined on this host.
 	 */
 	public function count_entries( string $part_path ): int;
+
+	/**
+	 * Number of entries the part currently held open already contains, including
+	 * adds made in this session that have not been committed to disk yet.
+	 *
+	 * Adding an entry name that the open part already holds does not create a second
+	 * entry -- the writer replaces the existing one and reports success. A resumption
+	 * that re-archives work a killed slice had already written therefore increments
+	 * the caller's "files added" tally without increasing the archive's entry count,
+	 * which the finalized-archive verification would otherwise read as a missing entry
+	 * and fail an intact backup over (#735). Callers compare this before and after an
+	 * add to tell a new entry from a replacement.
+	 *
+	 * @return int Entry count in the open part, or -1 when no part is open or the
+	 *             handler cannot report it (in which case the caller must not assume
+	 *             either outcome).
+	 */
+	public function get_open_part_entry_count(): int;
 }

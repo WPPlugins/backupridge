@@ -1,6 +1,6 @@
 <?php
 /**
- * Finalizes chunked uploads: validates files, reads TAR manifest, groups backup sets.
+ * Finalizes chunked uploads: validates files and groups backup sets.
  *
  * @package BackupRidge
  * @since 1.0.0
@@ -15,26 +15,14 @@ defined( 'ABSPATH' ) || exit;
 /**
  * Validates uploaded archives and groups them into backup sets for restore.
  *
+ * ZIP is the only accepted archive format (#729).
+ *
  * @since 1.0.0
  */
 class UploadFinalizer {
 
 	/**
-	 * Ustar magic at offset 257 in TAR header.
-	 *
-	 * @var string
-	 */
-	private const USTAR_MAGIC = "ustar\0";
-
-	/**
-	 * Gzip magic bytes.
-	 *
-	 * @var string
-	 */
-	private const GZIP_MAGIC = "\x1f\x8b";
-
-	/**
-	 * Validate a file: ZIP (ZipArchive open), TAR (ustar header), TAR.GZ (gzip magic).
+	 * Validate a file: ZIP only (ZipArchive open).
 	 *
 	 * @since 1.0.0
 	 *
@@ -46,16 +34,9 @@ class UploadFinalizer {
 		if ( ! is_readable( $path ) || ! is_file( $path ) ) {
 			return false;
 		}
-		$ext  = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
-		$name = strtolower( basename( $path ) );
+		$ext = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
 		if ( 'zip' === $ext ) {
 			return $this->validate_zip( $path );
-		}
-		if ( 'tar' === $ext ) {
-			return $this->validate_tar( $path );
-		}
-		if ( 'gz' === $ext || str_ends_with( $name, '.tar.gz' ) ) {
-			return $this->validate_gz( $path );
 		}
 		return false;
 	}
@@ -77,112 +58,6 @@ class UploadFinalizer {
 		}
 		$zip->close();
 		return true;
-	}
-
-	/**
-	 * Validate TAR by checking first 512 bytes for ustar magic.
-	 *
-	 * @param string $path Path to TAR file.
-	 * @return bool
-	 */
-	private function validate_tar( string $path ): bool {
-		$fh = fopen( $path, 'rb' );
-		if ( false === $fh ) {
-			return false;
-		}
-		$header = fread( $fh, 512 );
-		fclose( $fh );
-		if ( strlen( $header ) < 263 ) {
-			return false;
-		}
-		return substr( $header, 257, 6 ) === self::USTAR_MAGIC;
-	}
-
-	/**
-	 * Validate GZ/TAR.GZ by checking gzip magic bytes.
-	 *
-	 * @param string $path Path to GZ file.
-	 * @return bool
-	 */
-	private function validate_gz( string $path ): bool {
-		$fh = fopen( $path, 'rb' );
-		if ( false === $fh ) {
-			return false;
-		}
-		$magic = fread( $fh, 2 );
-		fclose( $fh );
-		return self::GZIP_MAGIC === $magic;
-	}
-
-	/**
-	 * Read backupridge-manifest.json from a TAR bundle (first entry).
-	 *
-	 * @since 1.0.0
-	 *
-	 * @param string $tar_path Full path to TAR file.
-	 *
-	 * @return array<string, mixed>|null Manifest data or null if not found.
-	 */
-	public function read_tar_manifest( string $tar_path ): ?array {
-		if ( ! is_readable( $tar_path ) ) {
-			return null;
-		}
-		if ( class_exists( 'PharData' ) ) {
-			try {
-				$phar  = new \PharData( $tar_path );
-				$found = null;
-				foreach ( $phar as $entry ) {
-					if ( $entry->isFile() && 'backupridge-manifest.json' === $entry->getFilename() ) {
-						$content = file_get_contents( $entry->getPathname() );
-						$decoded = json_decode( $content, true );
-						$found   = is_array( $decoded ) ? $decoded : null;
-						break;
-					}
-				}
-				return $found;
-			} catch ( \Exception $e ) {
-				return null;
-			}
-		}
-		return $this->read_tar_manifest_manual( $tar_path );
-	}
-
-	/**
-	 * Read TAR manifest by parsing headers (fallback when PharData unavailable).
-	 *
-	 * @param string $tar_path Path to TAR file.
-	 * @return array<string, mixed>|null
-	 */
-	private function read_tar_manifest_manual( string $tar_path ): ?array {
-		$fh = fopen( $tar_path, 'rb' );
-		if ( false === $fh ) {
-			return null;
-		}
-		while ( true ) {
-			$header = fread( $fh, 512 );
-			if ( strlen( $header ) < 512 ) {
-				fclose( $fh );
-				return null;
-			}
-			$name = trim( substr( $header, 0, 100 ) );
-			if ( '' === $name ) {
-				fclose( $fh );
-				return null;
-			}
-			$size = (int) octdec( trim( substr( $header, 124, 12 ) ) );
-			if ( 'backupridge-manifest.json' === $name && $size > 0 && $size < 1024 * 1024 ) {
-				$content = fread( $fh, $size );
-				$pad     = ( 512 - ( $size % 512 ) ) % 512;
-				if ( $pad > 0 ) {
-					fread( $fh, $pad );
-				}
-				fclose( $fh );
-				$decoded = json_decode( $content, true );
-				return is_array( $decoded ) ? $decoded : null;
-			}
-			$pad = ( 512 - ( $size % 512 ) ) % 512;
-			fread( $fh, $size + $pad );
-		}
 	}
 
 	/**
@@ -216,8 +91,8 @@ class UploadFinalizer {
 	 * Normalize one archive filename to a backup-set grouping key.
 	 *
 	 * Supports both split naming formats:
-	 * - .partN(.ext) and .partN_(.ext)
-	 * - _NNN(.ext) where NNN is a 3-digit split index
+	 * - .partN(.zip) and .partN_(.zip)
+	 * - _NNN(.zip) where NNN is a 3-digit split index
 	 *
 	 * @since 1.0.0
 	 *
@@ -226,7 +101,7 @@ class UploadFinalizer {
 	 */
 	private function normalize_backup_set_key( string $base ): string {
 		$key = preg_replace(
-			'/\.part\d+_?\.(zip|tar\.gz|tar|gz)$/i',
+			'/\.part\d+_?\.(zip)$/i',
 			'.$1',
 			$base
 		);
@@ -235,7 +110,7 @@ class UploadFinalizer {
 		}
 
 		$key = preg_replace(
-			'/_(\d{3})\.(zip|tar\.gz|tar|gz)$/i',
+			'/_(\d{3})\.(zip)$/i',
 			'.$2',
 			$base
 		);
@@ -247,7 +122,7 @@ class UploadFinalizer {
 	}
 
 	/**
-	 * Scan upload directory, validate files, read TAR manifests, group backup sets.
+	 * Scan upload directory, validate files, group backup sets.
 	 *
 	 * @since 1.0.0
 	 *

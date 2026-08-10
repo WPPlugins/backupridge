@@ -54,12 +54,21 @@ class TaskManager {
 		$initial_interval = (int) ( $settings['resume_interval_initial'] ?? 120 );
 		$initial_interval = max( 60, min( 900, $initial_interval ) );
 
-		// A fresh cross-job measurement of this host's real kill window (#520) beats
-		// the configured/default initial interval: it comes from actual watchdog
-		// rescues and slice hand-offs on this exact host, so a new job does not start
-		// optimistic and re-lose the first slice(s) re-learning what a prior job
-		// already discovered. Absent or stale, fall back to the configured value
-		// exactly as before.
+		// A fresh cross-job measurement of this host's real execution window (#520) beats
+		// the configured/default initial interval: it comes from actual watchdog rescues
+		// and slice hand-offs on this exact host, so a new job does not start optimistic
+		// and re-lose the first slice(s) re-learning what a prior job already discovered.
+		// Absent or stale, fall back to the configured value exactly as before.
+		//
+		// Two measurements, taken in bound order (#726). A tolerated window raises the
+		// starting budget -- prior slices ran that long and handed off, so there is no
+		// reason to start below it -- and an observed kill then overrides it outright,
+		// because only the kill can cost this job a slice.
+		$tolerated_window = HostPerformanceProfile::get_fresh_tolerated_window_seconds();
+		if ( null !== $tolerated_window ) {
+			$initial_interval = max( 60, min( 900, max( $initial_interval, $tolerated_window ) ) );
+		}
+
 		$measured_kill_window = HostPerformanceProfile::get_fresh_kill_window_seconds();
 		if ( null !== $measured_kill_window ) {
 			$initial_interval = max( 60, min( 900, $measured_kill_window ) );
@@ -105,6 +114,10 @@ class TaskManager {
 			'remote_destinations'  => $data['remote_destinations'] ?? [],
 			'schedule_id'          => $data['schedule_id'] ?? null,
 			'note'                 => $data['note'] ?? '',
+			// Set only for `type => 'pre_update'` jobs (#780): the update(s) this snapshot
+			// protects (targets, initiator, request time), read back by the rollback UI
+			// (#783) to render "Plugin X 1.2.3 → 1.3.0".
+			'update_metadata'      => $data['update_metadata'] ?? null,
 			'resume_token'         => $resume_token,
 			'created_at'            => \time(),
 			'updated_at'            => \time(),
@@ -135,10 +148,22 @@ class TaskManager {
 			$job['source_fingerprint'] = $data['source_fingerprint'];
 		}
 		// Callers importing/adopting a pre-existing archive (#429) know its true archive
-		// time (e.g. filemtime()) and must be able to override the default "now", since
-		// retention sorts on created_at and a stale value would misorder the backup.
+		// time (e.g. filemtime(), or a provider's reported mtime) and must be able to override
+		// the default "now" on both timestamps, since retention orders runs by them and a stale
+		// value would misorder the backup.
+		//
+		// Both are needed, not just created_at: the two retention paths read different fields.
+		// Local retention (Scheduler::cleanup_old_backups()) never sees adopted rows at all — it
+		// filters out `type === 'import'` — but remote retention does, and
+		// StorageManager::get_complete_job_run_map() takes `backup_start_time` in preference to
+		// `created_at`. Leaving backup_start_time at "now" therefore makes a years-old adopted
+		// archive the newest run in the *remote* pool, so it is pruned last while genuinely newer
+		// backups are deleted ahead of it — the same #429 defect one field over (#462/#716).
 		if ( array_key_exists( 'created_at', $data ) ) {
 			$job['created_at'] = $data['created_at'];
+		}
+		if ( array_key_exists( 'backup_start_time', $data ) ) {
+			$job['backup_start_time'] = (int) $data['backup_start_time'];
 		}
 
 		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );

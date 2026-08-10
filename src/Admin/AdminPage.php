@@ -38,6 +38,7 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_health_advisory_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_settings_drift_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_parallel_uploads_suggestion_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_review_request_notice' ] );
 
 		\add_filter(
 			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
@@ -196,6 +197,29 @@ class AdminPage {
 			</p>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Show the WP.org review-request notice (#311). Plugin pages only, never more
+	 * than once per page load, and never alongside the offsite-protection card
+	 * (see ReviewRequestNotice::should_show()).
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_review_request_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		if ( ! \BackupRidge\Admin\ReviewRequestNotice::should_show() ) {
+			return;
+		}
+		\BackupRidge\Admin\ReviewRequestNotice::render();
 	}
 
 	/**
@@ -685,6 +709,12 @@ class AdminPage {
 			BACKUPRIDGE_VERSION
 		);
 
+		// Pre-update snapshot interception (#781, part of epic #778): only on the three
+		// update-flow screens, only when the toggle is on -- zero JS on this surface otherwise.
+		if ( $is_notice_screen && ! $is_backupridge_page ) {
+			$this->maybe_enqueue_pre_update_snapshot_script( $use_minified );
+		}
+
 		// Avoid loading dashboard/settings scripts on non-plugin pages.
 		if ( ! $is_backupridge_page ) {
 			return;
@@ -791,6 +821,13 @@ class AdminPage {
 				BACKUPRIDGE_VERSION,
 				true
 			);
+			\wp_enqueue_script(
+				'backupridge-restore-points',
+				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-restore-points.min.js' : 'assets/js/src/backupridge-restore-points.js' ),
+				[ 'backupridge-core' ],
+				BACKUPRIDGE_VERSION,
+				true
+			);
 		}
 
 		if ( $is_settings ) {
@@ -877,6 +914,7 @@ class AdminPage {
 			$localize['dashboardFormPreferences'] = $this->get_dashboard_form_preferences();
 			$localize['dashboardListPreferences'] = $this->get_dashboard_list_preferences();
 			$localize['onboardingDismissed']      = (bool) \get_user_meta( \get_current_user_id(), 'backupridge_onboarding_dismissed', true );
+			$localize['onboardingSnoozed']        = (bool) \get_user_meta( \get_current_user_id(), 'backupridge_onboarding_snoozed', true );
 			$localize['setupStripDismissed']      = (bool) \get_user_meta( \get_current_user_id(), 'backupridge_setup_strip_dismissed', true );
 			$onboarding_resume_raw                = \get_user_meta( \get_current_user_id(), 'backupridge_onboarding_last_step', true );
 			$onboarding_resume                    = \is_numeric( $onboarding_resume_raw ) ? (int) $onboarding_resume_raw : 0;
@@ -929,6 +967,71 @@ class AdminPage {
 		}
 
 		\wp_localize_script( 'backupridge-core', 'backupridgeAdmin', $localize );
+	}
+
+	/**
+	 * Enqueue the pre-update snapshot interception script on plugins.php/themes.php/
+	 * update-core.php (#781, part of epic #778) -- and only there: these are not
+	 * BackupRidge admin pages, so none of the dashboard/settings JS above this point runs
+	 * for them, and this method must not be reached from that path either.
+	 *
+	 * Toggle off -> the script is never enqueued at all, not just inert once loaded (an
+	 * explicit acceptance requirement: zero JS overhead on update screens when disabled).
+	 *
+	 * @since 1.34.0
+	 *
+	 * @param bool $use_minified Whether to load the minified build.
+	 * @return void
+	 */
+	private function maybe_enqueue_pre_update_snapshot_script( bool $use_minified ): void {
+		$settings = ( new SettingsManager() )->get_all();
+		if ( empty( $settings['pre_update_snapshot_enabled'] ) ) {
+			return;
+		}
+
+		\wp_enqueue_script(
+			'backupridge-core',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-core.min.js' : 'assets/js/src/backupridge-core.js' ),
+			[ 'jquery' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+		\wp_enqueue_script(
+			'backupridge-pre-update',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-pre-update.min.js' : 'assets/js/src/backupridge-pre-update.js' ),
+			[ 'backupridge-core' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+
+		// mainNonce (the ordinary manage_options-gated nonce) is included only when this
+		// user actually holds that capability, so status polling degrades gracefully
+		// (fixed grace period, see backupridge-pre-update.js) for a custom role with
+		// update_plugins/themes/core but not manage_options -- an edge case, not the
+		// common administrator path.
+		$pre_update = [
+			'nonce' => \wp_create_nonce( 'backupridge_pre_update_nonce' ),
+			'i18n'  => [
+				'snapshotInProgress' => \__( 'Creating restore point…', 'backupridge' ),
+				// translators: %d: percent complete (0-100).
+				'snapshotInProgressPct' => \__( 'Creating restore point… (%d%%)', 'backupridge' ),
+				// translators: %s: the reason the restore point failed.
+				'snapshotFailedConfirm' => \__( 'The pre-update restore point could not be created (%s). Continue with the update anyway?', 'backupridge' ),
+				'snapshotFailedUnknown' => \__( 'unknown error', 'backupridge' ),
+			],
+		];
+		if ( \current_user_can( \backupridge_admin_capability() ) ) {
+			$pre_update['mainNonce'] = \wp_create_nonce( 'backupridge_nonce' );
+		}
+
+		\wp_localize_script(
+			'backupridge-core',
+			'backupridgeAdmin',
+			[
+				'ajaxUrl'    => \admin_url( 'admin-ajax.php' ),
+				'preUpdate'  => $pre_update,
+			]
+		);
 	}
 
 	/**
@@ -1435,6 +1538,14 @@ class AdminPage {
 			/* translators: Shown after restore when the user opted in to a pre-restore database export. */
 			'restoreCompletionPreSnapshotNote' => \__( 'A safety copy of your database was saved on the server as a SQL file in the BackupRidge folder. It does not appear in Backup History.', 'backupridge' ),
 
+			// URL Search & Replace (#718).
+			/* translators: 1: best-effort old URL, 2: current site URL. */
+			'restoreUrlMismatchPrompt' => \__( "We couldn't confirm this backup's original URL. If it came from %1\$s, replace it with %2\$s below.", 'backupridge' ),
+			'search_replace_success'    => \__( 'URLs replaced.', 'backupridge' ),
+			'search_replace_failed'     => \__( 'Search & replace failed.', 'backupridge' ),
+			/* translators: %d: number of replacements made. */
+			'search_replace_done_count' => \__( '%d replacements made.', 'backupridge' ),
+
 			// Storage modal (dynamic title on step 2).
 			'storageModalAdd'       => \__( 'Add Storage Provider', 'backupridge' ),
 			/* translators: %s: provider display name (e.g. Amazon S3). */
@@ -1443,23 +1554,41 @@ class AdminPage {
 			'storageModalEdit'      => \__( 'Edit %s', 'backupridge' ),
 			'scheduleStorageRequired' => \__( 'Select at least one storage destination for scheduled backups.', 'backupridge' ),
 
-			// Remote orphan scan (#458): per-provider, read-only listing of untracked remote archive groups.
-			'scanForOrphans'          => \__( 'Scan for orphaned files', 'backupridge' ),
-			'scanningOrphans'         => \__( 'Scanning…', 'backupridge' ),
+			// Remote storage scan (#458): per-provider, read-only listing of remote archive groups
+			// this site's history does not track. Named for what a user rebuilding a site is
+			// looking for ("find my backups"), not for the maintenance concept it started as —
+			// this is the entry point of the disaster-recovery flow (#716).
+			'scanForOrphans'          => \__( 'Find backups in this storage', 'backupridge' ),
+			'scanningOrphans'         => \__( 'Searching…', 'backupridge' ),
 			'orphanScanFailed'        => \__( 'Scan failed.', 'backupridge' ),
-			'noOrphansFound'          => \__( 'No orphaned files found.', 'backupridge' ),
-			/* translators: %d: number of orphaned archive groups found on the provider. */
-			'orphanGroupsFound'       => \__( 'Found %d orphaned group(s).', 'backupridge' ),
-			'orphanColGroup'          => \__( 'Group', 'backupridge' ),
-			'orphanColClass'          => \__( 'Classification', 'backupridge' ),
+			'noOrphansFound'          => \__( 'No backups found here that are missing from your history.', 'backupridge' ),
+			/* translators: %d: number of backup archive groups found in the storage that this site's history does not track. */
+			'orphanGroupsFound'       => \__( 'Found %d backup(s) not in your history.', 'backupridge' ),
+			'orphanColGroup'          => \__( 'Backup', 'backupridge' ),
+			'orphanColClass'          => \__( 'Status', 'backupridge' ),
 			'orphanColParts'          => \__( 'Parts', 'backupridge' ),
 			'orphanColSize'           => \__( 'Size', 'backupridge' ),
 			'orphanColModified'       => \__( 'Modified', 'backupridge' ),
 			'orphanClassInFlight'     => \__( 'In progress', 'backupridge' ),
-			'orphanClassForeign'      => \__( 'Foreign / unrecognized', 'backupridge' ),
+			'orphanClassForeign'      => \__( 'Another site', 'backupridge' ),
 			'orphanClassFailedRun'    => \__( 'Failed run', 'backupridge' ),
-			'orphanClassPartialUpload' => \__( 'Partial upload', 'backupridge' ),
-			'orphanClassPurgedJob'    => \__( 'History removed', 'backupridge' ),
+			'orphanClassPartialUpload' => \__( 'Incomplete upload', 'backupridge' ),
+			'orphanClassPurgedJob'    => \__( 'Not in this site\'s history', 'backupridge' ),
+
+			// Per-row hint explaining why a scanned backup can or cannot be added (#462/#716).
+			'orphanHintInFlight'      => \__( 'Still uploading — wait for it to finish.', 'backupridge' ),
+			'orphanHintForeign'       => \__( 'The name does not match this site\'s backups.', 'backupridge' ),
+			'orphanHintFailedRun'     => \__( 'Left over from a backup that failed.', 'backupridge' ),
+			'orphanHintPartialUpload' => \__( 'Part of this backup is missing, so it cannot be restored.', 'backupridge' ),
+			'orphanHintPurgedJob'     => \__( 'A complete backup of this site. Add it to restore from it.', 'backupridge' ),
+
+			// Adopt / re-attach a remote backup into Backup History (#462) — the disaster-recovery
+			// path of #716: this is how a rebuilt site makes its remote backups restorable.
+			'orphanAdopt'             => \__( 'Add to Backup History', 'backupridge' ),
+			'orphanAdopting'          => \__( 'Adding…', 'backupridge' ),
+			'orphanAdopted'           => \__( 'Backup added to Backup History.', 'backupridge' ),
+			'orphanAdoptFailed'       => \__( 'Could not add this backup.', 'backupridge' ),
+			'orphanAdoptRetentionConfirm' => \__( 'Adding this backup exceeds your retention limit. Add it anyway?', 'backupridge' ),
 
 			// Remote orphan per-group delete (#459).
 			'orphanDelete'            => \__( 'Delete', 'backupridge' ),
@@ -1727,7 +1856,6 @@ class AdminPage {
 
 			'scheduleOverrideIncremental'         => \__( 'Incremental backups', 'backupridge' ),
 			'scheduleOverrideEncrypt'             => \__( 'Encrypt archive', 'backupridge' ),
-			'scheduleOverrideArchiveFormat'       => \__( 'Archive format', 'backupridge' ),
 			'scheduleOverrideArchiveMaxMb'        => \__( 'Max archive size (MB)', 'backupridge' ),
 			'scheduleOverrideExcludeLargeMb'      => \__( 'Exclude files larger than (MB)', 'backupridge' ),
 			'scheduleOverrideFilenameTemplate'    => \__( 'Filename template', 'backupridge' ),
@@ -1857,12 +1985,12 @@ class AdminPage {
 			'file_uploaded_start_restore_short' => \__( 'File uploaded. You can start restore.', 'backupridge' ),
 			'failed_to_start_backup'     => \__( 'Failed to start backup.', 'backupridge' ),
 			'duplicate_backup_running'   => \__( 'An identical backup is already running or queued.', 'backupridge' ),
-			'restore_from_archive_hint'  => \__( 'Upload a backup archive (.zip or .tar) to restore from.', 'backupridge' ),
+			'restore_from_archive_hint'  => \__( 'Upload a backup archive (.zip) to restore from.', 'backupridge' ),
 
 			// Import upload (Plupload) UI.
 			'upload_not_available'       => \__( 'Upload not available.', 'backupridge' ),
 			/* translators: %s: file name */
-			'upload_invalid_type'        => \__( 'Invalid type: %s. Use .zip, .tar, .tar.gz, .gz.', 'backupridge' ),
+			'upload_invalid_type'        => \__( 'Invalid type: %s. Use .zip.', 'backupridge' ),
 			/* translators: %s: file name */
 			'upload_already_in_list'     => \__( 'Already in list: %s', 'backupridge' ),
 			'chunk_upload_failed'        => \__( 'Chunk upload failed.', 'backupridge' ),
