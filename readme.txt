@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.35.0
+Stable tag: 1.35.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -277,6 +277,14 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.35.1 =
+**Reliability fixes for Pro license activation and the dashboard.**
+
+* Fix: Pro license activation now completes successfully on installations that haven't configured a custom license server URL.
+* Fix: The Backup History table no longer shows "Local" for backups stored only on a remote destination.
+* Fix: URL Search & Replace now sits next to Restore Points on the dashboard and stays collapsed until needed.
+* Fix: The plugin build process no longer strips required files from the live plugin folder when preparing distribution copies.
 
 = 1.35.0 =
 **Confirm before uninstall deletes your data, plus dist-build and uninstall fixes.**

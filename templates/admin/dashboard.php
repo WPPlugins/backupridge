@@ -569,6 +569,50 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 			<ul class="backupridge-restore-points-list" id="backupridge-restore-points-list" aria-live="polite"></ul>
 		</div>
 
+		<!-- Section 3c: URL Search & Replace (ad-hoc tool, #718). Lives next to Restore, not
+			after Backup History, since it exists to support Restore; collapsed by default
+			since it's a rare, irreversible action most users never touch (#838). -->
+		<div class="backupridge-collapsible backupridge-collapsible--url-search-replace" id="backupridge-url-search-replace-card">
+			<button type="button" class="backupridge-collapsible__header" aria-expanded="false" aria-controls="backupridge-url-search-replace-content">
+				<h2 class="backupridge-collapsible__title">
+					<span class="dashicons dashicons-admin-links" aria-hidden="true"></span>
+					<?php esc_html_e( 'URL Search & Replace', 'backupridge' ); ?>
+				</h2>
+				<span class="backupridge-collapsible__icon dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
+			</button>
+			<div id="backupridge-url-search-replace-content" class="backupridge-collapsible__content" role="region">
+				<p class="backupridge-text-secondary backupridge-text-small">
+					<?php esc_html_e( 'Replace an old domain with a new one everywhere in your database, including serialized data. Use this after moving your site, or to fix up URLs a restore did not catch.', 'backupridge' ); ?>
+				</p>
+				<div class="backupridge-form-group backupridge-warning-box">
+					<div class="backupridge-warning-box__content">
+						<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+						<div>
+							<p class="backupridge-m-0"><?php esc_html_e( 'This rewrites your live database directly and cannot be undone automatically. Take a backup first.', 'backupridge' ); ?></p>
+						</div>
+					</div>
+				</div>
+				<div class="backupridge-form-group">
+					<label for="backupridge-url-search-replace-old"><?php esc_html_e( 'Old URL', 'backupridge' ); ?></label>
+					<input type="url" id="backupridge-url-search-replace-old" class="backupridge-input" placeholder="https://old-site.example">
+				</div>
+				<div class="backupridge-form-group">
+					<label for="backupridge-url-search-replace-new"><?php esc_html_e( 'New URL', 'backupridge' ); ?></label>
+					<input type="url" id="backupridge-url-search-replace-new" class="backupridge-input" placeholder="https://new-site.example">
+				</div>
+				<label class="backupridge-checkbox backupridge-mb-sm" for="backupridge-url-search-replace-ack">
+					<input type="checkbox" id="backupridge-url-search-replace-ack" value="1">
+					<span><?php esc_html_e( 'I have a backup and understand this changes the database directly.', 'backupridge' ); ?></span>
+				</label>
+				<div class="backupridge-form-group">
+					<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-url-search-replace-run" disabled>
+						<?php esc_html_e( 'Run Search & Replace', 'backupridge' ); ?>
+					</button>
+					<span id="backupridge-url-search-replace-result" class="backupridge-text-secondary backupridge-text-small" role="status" aria-live="polite"></span>
+				</div>
+			</div>
+		</div>
+
 		<!-- Section 4: Backup History Table -->
 		<div class="backupridge-card backupridge-card--history">
 			<div class="backupridge-card__header">
@@ -829,43 +873,6 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 				<span class="dashicons dashicons-filter" aria-hidden="true"></span>
 				<?php esc_html_e( 'Clear Filters', 'backupridge' ); ?>
 			</button>
-		</div>
-	</div>
-
-	<!-- Section 5: URL Search & Replace (ad-hoc tool, #718) -->
-	<div class="backupridge-card backupridge-card--url-search-replace" id="backupridge-url-search-replace-card">
-		<h2 class="backupridge-card__title">
-			<span class="dashicons dashicons-admin-links" aria-hidden="true"></span>
-			<?php esc_html_e( 'URL Search & Replace', 'backupridge' ); ?>
-		</h2>
-		<p class="backupridge-text-secondary backupridge-text-small">
-			<?php esc_html_e( 'Replace an old domain with a new one everywhere in your database, including serialized data. Use this after moving your site, or to fix up URLs a restore did not catch.', 'backupridge' ); ?>
-		</p>
-		<div class="backupridge-form-group backupridge-warning-box">
-			<div class="backupridge-warning-box__content">
-				<span class="dashicons dashicons-warning" aria-hidden="true"></span>
-				<div>
-					<p class="backupridge-m-0"><?php esc_html_e( 'This rewrites your live database directly and cannot be undone automatically. Take a backup first.', 'backupridge' ); ?></p>
-				</div>
-			</div>
-		</div>
-		<div class="backupridge-form-group">
-			<label for="backupridge-url-search-replace-old"><?php esc_html_e( 'Old URL', 'backupridge' ); ?></label>
-			<input type="url" id="backupridge-url-search-replace-old" class="backupridge-input" placeholder="https://old-site.example">
-		</div>
-		<div class="backupridge-form-group">
-			<label for="backupridge-url-search-replace-new"><?php esc_html_e( 'New URL', 'backupridge' ); ?></label>
-			<input type="url" id="backupridge-url-search-replace-new" class="backupridge-input" placeholder="https://new-site.example">
-		</div>
-		<label class="backupridge-checkbox backupridge-mb-sm" for="backupridge-url-search-replace-ack">
-			<input type="checkbox" id="backupridge-url-search-replace-ack" value="1">
-			<span><?php esc_html_e( 'I have a backup and understand this changes the database directly.', 'backupridge' ); ?></span>
-		</label>
-		<div class="backupridge-form-group">
-			<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-url-search-replace-run" disabled>
-				<?php esc_html_e( 'Run Search & Replace', 'backupridge' ); ?>
-			</button>
-			<span id="backupridge-url-search-replace-result" class="backupridge-text-secondary backupridge-text-small" role="status" aria-live="polite"></span>
 		</div>
 	</div>
 

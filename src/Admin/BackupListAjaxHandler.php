@@ -499,7 +499,11 @@ class BackupListAjaxHandler extends AjaxHandler {
 			$job['storage_status'] = $has_remote ? 'local_and_remote' : 'local';
 		}
 
-		$storage = [ 'local' ];
+		// Mirror the storage_status gate above (#839): only claim a local copy when one actually
+		// exists on disk. Without this, a remote-only job (e.g. an adopted backup with
+		// 'archives' => [] and 'remote_destinations' => [$provider_id]) reported 'local' in the
+		// storage badge list alongside its real provider, even though nothing was ever local.
+		$storage = $archive_count > 0 ? [ 'local' ] : [];
 		if ( ! empty( $job['remote_destinations'] ) && \is_array( $job['remote_destinations'] ) ) {
 			$storage = array_merge( $storage, $job['remote_destinations'] );
 		}

@@ -105,6 +105,7 @@
     this.checkActiveBackup();
     this.bindSetupChecklistStrip();
     this.bindOffsiteCardDismiss();
+    this.initUrlSearchReplaceCollapsible();
     this.loadDashboardData();
     this.maybeShowOnboardingWizard();
     this.updateSetupChecklistStrip();
@@ -132,6 +133,50 @@
     });
     if (backupridgeAdmin.State) {
       backupridgeAdmin.State._backupBeforeUnloadBound = true;
+    }
+  };
+
+  /**
+   * URL Search & Replace lives in a closed-by-default collapsible next to Restore
+   * points (#838): it's a rare, irreversible fix-up tool, not an everyday action,
+   * so it shouldn't carry the same visual weight as Manual Backup / Backup History.
+   * Self-contained here rather than reusing backupridge-settings.js's
+   * initCollapsibles() -- that function is settings-page-only (never loaded on
+   * Dashboard) and carries dirty-badge tracking this card has no use for. Only the
+   * toggle-on-click behavior is duplicated; the closed CSS state is already the
+   * .backupridge-collapsible__content default, so no inline styles are needed here
+   * for initial load.
+   */
+  backupridgeAdmin.Dashboard.initUrlSearchReplaceCollapsible = function() {
+    var header = document.querySelector('#backupridge-url-search-replace-card .backupridge-collapsible__header');
+    if (!header) {
+      return;
+    }
+    header.addEventListener('click', function() {
+      var expanded = header.getAttribute('aria-expanded') === 'true';
+      backupridgeAdmin.Dashboard.setUrlSearchReplaceExpanded(!expanded);
+    });
+  };
+
+  /**
+   * @param {boolean} expanded
+   * @return {void}
+   */
+  backupridgeAdmin.Dashboard.setUrlSearchReplaceExpanded = function(expanded) {
+    var header = document.querySelector('#backupridge-url-search-replace-card .backupridge-collapsible__header');
+    var content = document.getElementById('backupridge-url-search-replace-content');
+    if (!header || !content) {
+      return;
+    }
+    header.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    if (expanded) {
+      content.style.maxHeight = '5000px';
+      content.style.opacity = '1';
+      content.style.paddingTop = '';
+    } else {
+      content.style.maxHeight = '0';
+      content.style.opacity = '0';
+      content.style.paddingTop = '0';
     }
   };
 
@@ -838,6 +883,11 @@
         }
         if (typeof backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState === 'function') {
           backupridgeAdmin.Dashboard.updateUrlSearchReplaceRunBtnState();
+        }
+        // Card lives in a closed-by-default collapsible (#838) -- expand it before
+        // scrolling, or the "Check URLs now" jump would land on a collapsed section.
+        if (typeof backupridgeAdmin.Dashboard.setUrlSearchReplaceExpanded === 'function') {
+          backupridgeAdmin.Dashboard.setUrlSearchReplaceExpanded(true);
         }
         var card = document.getElementById('backupridge-url-search-replace-card');
         if (card && typeof card.scrollIntoView === 'function') {
