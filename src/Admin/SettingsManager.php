@@ -157,7 +157,10 @@ class SettingsManager {
 			'webhook_on_failure'     => false,
 
 			// Data management.
-			'delete_data_on_uninstall' => false,
+			'delete_data_on_uninstall'        => false,
+			// Only meaningful when delete_data_on_uninstall is true; independently off by
+			// default even then -- remote destinations are typically the offsite/DR copy (#826).
+			'delete_remote_backups_on_uninstall' => false,
 
 
 			// Local storage settings.
@@ -1205,6 +1208,7 @@ class SettingsManager {
 			'webhook_on_success',
 			'webhook_on_failure',
 			'delete_data_on_uninstall',
+			'delete_remote_backups_on_uninstall',
 			'pre_update_snapshot_enabled',
 			'pre_update_snapshot_include_database',
 			'pre_update_snapshot_protect_themes_core',

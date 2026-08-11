@@ -428,7 +428,6 @@
       radios.forEach(function(r) { r.addEventListener('change', toggleOwnFields); });
       toggleOwnFields();
       var oauthBtn = fieldsEl.querySelector('.backupridge-storage-oauth-btn');
-      if (oauthBtn) oauthBtn.addEventListener('click', handleOAuthAuthorize);
     }
   }
 

@@ -918,24 +918,7 @@ class Plugin {
 	 * @return StorageManager|null StorageManager instance or null on failure.
 	 */
 	private function create_storage_manager_for_check(): ?StorageManager {
-		try {
-			$backupridge_dir = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
-			if ( '' === $backupridge_dir && \function_exists( 'backupridge_get_uploads_basedir' ) ) {
-				$basedir         = \backupridge_get_uploads_basedir();
-				$backupridge_dir = '' !== $basedir ? $basedir . '/backupridge' : '';
-			}
-			$lock           = new LockManager( $backupridge_dir . '/locks' );
-			$log_manager    = new LogManager( $backupridge_dir . '/logs' );
-			$status_manager = new StatusManager( $log_manager );
-			$clock          = new SystemClock();
-			$timeout        = new TimeoutManager( $clock );
-			$resumption     = new ResumptionManager( $clock, $timeout, $lock );
-			$uploader       = new ChunkedUploader( $resumption, $status_manager );
-			$security       = new Security();
-			return new StorageManager( $uploader, $security );
-		} catch ( \Exception $e ) {
-			return null;
-		}
+		return StorageManager::create_minimal();
 	}
 
 	/**

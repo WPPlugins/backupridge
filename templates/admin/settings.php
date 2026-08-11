@@ -1307,6 +1307,19 @@ defined( 'ABSPATH' ) || exit;
 						</p>
 					</div>
 
+					<div class="backupridge-form-group" id="backupridge-delete-remote-on-uninstall-group">
+						<label class="backupridge-toggle" for="backupridge-delete-remote-on-uninstall">
+							<input type="checkbox" id="backupridge-delete-remote-on-uninstall" name="delete_remote_backups_on_uninstall" class="backupridge-toggle__input">
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Also delete backups on remote storage destinations', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help backupridge-form-group__help--error">
+							<?php esc_html_e( 'Off by default even when "Delete all data on uninstall" is enabled. Remote destinations (S3, FTP, etc.) are usually your offsite/DR copy -- enable this only if you want them wiped too, best-effort, on plugin removal.', 'backupridge' ); ?>
+						</p>
+					</div>
+
 					<div class="backupridge-form-group">
 						<label for="backupridge-download-rate-limit" class="backupridge-form-group__label">
 							<?php esc_html_e( 'Download rate limit (KB/s):', 'backupridge' ); ?>

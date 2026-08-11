@@ -715,6 +715,12 @@ class AdminPage {
 			$this->maybe_enqueue_pre_update_snapshot_script( $use_minified );
 		}
 
+		// Uninstall confirmation interception (#826): only on plugins.php, only when
+		// delete_data_on_uninstall is on -- zero JS on this surface otherwise.
+		if ( 'plugins.php' === $hook_suffix && ! $is_backupridge_page ) {
+			$this->maybe_enqueue_uninstall_confirm_script( $use_minified );
+		}
+
 		// Avoid loading dashboard/settings scripts on non-plugin pages.
 		if ( ! $is_backupridge_page ) {
 			return;
@@ -1030,6 +1036,89 @@ class AdminPage {
 			[
 				'ajaxUrl'    => \admin_url( 'admin-ajax.php' ),
 				'preUpdate'  => $pre_update,
+			]
+		);
+	}
+
+	/**
+	 * Enqueue the uninstall confirmation interception script on plugins.php (#826) --
+	 * and only there: fires only when 'delete_data_on_uninstall' is true, so a plain
+	 * "Delete" click on our row warns about the settings + local backups (and, if also
+	 * configured, remote destinations) that will be permanently removed. Uses its own
+	 * global object name (not `backupridgeAdmin`) so it never collides with a same-page
+	 * `wp_localize_script( 'backupridge-core', 'backupridgeAdmin', ... )` call from
+	 * {@see maybe_enqueue_pre_update_snapshot_script()} -- WordPress does not merge
+	 * repeated localize() calls for the same handle/object, the later one wins outright.
+	 *
+	 * @since 1.34.4
+	 *
+	 * @param bool $use_minified Whether to load the minified build.
+	 * @return void
+	 */
+	private function maybe_enqueue_uninstall_confirm_script( bool $use_minified ): void {
+		$settings = ( new SettingsManager() )->get_all();
+		if ( empty( $settings['delete_data_on_uninstall'] ) ) {
+			return;
+		}
+
+		$remote_enabled = ! empty( $settings['delete_remote_backups_on_uninstall'] );
+		$remote_names   = [];
+		if ( $remote_enabled ) {
+			$providers = $settings['storage_providers'] ?? [];
+			if ( is_array( $providers ) ) {
+				foreach ( $providers as $provider_id => $config ) {
+					if ( ! is_array( $config ) || 'local' === ( $config['type'] ?? '' ) || ! ( $config['enabled'] ?? true ) ) {
+						continue;
+					}
+					$label = trim( (string) ( $config['name'] ?? '' ) );
+					if ( '' === $label ) {
+						$label = trim( (string) ( $config['type'] ?? '' ) );
+					}
+					if ( '' === $label ) {
+						$label = (string) $provider_id;
+					}
+					$remote_names[] = $label;
+				}
+			}
+		}
+
+		\wp_enqueue_script(
+			'backupridge-core',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-core.min.js' : 'assets/js/src/backupridge-core.js' ),
+			[ 'jquery' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+		\wp_enqueue_script(
+			'backupridge-modal',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-modal.min.js' : 'assets/js/src/backupridge-modal.js' ),
+			[ 'backupridge-core' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+		\wp_enqueue_script(
+			'backupridge-uninstall-confirm',
+			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-uninstall-confirm.min.js' : 'assets/js/src/backupridge-uninstall-confirm.js' ),
+			[ 'backupridge-core', 'backupridge-modal' ],
+			BACKUPRIDGE_VERSION,
+			true
+		);
+
+		\wp_localize_script(
+			'backupridge-uninstall-confirm',
+			'backupridgeUninstallConfirm',
+			[
+				'pluginBasename' => \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
+				'remoteEnabled'  => $remote_enabled,
+				'remoteNames'    => $remote_names,
+				'i18n'           => [
+					'title'            => \__( 'Confirm destructive delete', 'backupridge' ),
+					'bodyLocal'        => \__( 'This will permanently delete all BackupRidge settings and all local backups.', 'backupridge' ),
+					// translators: %s: comma-separated list of configured remote destination names.
+					'bodyRemote'       => \__( 'This will also delete all backups on your configured remote destinations: %s.', 'backupridge' ),
+					'cancel'           => \__( 'Cancel', 'backupridge' ),
+					'confirm'          => \__( 'Delete BackupRidge', 'backupridge' ),
+				],
 			]
 		);
 	}

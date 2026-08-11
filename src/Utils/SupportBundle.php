@@ -66,6 +66,7 @@ class SupportBundle {
 		'webhook_on_success',
 		'webhook_on_failure',
 		'delete_data_on_uninstall',
+		'delete_remote_backups_on_uninstall',
 		'incremental_enabled',
 		'incremental_max_generations',
 		'encrypt_archive',

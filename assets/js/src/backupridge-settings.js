@@ -203,6 +203,7 @@
     this.bindBeforeUnloadWarning();
     this.initSettingsSearch();
     this.initWebhookToggle();
+    this.initDeleteRemoteOnUninstallToggle();
     this.initEncryptionKeyImport();
     this.initSettingsKeyboardSave();
   };
@@ -301,6 +302,31 @@
     if (!toggle || !group) return;
     var enabled = toggle.checked;
     group.style.display = enabled ? '' : 'none';
+  };
+
+  /**
+   * Show or hide the "also delete remote backups" toggle based on whether
+   * "Delete all data on uninstall" is enabled -- the remote-deletion setting is only
+   * meaningful (and only takes effect) when the parent flag is also on (#826).
+   */
+  backupridgeAdmin.Settings.syncDeleteRemoteOnUninstallToggle = function() {
+    var parent = document.getElementById('backupridge-delete-on-uninstall');
+    var group = document.getElementById('backupridge-delete-remote-on-uninstall-group');
+    if (!parent || !group) return;
+    group.style.display = parent.checked ? '' : 'none';
+  };
+
+  /**
+   * Bind the delete-on-uninstall toggle so the nested remote-deletion toggle's
+   * visibility stays in sync as the parent changes.
+   */
+  backupridgeAdmin.Settings.initDeleteRemoteOnUninstallToggle = function() {
+    var parent = document.getElementById('backupridge-delete-on-uninstall');
+    if (!parent) return;
+    var self = this;
+    parent.addEventListener('change', function() {
+      self.syncDeleteRemoteOnUninstallToggle();
+    });
   };
 
   /**
@@ -779,6 +805,11 @@
       el = document.getElementById('backupridge-delete-on-uninstall');
       if (el) el.checked = !!s.delete_data_on_uninstall;
     }
+    if (s.delete_remote_backups_on_uninstall !== undefined) {
+      el = document.getElementById('backupridge-delete-remote-on-uninstall');
+      if (el) el.checked = !!s.delete_remote_backups_on_uninstall;
+    }
+    backupridgeAdmin.Settings.syncDeleteRemoteOnUninstallToggle();
     if (s.download_rate_limit_kbs !== undefined) {
       el = document.getElementById('backupridge-download-rate-limit');
       if (el) el.value = String(s.download_rate_limit_kbs);
@@ -1170,6 +1201,11 @@
         pending = true;
         toggle.checked = false;
         pending = false;
+        // Programmatic checked= assignment does not fire 'change' -- dispatch one so
+        // dependents (e.g. the nested delete-remote-on-uninstall toggle) stay in sync.
+        // Safe to re-enter: pending is already false and toggle.checked is false, so the
+        // listener above's `!toggle.checked` guard skips reopening the modal.
+        toggle.dispatchEvent(new Event('change'));
         if (backupridgeAdmin.Modal && backupridgeAdmin.Modal.close) {
           backupridgeAdmin.Modal.close(modalId);
         }

@@ -15,9 +15,15 @@ use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Retention\RetentionPolicy;
 use BackupRidge\Utils\ArchiveOperationEstimator;
 use BackupRidge\Utils\BackupAbortedException;
+use BackupRidge\Utils\LockManager;
 use BackupRidge\Utils\OptionPersistence;
+use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Utils\ResumptionRequiredException;
 use BackupRidge\Utils\Security;
+use BackupRidge\Utils\SystemClock;
+use BackupRidge\Utils\TimeoutManager;
+use BackupRidge\Progress\LogManager;
+use BackupRidge\Progress\StatusManager;
 use BackupRidge\Storage\Providers\LocalProvider;
 use BackupRidge\Storage\Providers\FtpProvider;
 use BackupRidge\Storage\Providers\SftpProvider;
@@ -222,6 +228,39 @@ class StorageManager {
 	public function __construct( ChunkedUploader $uploader, Security $security ) {
 		$this->uploader = $uploader;
 		$this->security = $security;
+	}
+
+	/**
+	 * Build a StorageManager with minimal wired-up dependencies, for callers that only need
+	 * provider instantiation / retention / listing-and-deletion, not an active upload run.
+	 *
+	 * Shared by {@see \BackupRidge\Core\Plugin::create_storage_manager_for_check()} (scheduled
+	 * connection checks) and uninstall.php's opt-in remote-backup deletion (#826) -- both need
+	 * a real ChunkedUploader instance to satisfy the constructor even though neither uses it.
+	 *
+	 * @since 1.34.4
+	 *
+	 * @return self|null Instance, or null if the local paths needed to wire up dependencies are unavailable.
+	 */
+	public static function create_minimal(): ?self {
+		try {
+			$backupridge_dir = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
+			if ( '' === $backupridge_dir && \function_exists( 'backupridge_get_uploads_basedir' ) ) {
+				$basedir         = \backupridge_get_uploads_basedir();
+				$backupridge_dir = '' !== $basedir ? $basedir . '/backupridge' : '';
+			}
+			$lock           = new LockManager( $backupridge_dir . '/locks' );
+			$log_manager    = new LogManager( $backupridge_dir . '/logs' );
+			$status_manager = new StatusManager( $log_manager );
+			$clock          = new SystemClock();
+			$timeout        = new TimeoutManager( $clock );
+			$resumption     = new ResumptionManager( $clock, $timeout, $lock );
+			$uploader       = new ChunkedUploader( $resumption, $status_manager );
+			$security       = new Security();
+			return new self( $uploader, $security );
+		} catch ( \Exception $e ) {
+			return null;
+		}
 	}
 
 	/**
@@ -1355,6 +1394,79 @@ class StorageManager {
 		} catch ( \Throwable $e ) {
 			\do_action( 'backupridge_retention_error', $e->getMessage() );
 		}
+	}
+
+	/**
+	 * Delete every file from every currently configured remote storage provider.
+	 *
+	 * Used only by uninstall.php's opt-in `delete_remote_backups_on_uninstall` setting (#826) --
+	 * a deliberate blanket wipe across all destinations, unlike
+	 * {@see enforce_retention_for_configured_providers()} which prunes to a retention policy.
+	 * Best-effort throughout: an unreachable provider (revoked OAuth token, network error) or a
+	 * single file that fails to delete is logged and skipped rather than aborting the whole
+	 * uninstall -- see class docblock note on `delete_remote_archives_for_stem()` for the same
+	 * posture.
+	 *
+	 * @since 1.34.4
+	 *
+	 * @return array<string, int> Count of files deleted, keyed by provider ID.
+	 */
+	public function delete_all_files_for_configured_providers(): array {
+		$deleted_counts = [];
+
+		foreach ( $this->get_configured_providers() as $provider_id => $config ) {
+			if ( ! is_array( $config ) || ! ( $config['enabled'] ?? true ) ) {
+				continue;
+			}
+			if ( 'local' === $provider_id ) {
+				continue; // Local files are removed directly by uninstall.php.
+			}
+
+			try {
+				$provider = $this->instantiate_provider( $config );
+				$files    = $provider->list_files();
+			} catch ( \Throwable $e ) {
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf(
+							'StorageManager delete_all_files_for_configured_providers: provider %s unreachable: %s',
+							$provider_id,
+							$e->getMessage()
+						)
+					);
+				}
+				continue;
+			}
+
+			$deleted_counts[ $provider_id ] = 0;
+			foreach ( $files as $file ) {
+				if ( ! is_array( $file ) ) {
+					continue;
+				}
+				$id = $this->get_provider_file_identifier( $file );
+				if ( '' === $id ) {
+					continue;
+				}
+				try {
+					if ( $provider->delete_file( $id ) ) {
+						++$deleted_counts[ $provider_id ];
+					}
+				} catch ( \Throwable $e ) {
+					if ( \function_exists( 'backupridge_debug_log' ) ) {
+						\backupridge_debug_log(
+							\sprintf(
+								'StorageManager delete_all_files_for_configured_providers: provider %s failed to delete %s: %s',
+								$provider_id,
+								$id,
+								$e->getMessage()
+							)
+						);
+					}
+				}
+			}
+		}
+
+		return $deleted_counts;
 	}
 
 	/**
