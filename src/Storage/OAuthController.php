@@ -8,9 +8,11 @@
  * - Quick connect: filter backupridge_oauth_credentials_{type} (e.g. mu-plugin).
  * - Use your own app: UI form, or constants in wp-config.php so secrets are
  *   never typed or stored in DB. See docs/OAUTH_CREDENTIALS.md.
- * - Quick connect via remote server: when BACKUPRIDGE_OAUTH_REMOTE_AUTH_URL (or filter)
- *   is set, redirect to that server for OAuth; server returns tokens via one-time
- *   code. See docs/OAUTH_REMOTE_SERVER.md.
+ * - Quick connect via remote server: redirects to the remote relay for OAuth; server
+ *   returns tokens via one-time code. Base URL is BACKUPRIDGE_OAUTH_REMOTE_AUTH_URL if
+ *   defined, else DEFAULT_REMOTE_AUTH_URL, and the backupridge_oauth_remote_auth_url
+ *   filter (e.g. a test stub, or a filter returning '' to disable the remote path
+ *   entirely) always has the final say. See docs/OAUTH_REMOTE_SERVER.md.
  *
  * @package BackupRidge
  * @since   1.0.0
@@ -45,6 +47,17 @@ class OAuthController {
 	 * @var int
 	 */
 	private const STATE_TTL = 600;
+
+	/**
+	 * Production remote OAuth relay base URL, used when no constant/filter overrides it.
+	 *
+	 * Mirrors RemoteLicenseConnector::DEFAULT_SERVER_URL (issue #849); Quick Connect and
+	 * license activation share the same production relay, reached via Vercel's rewrite of
+	 * /oauth/:path* to the Fly API app.
+	 *
+	 * @since 1.36.1
+	 */
+	const DEFAULT_REMOTE_AUTH_URL = 'https://backupridge.com';
 
 	/**
 	 * Whether an OAuth state value is pending (valid transient exists).
@@ -122,16 +135,26 @@ class OAuthController {
 	}
 
 	/**
-	 * Get base URL of the remote OAuth server (same as license server), if configured.
+	 * Get base URL of the remote OAuth server (same as license server).
+	 *
+	 * Falls back to DEFAULT_REMOTE_AUTH_URL when BACKUPRIDGE_OAUTH_REMOTE_AUTH_URL is not
+	 * defined, so a shipped build with nothing configured still resolves to the production
+	 * relay instead of leaving Quick Connect permanently disabled (issue #921, same bug class
+	 * as #849's license server default). The default is applied before the filter runs, so a
+	 * filter forcing an empty string (e.g. an E2E stub, or a white-label build that wants to
+	 * disable the remote path entirely) still has the final say.
 	 *
 	 * @since 1.0.0
 	 *
-	 * @return string Empty if not configured.
+	 * @return string Empty only if explicitly disabled via filter.
 	 */
 	public function get_remote_auth_base_url(): string {
 		$url = defined( 'BACKUPRIDGE_OAUTH_REMOTE_AUTH_URL' ) && is_string( constant( 'BACKUPRIDGE_OAUTH_REMOTE_AUTH_URL' ) )
 			? trim( (string) constant( 'BACKUPRIDGE_OAUTH_REMOTE_AUTH_URL' ) )
 			: '';
+		if ( '' === $url ) {
+			$url = self::DEFAULT_REMOTE_AUTH_URL;
+		}
 		$url = apply_filters( 'backupridge_oauth_remote_auth_url', $url );
 		return is_string( $url ) ? trim( $url ) : '';
 	}

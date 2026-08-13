@@ -213,7 +213,7 @@ defined( 'ABSPATH' ) || exit;
 				<p><?php esc_html_e( 'Deactivate your license on this site? You can reactivate it later.', 'backupridge' ); ?></p>
 			</div>
 			<div class="backupridge-modal__footer">
-				<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-modal__close"><?php esc_html_e( 'Cancel', 'backupridge' ); ?></button>
+				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-modal-cancel-btn"><?php esc_html_e( 'Cancel', 'backupridge' ); ?></button>
 				<button type="button" class="backupridge-btn backupridge-btn--danger" id="backupridge-deactivate-confirm-btn"><?php esc_html_e( 'Deactivate', 'backupridge' ); ?></button>
 			</div>
 		</div>

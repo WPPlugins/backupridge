@@ -267,6 +267,9 @@ class RestoreEngine {
 
 			$archive_paths = $this->resolve_archive_paths( $archives, $job );
 			$archive_paths = $this->maybe_decrypt_archives( $archive_paths, $job, $extract_base );
+			if ( 'local' === $source ) {
+				$this->assert_archive_entries_match_manifest( $archive_paths, $components, __( 'backup', 'backupridge' ) );
+			}
 
 			// Chain restore (#339): resolve and decrypt the baseline's archives so it can be
 			// extracted first, with the differential applied over it. Done here (inside the
@@ -285,6 +288,9 @@ class RestoreEngine {
 					$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error, 'error_code' => 'incremental_baseline_missing' ] );
 					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
 					throw new \RuntimeException( $error );
+				}
+				if ( 'local' === $source ) {
+					$this->assert_archive_entries_match_manifest( $baseline_archive_paths, $components, __( 'baseline', 'backupridge' ) );
 				}
 			}
 
@@ -923,6 +929,153 @@ class RestoreEngine {
 				implode( '; ', $problems )
 			)
 		);
+	}
+
+	/**
+	 * Verify each archive's actual entries match its embedded per-component identity manifest (#905).
+	 *
+	 * The assert_archive_parts_intact() check above only confirms a recorded part is present,
+	 * readable, and non-empty -- it cannot catch a part that is corrupted in a way that does not change
+	 * its file size: truncated mid-write then reopened and appended to, a bit-flip a ZIP reader
+	 * manifest #885 embeds inside the archive itself (backupridge-entries/{component}.txt, one
+	 * archive-relative path per line) and compares it against the archive's actual entry names --
+	 * the same identity-based comparison FileBackup::verify_archive_entry_identity() runs at
+	 * backup time, run again here at restore time, before any file on the target site is touched.
+	 *
+	 * A component with no embedded manifest (archive predates #885, or the component produced
+	 * no files) is skipped rather than flagged -- absence of a manifest is not evidence of
+	 * corruption, only a mismatch between an existing manifest and the actual entries is. A
+	 * surplus/duplicate entry is likewise not flagged, matching the tolerant handling
+	 * verify_archive_entry_identity() applies at backup time (duplicate ZIP entries extract to
+	 * the same path, so a restore is unaffected).
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<int, string> $archive_paths Resolved, decrypted archive part paths for one
+	 *                                          archive set (the backup itself, or its baseline).
+	 * @param array<int, string> $components    Component names being restored.
+	 * @param string             $label         Human-readable label for this archive set
+	 *                                         (e.g. "backup" or "baseline"), for the error.
+	 * @return void
+	 * @throws \RuntimeException When a file recorded in an embedded manifest is not present in
+	 *                          the archive's actual entries by name.
+	 */
+	private function assert_archive_entries_match_manifest( array $archive_paths, array $components, string $label ): void {
+		$archive_paths = array_values(
+			array_filter(
+				$archive_paths,
+				static function ( $path ): bool {
+					return is_string( $path ) && is_readable( $path );
+				}
+			)
+		);
+		if ( empty( $archive_paths ) || empty( $components ) ) {
+			return;
+		}
+
+		$actual_counts = [];
+		$opened_any    = false;
+		foreach ( $archive_paths as $path ) {
+			$zip = new \ZipArchive();
+			if ( true !== $zip->open( $path, \ZipArchive::RDONLY ) ) {
+				continue;
+			}
+			$opened_any = true;
+			// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- ZipArchive property from PHP core.
+			$num_files = $zip->numFiles;
+			for ( $i = 0; $i < $num_files; $i++ ) {
+				$name = $zip->getNameIndex( $i );
+				if ( false !== $name ) {
+					$actual_counts[ $name ] = ( $actual_counts[ $name ] ?? 0 ) + 1;
+				}
+			}
+			$zip->close();
+		}
+		if ( ! $opened_any ) {
+			// None of this set's parts could be opened as a ZIP at all -- extraction below
+			// will fail loudly on its own; this check has nothing to compare against and
+			// must not manufacture a false pass or a false failure from an inconclusive read.
+			return;
+		}
+
+		$sample_cap     = 20;
+		$missing_total  = 0;
+		$missing_sample = [];
+		foreach ( $components as $component ) {
+			if ( ! is_string( $component ) || '' === $component ) {
+				continue;
+			}
+			$manifest_names = $this->read_embedded_entry_manifest( $archive_paths, 'backupridge-entries/' . $component . '.txt' );
+			if ( null === $manifest_names ) {
+				continue;
+			}
+			foreach ( $manifest_names as $expected_name ) {
+				if ( ( $actual_counts[ $expected_name ] ?? 0 ) > 0 ) {
+					--$actual_counts[ $expected_name ];
+					continue;
+				}
+				++$missing_total;
+				if ( count( $missing_sample ) < $sample_cap ) {
+					$missing_sample[] = $expected_name;
+				}
+			}
+		}
+
+		if ( 0 === $missing_total ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+		throw new \RuntimeException(
+			sprintf(
+				/* translators: 1: archive set label (e.g. "backup" or "baseline"), 2: number of missing files, 3: sample of missing entry names */
+				__( 'Restore preflight failed: the %1$s archive\'s contents do not match its own manifest -- %2$d file(s) recorded as archived are not present in the archive by name (examples: %3$s). Stopping before any file on this site is touched. This can happen when a part is corrupted in a way that does not change its size, such as a partial overwrite or a bit-flip a ZIP reader can still open.', 'backupridge' ),
+				$label,
+				$missing_total,
+				implode( ', ', $missing_sample )
+			)
+		);
+	}
+
+	/**
+	 * Read one embedded, newline-delimited entry manifest back out of an archive set (#905).
+	 *
+	 * Sibling to read_embedded_fullstate(): tries each part in turn (a multi-part archive
+	 * embeds its metadata entries on whichever part was open when the archive closed) and
+	 * returns the first match.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<int, string> $archive_paths Archive part paths to search.
+	 * @param string             $entry_name    Archive entry name to read (e.g.
+	 *                                          "backupridge-entries/themes.txt").
+	 * @return array<int, string>|null Non-empty archive-relative paths from the manifest, or
+	 *                                null if no part embeds this entry.
+	 */
+	private function read_embedded_entry_manifest( array $archive_paths, string $entry_name ): ?array {
+		foreach ( $archive_paths as $path ) {
+			if ( ! is_string( $path ) || ! is_readable( $path ) ) {
+				continue;
+			}
+
+			$zip = new \ZipArchive();
+			if ( true === $zip->open( $path, \ZipArchive::RDONLY ) ) {
+				$content = $zip->getFromName( $entry_name );
+				$zip->close();
+				if ( is_string( $content ) && '' !== $content ) {
+					return array_values(
+						array_filter(
+							explode( "\n", $content ),
+							static function ( string $line ): bool {
+								return '' !== $line;
+							}
+						)
+					);
+				}
+			}
+		}
+
+		return null;
 	}
 
 	/**

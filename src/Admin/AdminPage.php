@@ -2084,6 +2084,18 @@ class AdminPage {
 			'scheduleActionRunNow'                => \__( 'Run now', 'backupridge' ),
 			'scheduleActionDelete'                => \__( 'Delete', 'backupridge' ),
 
+			// Plan-tier upgrade prompts (issue #902): shown instead of the "License inactive"
+			// copy when the license is valid but the plan doesn't include the feature.
+			'planUpgradeRequiredTitle'             => \__( 'Upgrade required', 'backupridge' ),
+			/* translators: %s: current plan name, e.g. "Personal" */
+			'advancedSchedulingTierGated'          => \__( 'Advanced schedules require the Business or Agency plan. Your license is on the %s plan.', 'backupridge' ),
+			/* translators: %s: current plan name, e.g. "Personal" */
+			'advancedRetentionTierGated'           => \__( 'Tiered retention (GFS) requires the Business or Agency plan. Your license is on the %s plan.', 'backupridge' ),
+			'planUpgradeButton'                    => \__( 'Upgrade plan', 'backupridge' ),
+			'planTierPersonal'                     => \__( 'Personal', 'backupridge' ),
+			'planTierBusiness'                     => \__( 'Business', 'backupridge' ),
+			'planTierAgency'                       => \__( 'Agency', 'backupridge' ),
+
 			// Pro license page (AJAX + toast).
 			'licenseActivating'          => \__( 'Activating license…', 'backupridge' ),
 			'licenseTransferSelectSite'  => \__( 'Select a site to transfer the license from.', 'backupridge' ),

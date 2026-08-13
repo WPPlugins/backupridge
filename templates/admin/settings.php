@@ -1417,7 +1417,7 @@ defined( 'ABSPATH' ) || exit;
 				<p><strong><?php esc_html_e( 'This action cannot be undone.', 'backupridge' ); ?></strong></p>
 			</div>
 			<div class="backupridge-modal__footer">
-				<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-modal__close"><?php esc_html_e( 'Cancel', 'backupridge' ); ?></button>
+				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-modal-cancel-btn"><?php esc_html_e( 'Cancel', 'backupridge' ); ?></button>
 				<button type="button" class="backupridge-btn backupridge-btn--danger" id="backupridge-reset-confirm-btn"><?php esc_html_e( 'Reset to Defaults', 'backupridge' ); ?></button>
 			</div>
 		</div>

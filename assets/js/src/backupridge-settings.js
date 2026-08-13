@@ -2913,6 +2913,64 @@
   };
 
   /**
+   * Per-feature i18n key + English fallback for the "Upgrade required" copy shown
+   * when a license is valid but the plan tier doesn't include the feature (#902).
+   */
+  var TIER_GATED_PROMPT_COPY = {
+    advanced_scheduling: {
+      key: 'advancedSchedulingTierGated',
+      fallback: 'Advanced schedules require the Business or Agency plan. Your license is on the %s plan.'
+    },
+    advanced_retention: {
+      key: 'advancedRetentionTierGated',
+      fallback: 'Tiered retention (GFS) requires the Business or Agency plan. Your license is on the %s plan.'
+    }
+  };
+
+  /**
+   * Display label for a normalized plan slug ('personal'/'business'/'agency').
+   *
+   * @param {string} tier Plan slug from backupridgeAdmin.commerce.tier.
+   * @return {string}
+   */
+  function planTierLabel(tier) {
+    if (tier === 'personal') return settingsTr('planTierPersonal', 'Personal');
+    if (tier === 'business') return settingsTr('planTierBusiness', 'Business');
+    if (tier === 'agency') return settingsTr('planTierAgency', 'Agency');
+    return tier || '';
+  }
+
+  /**
+   * Swap a feature's license prompt from "License inactive / reactivate" to
+   * "Upgrade required" copy when commerce.tierUpgradeUrl[feature] is set -- the
+   * server only populates that URL for a currently-valid license on a plan that
+   * doesn't include the feature, so its mere presence is the signal (avoids the
+   * JS needing to inspect license validity itself; see PHP AdminPage::localize
+   * for the valid+personal condition). Absent/null keeps the default reactivate
+   * copy, which is correct for a genuinely inactive/invalid license (#902).
+   *
+   * @param {string} promptId Base id of the prompt box (title/text/cta ids are derived).
+   * @param {string} feature  Feature key, must have an entry in TIER_GATED_PROMPT_COPY.
+   * @return {void}
+   */
+  function applyTierGatedPromptCopy(promptId, feature) {
+    var commerce = window.backupridgeAdmin && window.backupridgeAdmin.commerce;
+    var url = commerce && commerce.tierUpgradeUrl && commerce.tierUpgradeUrl[feature];
+    if (!url) return;
+    var copy = TIER_GATED_PROMPT_COPY[feature];
+    if (!copy) return;
+    var title = document.getElementById(promptId + '-title');
+    var text = document.getElementById(promptId + '-text');
+    var cta = document.getElementById(promptId + '-cta');
+    if (title) title.textContent = settingsTr('planUpgradeRequiredTitle', 'Upgrade required');
+    if (text) text.textContent = settingsTrFmt(copy.key, copy.fallback, planTierLabel(commerce.tier));
+    if (cta) {
+      cta.href = url;
+      cta.textContent = settingsTr('planUpgradeButton', 'Upgrade plan');
+    }
+  }
+
+  /**
    * License-gated Pro toggles (incremental, encryption, tiered/GFS retention): on a
    * Pro build without an active license, hide the interactive control(s) and show a
    * license-inactive prompt instead, so the settings form cannot report success
@@ -2946,6 +3004,7 @@
         var el = document.getElementById(id);
         if (el) el.style.display = hasFeature ? '' : 'none';
       });
+      if (!hasFeature) applyTierGatedPromptCopy(group.promptId, group.feature);
       prompt.style.display = hasFeature ? 'none' : '';
     });
   };
@@ -2969,6 +3028,7 @@
       // This markup only exists in the Pro build branch, so its presence means the feature
       // is off for a reason other than "not on Pro" (see #500).
       if (content) content.style.display = 'none';
+      applyTierGatedPromptCopy('backupridge-schedules-license-prompt', 'advanced_scheduling');
       licensePrompt.style.display = '';
     } else {
       if (upgrade) upgrade.style.display = '';
