@@ -230,6 +230,13 @@ class JobQueueManager {
 		$merged   = array_merge( $defaults, $settings );
 		$max      = (int) ( $merged['max_concurrent_backups'] ?? 1 );
 		$max      = min( 3, max( 1, $max ) );
+
+		// Defense-in-depth alongside the SettingsManager::validate() gate (#317), for a Pro
+		// build with no valid license: a stored value above 1 (stale option, direct import,
+		// a lapsed license) must never grant concurrency to an unentitled install, even if
+		// it never ships there; class_exists() also makes it a runtime no-op if it did.
+
+
 		return $max;
 	}
 

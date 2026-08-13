@@ -370,6 +370,16 @@ class ZipArchiveHandler implements ArchiveHandlerInterface {
 	}
 
 	/**
+	 * List entry names in a finished archive part, read-only.
+	 *
+	 * @param string $part_path Path to a finished (closed) archive part.
+	 * @return array<int, string>|null Entry names, or null if they could not be determined.
+	 */
+	public function list_entry_names( string $part_path ): ?array {
+		return ZipEntryLister::list_names( $part_path );
+	}
+
+	/**
 	 * Number of entries the open part already contains, pending adds included.
 	 *
 	 * ZipArchive keeps numFiles current for adds that have not been committed yet, so

@@ -642,6 +642,9 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 				</div>
 			</div>
 
+			<!-- Discover local backups: read-only preview, per-dataset register action (#464) -->
+			<div class="backupridge-local-scan-results" id="backupridge-local-scan-results" style="display: none;"></div>
+
 			<!-- Filter Panel (Slide-down) -->
 			<div class="backupridge-filter-panel" id="backupridge-filter-panel" aria-hidden="true">
 				<div class="backupridge-filter-panel__content">

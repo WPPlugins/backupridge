@@ -55,6 +55,22 @@ class SettingsManager {
 	private const KEY_MISMATCH_OPTION = 'backupridge_key_mismatch_providers';
 
 	/**
+	 * Bounds for each retention_gfs tier: key => [ min, max ]. The single source of truth for
+	 * both the global GFS spec ({@see self::sanitize_retention_gfs()}) and the per-schedule GFS
+	 * apart (#415).
+	 *
+	 * @since 1.36.0
+	 * @var array<string, array{0:int,1:int}>
+	 */
+	public const RETENTION_GFS_BOUNDS = [
+		'last'    => [ 0, 100 ],
+		'daily'   => [ 0, 365 ],
+		'weekly'  => [ 0, 520 ],
+		'monthly' => [ 0, 120 ],
+		'yearly'  => [ 0, 20 ],
+	];
+
+	/**
 	 * Get default settings
 	 *
 	 *
@@ -1367,6 +1383,10 @@ class SettingsManager {
 		// Validate max_concurrent_backups (1-3).
 		if ( isset( $input['max_concurrent_backups'] ) ) {
 			$validated['max_concurrent_backups'] = min( 3, max( 1, absint( $input['max_concurrent_backups'] ) ) );
+
+			// valid license. JobQueueManager::get_max_concurrent() re-checks the same gate
+			// at read time as a defense-in-depth backstop (stale option, direct import).
+
 		}
 
 		// Validate resumption_slice_seconds (30-300); 0 = disabled (use resume_interval only).
@@ -1677,27 +1697,27 @@ class SettingsManager {
 	 * Sanitize the retention_gfs nested array: cast to int, clamp to bounds, strip
 	 * unknown keys, and fill any missing key from defaults.
 	 *
+	 * Public (not just used by validate()) so the retention preview AJAX action
+	 * (#414, {@see \BackupRidge\Admin\SettingsAjaxHandler::handle_retention_preview()})
+	 * can sanitize unsaved candidate form values with the exact same bounds that
+	 * would apply on save, so a preview never shows numbers that save() would then
+	 * silently clamp to something different.
+	 *
+	 * @since 1.35.0 Visibility widened from private for #414.
+	 *
 	 * @param mixed $raw Raw retention_gfs value from input (expected array<string,mixed>).
 	 * @return array<string,int> Sanitized retention_gfs map (last/daily/weekly/monthly/yearly).
 	 */
-	private static function sanitize_retention_gfs( $raw ): array {
+	public static function sanitize_retention_gfs( $raw ): array {
 		$defaults_gfs = self::get_defaults()['retention_gfs'];
 
 		if ( ! \is_array( $raw ) ) {
 			return $defaults_gfs;
 		}
 
-		// Key => [ min, max ]. Keys not listed here are stripped from the sanitized output.
-		$bounds = [
-			'last'    => [ 0, 100 ],
-			'daily'   => [ 0, 365 ],
-			'weekly'  => [ 0, 520 ],
-			'monthly' => [ 0, 120 ],
-			'yearly'  => [ 0, 20 ],
-		];
-
+		// Keys not listed in RETENTION_GFS_BOUNDS are stripped from the sanitized output.
 		$clean = [];
-		foreach ( $bounds as $key => $range ) {
+		foreach ( self::RETENTION_GFS_BOUNDS as $key => $range ) {
 			[ $min, $max ] = $range;
 			$value         = \array_key_exists( $key, $raw ) ? (int) $raw[ $key ] : (int) $defaults_gfs[ $key ];
 			$clean[ $key ] = \max( $min, \min( $max, $value ) );

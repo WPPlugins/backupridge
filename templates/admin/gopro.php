@@ -63,7 +63,7 @@ defined( 'ABSPATH' ) || exit;
 						<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Backup encryption', 'backupridge' ); ?></li>
 						<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Custom cron', 'backupridge' ); ?></li>
 						<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Multiple concurrent backups', 'backupridge' ); ?></li>
-						<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Verification & reporting', 'backupridge' ); ?></li>
+						<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Backup verification', 'backupridge' ); ?></li>
 						<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Priority support', 'backupridge' ); ?></li>
 					</ul>
 				</div>

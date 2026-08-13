@@ -7,6 +7,7 @@
 
 namespace BackupRidge\Admin;
 
+use BackupRidge\Retention\RetentionPreviewBuilder;
 use BackupRidge\Storage\ChunkedUploader;
 use BackupRidge\Storage\StorageManager;
 use BackupRidge\Utils\ResumptionManager;
@@ -30,6 +31,25 @@ defined( 'ABSPATH' ) || exit;
 class BackupListAjaxHandler extends AjaxHandler {
 
 	/**
+	 * Job id => tier ('daily'|'weekly'|'monthly'|'yearly'|'protected_baseline') for the current
+	 * request's job list, populated once per list load by build_retention_tier_map() and read by
+	 * format_job_for_display() (#414). Empty outside GFS mode -- count mode has no tiers to badge.
+	 *
+	 * @var array<string, string>
+	 */
+	private array $retention_tier_map = [];
+
+	/**
+	 * Job id => full RetentionPreviewBuilder reason string, populated alongside
+	 * $retention_tier_map (#416). Only ever non-empty for the 'protected_baseline' tier, where
+	 * it carries the "(required by <date> differential)" detail the compact badge label omits
+	 * -- surfaced as a tooltip on the History row (see backupridge-dashboard.js).
+	 *
+	 * @var array<string, string>
+	 */
+	private array $retention_reason_map = [];
+
+	/**
 	 * Register wp_ajax hooks for backup list, download, upload, and scan endpoints.
 	 *
 	 * @return void
@@ -44,7 +64,8 @@ class BackupListAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_upload_backup_chunk', [ $this, 'handle_upload_backup_chunk' ] );
 		\add_action( 'wp_ajax_backupridge_upload_backup_finish', [ $this, 'handle_upload_backup_finish' ] );
 		\add_action( 'wp_ajax_backupridge_cancel_upload', [ $this, 'handle_cancel_upload' ] );
-		\add_action( 'wp_ajax_backupridge_scan_unregistered_backups', [ $this, 'handle_scan_unregistered_backups' ] );
+		\add_action( 'wp_ajax_backupridge_preview_local_backups', [ $this, 'handle_preview_local_backups' ] );
+		\add_action( 'wp_ajax_backupridge_register_local_backup', [ $this, 'handle_register_local_backup' ] );
 		\add_action( 'wp_ajax_backupridge_get_restore_points', [ $this, 'handle_get_restore_points' ] );
 	}
 
@@ -308,10 +329,83 @@ class BackupListAjaxHandler extends AjaxHandler {
 		}
 		unset( $job );
 
+		$this->retention_tier_map = $this->build_retention_tier_map();
+
 		$all_jobs = \array_map( [ $this, 'format_job_for_display' ], $all_jobs_result['jobs'] );
 		$all_jobs = $this->apply_filters_with_criteria( $all_jobs, $criteria );
 
 		return $this->apply_sorting_with_params( $all_jobs, $sort_column, $sort_direction );
+	}
+
+	/**
+	 * Build the job_id => tier map used to badge Backup History rows with the GFS tier that
+	 * currently keeps them (#414). Only meaningful under GFS mode -- count mode returns an empty
+	 * map, since "keep last N" has no tiers to badge (matches the History UI, which shows no
+	 * badge at all outside GFS).
+	 *
+	 * Runs the same read-only preview a Settings-page Preview click would run, against the
+	 * currently-saved effective policy (not unsaved form values -- this is for the already-saved
+	 * history, not a what-if).
+	 *
+	 * Also populates $retention_reason_map with the full reason text (#416), used only for the
+	 * 'protected_baseline' tier's "(required by <date> differential)" detail.
+	 *
+	 * @since 1.35.0
+	 *
+	 * @return array<string, string> job_id => 'daily'|'weekly'|'monthly'|'yearly'|'protected_baseline'.
+	 */
+	private function build_retention_tier_map(): array {
+		$policy = SettingsManager::get_effective_retention_policy();
+		if ( 'gfs' !== $policy['mode'] ) {
+			return [];
+		}
+
+		$spec    = SettingsManager::get_effective_retention_spec();
+		$builder = new RetentionPreviewBuilder( $this->task_manager );
+		$runs    = $builder->preview( $spec, \wp_timezone() );
+
+		$map = [];
+		foreach ( $runs as $run ) {
+			$reason = (string) $run['reason'];
+			$tier   = $this->map_retention_reason_to_tier( $reason );
+			if ( null !== $tier ) {
+				$map[ $run['job_id'] ] = $tier;
+				if ( 'protected_baseline' === $tier && 0 === \strpos( $reason, RetentionPreviewBuilder::REASON_PROTECTED_BASELINE_PREFIX ) ) {
+					$this->retention_reason_map[ $run['job_id'] ] = $reason;
+				}
+			}
+		}
+		return $map;
+	}
+
+	/**
+	 * Map a RetentionPreviewBuilder/RetentionPolicy keep reason to a History-table badge tier.
+	 *
+	 * `keep-last` and `no-retention-policy` intentionally map to null (no badge): "kept because
+	 * it's one of the newest N" is not one of the five tiers History badges (#414).
+	 *
+	 * @since 1.35.0
+	 *
+	 * @param string $reason Keep reason, e.g. 'daily 2026-07-10', 'keep-last', 'baseline protected',
+	 *                       'Protected baseline (required by 2026-07-10 differential)'.
+	 * @return string|null 'daily'|'weekly'|'monthly'|'yearly'|'protected_baseline'|null.
+	 */
+	private function map_retention_reason_to_tier( string $reason ): ?string {
+		if ( RetentionPreviewBuilder::REASON_PROTECTED === $reason ) {
+			return 'protected_baseline';
+		}
+		// Transitively-retained baseline (#416): same badge tier as the generic protected
+		// reason, distinguished only in the reason text itself (shown in the Settings preview
+		// table and available as a tooltip on the History badge).
+		if ( 0 === \strpos( $reason, RetentionPreviewBuilder::REASON_PROTECTED_BASELINE_PREFIX ) ) {
+			return 'protected_baseline';
+		}
+		foreach ( [ 'daily', 'weekly', 'monthly', 'yearly' ] as $tier ) {
+			if ( 0 === \strpos( $reason, $tier . ' ' ) ) {
+				return $tier;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -539,6 +633,16 @@ class BackupListAjaxHandler extends AjaxHandler {
 			$pin_stem = $job['backup_name'];
 		}
 		$job['pinned'] = '' !== $pin_stem && \BackupRidge\Core\PinManager::is_stem_pinned( $pin_stem );
+
+		// GFS retention tier badge (#414): null outside GFS mode or for a run kept only via
+		// keep-last/no-policy, which History does not badge (see map_retention_reason_to_tier()).
+		$job_id                  = (string) ( $job['id'] ?? '' );
+		$job['retention_tier']   = ( '' !== $job_id && isset( $this->retention_tier_map[ $job_id ] ) )
+			? $this->retention_tier_map[ $job_id ]
+			: null;
+		$job['retention_reason'] = ( '' !== $job_id && isset( $this->retention_reason_map[ $job_id ] ) )
+			? $this->retention_reason_map[ $job_id ]
+			: null;
 
 		return $job;
 	}
@@ -1432,18 +1536,136 @@ class BackupListAjaxHandler extends AjaxHandler {
 	}
 
 	/**
-	 * Scan local backup folders for unregistered datasets and register them.
+	 * Handle preview_local_backups AJAX request (#464) — read-only scan of the local backup
+	 * folders, classified per dataset, for the "Discover local backups" panel.
 	 *
-	 * Scans both the protected upload folder (`backupridge/uploads`) and the backups folder
-	 * (`backupridge/backups`) to pick up datasets that were manually uploaded or left behind.
+	 * Supersedes the old scan-and-register-everything-in-one-click behavior (#875 replaced that
+	 * with a skip-and-report gate for foreign datasets; this finishes the job by porting the whole
+	 * flow onto the same preview-then-act model the remote orphan panel already uses —
+	 * {@see \BackupRidge\Admin\StorageAjaxHandler::handle_scan_remote_orphans()}). Nothing is
+	 * written here; each returned item carries a `foreign` flag so the UI can offer the right
+	 * per-dataset action, and {@see handle_register_local_backup()} re-derives everything
+	 * server-side rather than trusting what this response carried.
 	 *
-	 * @since 1.16.1
+	 * @since 1.36.0
 	 *
 	 * @return void
 	 */
-	public function handle_scan_unregistered_backups(): void {
+	public function handle_preview_local_backups(): void {
 		\backupridge_verify_ajax_request();
-		$this->send_success( $this->scan_and_register_unregistered_backup_datasets() );
+		$this->send_success( $this->preview_local_backup_datasets() );
+	}
+
+	/**
+	 * Handle register_local_backup AJAX request (#464) — register one previously-previewed local
+	 * dataset as a completed `import` job.
+	 *
+	 * The dataset is re-located by re-scanning the local backup folders and matching on `stem`
+	 * (never on client-supplied archive paths), the same discipline
+	 * {@see \BackupRidge\Admin\StorageAjaxHandler::handle_adopt_remote_backup()} applies to remote
+	 * group keys. A foreign-classified dataset always requires explicit confirmation — mirroring
+	 * {@see \BackupRidge\Admin\StorageAjaxHandler::handle_adopt_foreign_backup()} — since, like the
+	 * remote case, it's always a guess about who it belongs to, never a threshold to cross. Unlike
+	 * remote adopt there is no retention-pool warning to fold in: `type => 'import'` jobs are
+	 * excluded from local retention entirely (see
+	 * {@see \BackupRidge\Core\Scheduler::cleanup_old_backups()}), so registering locally can never
+	 * push a real backup out of the pool.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @return void
+	 */
+	public function handle_register_local_backup(): void {
+		\backupridge_verify_ajax_request();
+
+		$stem = \sanitize_text_field( \wp_unslash( $_POST['stem'] ?? '' ) );
+		if ( '' === $stem ) {
+			$this->send_error( __( 'Missing stem.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$result = $this->register_local_backup_by_stem( $stem, ! empty( $_POST['confirmed'] ) );
+
+		if ( isset( $result['error'] ) ) {
+			$this->send_error( (string) $result['message'], (int) $result['code'] );
+			return;
+		}
+
+		$this->send_success( $result );
+	}
+
+	/**
+	 * Re-locate one previewed local dataset by stem and either register it or answer that
+	 * confirmation is required — the testable body of {@see handle_register_local_backup()}
+	 * (kept private and unit-tested via reflection, matching this class's existing convention for
+	 * {@see preview_local_backup_datasets()}).
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param string $stem      Dataset stem, as returned by {@see preview_local_backup_datasets()}.
+	 * @param bool   $confirmed Whether the caller has already confirmed a foreign-dataset warning.
+	 * @return array<string, mixed> On success: `job_id` + `message`. Foreign, unconfirmed:
+	 *                              `requires_confirmation` + `message`. On failure: `error` => true,
+	 *                              `message`, `code`.
+	 */
+	private function register_local_backup_by_stem( string $stem, bool $confirmed ): array {
+		$dirs = $this->resolve_scan_dirs();
+		if ( empty( $dirs ) ) {
+			return [
+				'error'   => true,
+				'message' => __( 'Backup directory not configured.', 'backupridge' ),
+				'code'    => 404,
+			];
+		}
+
+		$service = new \BackupRidge\Restore\BackupDiscoveryService();
+		$dataset = null;
+		foreach ( $service->scan_dirs( $dirs ) as $candidate ) {
+			$archive_paths = $candidate['archives'];
+			if ( is_array( $archive_paths ) && $service->derive_import_backup_stem( $archive_paths ) === $stem ) {
+				$dataset = $candidate;
+				break;
+			}
+		}
+
+		if ( null === $dataset ) {
+			return [
+				'error'   => true,
+				'message' => __( 'This backup is no longer on disk — it may already have been added, or removed.', 'backupridge' ),
+				'code'    => 409,
+			];
+		}
+
+		$existing = $this->get_all_jobs_for_scan();
+		if ( $service->is_dataset_registered( $dataset['archives'], $existing ) ) {
+			return [
+				'error'   => true,
+				'message' => __( 'This backup is already in Backup History.', 'backupridge' ),
+				'code'    => 409,
+			];
+		}
+
+		$current_site_url = \function_exists( 'home_url' ) ? \home_url() : '';
+		if ( $service->is_foreign_dataset( $dataset, $current_site_url ) && ! $confirmed ) {
+			return [
+				'requires_confirmation' => true,
+				'message'               => __( 'This archive\'s name does not match this site\'s backups — it may belong to a different site, or this site used different filename settings when it was created. Only continue if you recognize this as your own backup.', 'backupridge' ),
+			];
+		}
+
+		$job_id = $service->register_dataset( $this->task_manager, $dataset );
+		if ( '' === $job_id ) {
+			return [
+				'error'   => true,
+				'message' => __( 'Could not add this backup to Backup History.', 'backupridge' ),
+				'code'    => 500,
+			];
+		}
+
+		return [
+			'job_id'  => $job_id,
+			'message' => __( 'Backup added to Backup History.', 'backupridge' ),
+		];
 	}
 
 	/**
@@ -1475,19 +1697,23 @@ class BackupListAjaxHandler extends AjaxHandler {
 	}
 
 	/**
-	 * Scan both uploads/ and backups/ for datasets and register missing ones.
+	 * Scan both uploads/ and backups/ for datasets and build a read-only preview (#464): each
+	 * unregistered dataset's stem (the key {@see handle_register_local_backup()} re-locates it
+	 * by), display name, archive mtime, part count, total size, and whether its embedded manifest
+	 * points at another site.
 	 *
-	 * @since 1.16.1
+	 * @since 1.36.0 Replaces the old scan_and_register_unregistered_backup_datasets(), which wrote
+	 *               immediately instead of previewing.
 	 *
-	 * @return array<string, mixed> Scan summary.
+	 * @return array<string, mixed> Preview summary.
 	 */
-	private function scan_and_register_unregistered_backup_datasets(): array {
+	private function preview_local_backup_datasets(): array {
 		$dirs = $this->resolve_scan_dirs();
 		if ( empty( $dirs ) ) {
 			return [
-				'registered' => 0,
-				'skipped'    => 0,
-				'message'    => __( 'Backup directory not configured.', 'backupridge' ),
+				'items'   => [],
+				'skipped' => 0,
+				'message' => __( 'Backup directory not configured.', 'backupridge' ),
 			];
 		}
 
@@ -1495,17 +1721,17 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$datasets = $service->scan_dirs( $dirs );
 		if ( empty( $datasets ) ) {
 			return [
-				'registered' => 0,
-				'skipped'    => 0,
-				'message'    => __( 'No backup datasets found.', 'backupridge' ),
+				'items'   => [],
+				'skipped' => 0,
+				'message' => __( 'No backup datasets found.', 'backupridge' ),
 			];
 		}
 
-		$existing = $this->get_all_jobs_for_scan();
+		$existing         = $this->get_all_jobs_for_scan();
+		$current_site_url = \function_exists( 'home_url' ) ? \home_url() : '';
 
-		$registered = 0;
-		$skipped    = 0;
-		$created    = [];
+		$items   = [];
+		$skipped = 0;
 
 		foreach ( $datasets as $dataset ) {
 			$archive_paths = $dataset['archives'];
@@ -1518,18 +1744,48 @@ class BackupListAjaxHandler extends AjaxHandler {
 				continue;
 			}
 
-			$created_job_id = $service->register_dataset( $this->task_manager, $dataset );
-			if ( '' !== $created_job_id ) {
-				$created[] = $created_job_id;
-				++$registered;
+			$stem = $service->derive_import_backup_stem( $archive_paths );
+			if ( '' === $stem ) {
+				continue;
 			}
+
+			$items[] = [
+				'stem'         => $stem,
+				'display_name' => (string) $dataset['display_name'],
+				'modified'     => $service->derive_import_created_at( $archive_paths ),
+				'part_count'   => count( $archive_paths ),
+				'total_size'   => $this->calculate_dataset_total_size( $archive_paths ),
+				'foreign'      => $service->is_foreign_dataset( $dataset, $current_site_url ),
+			];
 		}
 
 		return [
-			'registered'   => $registered,
-			'skipped'      => $skipped,
-			'created_jobs' => $created,
+			'items'   => $items,
+			'skipped' => $skipped,
 		];
+	}
+
+	/**
+	 * Sum the on-disk size of a dataset's archive parts, for the Discover preview's size column
+	 * (#464). Best-effort: an unreadable part contributes 0 rather than failing the whole preview.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<int, string> $archive_paths Dataset archive paths.
+	 * @return int Total size in bytes.
+	 */
+	private function calculate_dataset_total_size( array $archive_paths ): int {
+		$total = 0;
+		foreach ( $archive_paths as $path ) {
+			if ( ! is_string( $path ) || '' === $path || ! is_readable( $path ) ) {
+				continue;
+			}
+			$size = @filesize( $path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort; unreadable files contribute 0.
+			if ( false !== $size ) {
+				$total += $size;
+			}
+		}
+		return $total;
 	}
 
 	/**

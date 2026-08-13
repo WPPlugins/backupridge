@@ -72,8 +72,17 @@ class SettingsDriftAdvisor {
 	 */
 	public static function on_backup_finalized( array $job ): void {
 		$settings = ( new SettingsManager() )->get_all();
-		$drift    = HostCapabilityDetector::detect_io_constrained_drift( $settings )
-			+ self::archive_max_size_drift_from_job( $job, $settings );
+
+		// Job-specific evidence (a concrete "this happened this run") takes priority
+		// over the general recommendation below when both would name
+		// archive_max_size_mb: only compute -- and let its HostPerformanceProfile
+		// persistence run -- the general recommendation when the job-specific check
+		// found nothing, so the two can never race to persist different values for
+		// the same knob (#739).
+		$archive_max_size_drift = self::archive_max_size_drift_from_job( $job, $settings );
+		$drift                  = HostCapabilityDetector::detect_io_constrained_drift( $settings )
+			+ $archive_max_size_drift
+			+ ( empty( $archive_max_size_drift ) ? self::archive_max_size_recommendation( $settings ) : [] );
 
 		if ( empty( $drift ) ) {
 			// Nothing looser than the evidence supports right now -- clear any stored
@@ -97,21 +106,31 @@ class SettingsDriftAdvisor {
 
 	/**
 	 * Diff the just-finalized job's own effective_limits.archive_max_size_mb against
-	 * the saved setting (#668).
+	 * the saved setting (#668), i.e. surface it as a *serious-issue* override notice:
+	 * the safety cap (#518) actually narrowed a real job below the configured size
+	 * because a close at that size did not fit the slice budget.
 	 *
 	 * Deliberately separate from detect_io_constrained_drift(): that method compares
 	 * the saved settings against the io_constrained *preset baseline*, and explicitly
 	 * excludes archive_max_size_mb because a preset baseline has no evidence-only safe
 	 * direction for it (see HostCapabilityDetector::apply_io_constrained_floor()'s
-	 * docblock) -- the runtime cap (ArchiveOperationEstimator::compute_max_part_bytes(),
-	 * #664) was left to tighten it instead. This closes that gap with a more precise
-	 * signal: not a preset guess, but the actual value this specific job's measured
-	 * close throughput supported, already recorded in its manifest.
+	 * docblock). This closes that gap with a more precise signal: not a preset guess,
+	 * but the actual value this specific job's measured close throughput supported,
+	 * already recorded in its manifest.
+	 *
+	 * Also deliberately separate from archive_max_size_recommendation() below (#739):
+	 * that method surfaces a throughput-derived *recommendation* independent of
+	 * whether any job actually ran narrower -- this one only fires when the
+	 * configured size genuinely caused a problem this run (the sanctioned
+	 * "serious issue" auto-shrink, #739's policy). PART_SIZE_MEASURED_BOUND_REASONS
+	 * is 'safety_cap' only since #739 removed the throughput objective from the
+	 * binding path -- a job's own effective_limits can no longer disagree with its
+	 * configured size for any other reason.
 	 *
 	 * Persists the value to HostPerformanceProfile so
 	 * HostCapabilityDetector::suggest_settings() -- and therefore "Apply recommended
 	 * settings" -- can offer it without needing a fresh probe to rediscover it. Never
-	 * writes to backupridge_settings itself (#664/#668's auto-apply policy: part count
+	 * writes to backupridge_settings itself (#668's auto-apply policy: part count
 	 * changes the shape of the artifact, so persisting the setting stays the user's
 	 * call even while the job ran at the better effective value).
 	 *
@@ -146,6 +165,64 @@ class SettingsDriftAdvisor {
 			'archive_max_size_mb' => [
 				'current'   => $saved,
 				'suggested' => $effective,
+			],
+		];
+	}
+
+	/**
+	 * Surface a part-size *recommendation* sourced directly from
+	 * ArchiveOperationEstimator's throughput derivation, independent of whether
+	 * this (or any) job's own configured size was ever actually narrowed (#739).
+	 *
+	 * Distinct from archive_max_size_drift_from_job() above: that method only fires
+	 * when the safety cap genuinely forced this job below its configured size (a
+	 * problem that happened). This one fires whenever measured evidence indicates a
+	 * *materially* better size exists -- smaller on a slow host, or larger on a
+	 * fast host once real per-part overhead is measured (the #689 P* case) -- even
+	 * on a job that completed at its configured size without incident. Delivered
+	 * through the same advisory pipeline and never auto-applied (#668's rule);
+	 * ArchiveOperationEstimator::recommended_part_size_bytes() already applies the
+	 * #714 materiality gate so an imperceptible saving is not surfaced as "drift".
+	 *
+	 * When both this and archive_max_size_drift_from_job() would fire for the same
+	 * job, the caller's array union keeps the job-specific evidence (a concrete
+	 * "this happened") over the general recommendation.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $settings SettingsManager::get_all() shape.
+	 * @return array<string, array{current: mixed, suggested: mixed}> Zero or one entry keyed 'archive_max_size_mb'.
+	 */
+	private static function archive_max_size_recommendation( array $settings ): array {
+		$configured_mb = (int) ( $settings['archive_max_size_mb'] ?? 0 );
+		if ( $configured_mb <= 0 ) {
+			return [];
+		}
+
+		$recommended_bytes = ArchiveOperationEstimator::recommended_part_size_bytes( $configured_mb * 1024 * 1024 );
+		if ( null === $recommended_bytes ) {
+			return [];
+		}
+
+		$recommended_mb = (int) round( $recommended_bytes / ( 1024 * 1024 ) );
+		if ( $recommended_mb === $configured_mb || $recommended_mb <= 0 ) {
+			return [];
+		}
+
+		if ( $recommended_mb < $configured_mb ) {
+			// HostCapabilityDetector::suggest_settings() only ever narrows
+			// archive_max_size_mb via min() against this persisted value (#664) --
+			// persisting a *larger* recommendation here would be silently discarded
+			// there, so only the narrowing direction is worth recording for
+			// "Apply recommended settings" to pick up. The widening direction still
+			// reaches the operator through the advisory message text below.
+			HostPerformanceProfile::record_effective_archive_max_size_mb( $recommended_mb );
+		}
+
+		return [
+			'archive_max_size_mb' => [
+				'current'   => $configured_mb,
+				'suggested' => $recommended_mb,
 			],
 		];
 	}

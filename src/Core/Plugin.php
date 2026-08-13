@@ -224,6 +224,11 @@ class Plugin {
 		// it does not depend on create_scheduler() (below) having already run.
 		\BackupRidge\Core\PreUpdateAutoUpdateGuard::register_hooks();
 
+		// Captures the most recent retention-pass error for the admin notice (#424).
+		// Registered unconditionally for the same reason as the guards above: retention runs
+		// from WP-Cron, not just wp-admin requests.
+		\BackupRidge\Storage\RetentionErrorNotifier::register_hooks();
+
 		if ( is_admin() ) {
 			$admin_page = new \BackupRidge\Admin\AdminPage();
 			$admin_page->register_menu();
@@ -399,6 +404,11 @@ class Plugin {
 
 		\BackupRidge\Reporting\SimpleWebhookNotifier::register();
 
+		// Founding-offer remote flag checker (#364): background-refreshed, short-TTL cache
+		// feeding backupridge_founding_offer_active() so CTA routing can flip across the
+		// both ship this — the /get-pro CTA it feeds appears in both builds.
+		\BackupRidge\Core\FoundingOfferFlagChecker::register();
+
 		// Backup health advisor (#522): admin notice + email for the ETA/degradation warning.
 		\BackupRidge\Progress\HealthAdvisoryNotifier::register();
 
@@ -430,6 +440,9 @@ class Plugin {
 		// WP-CLI commands (backupridge run, schedules list, run-due) when system_cron feature enabled.
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {
 			add_action( 'cli_init', [ \BackupRidge\Core\WpCliBackupCommand::class, 'register' ] );
+			// Remote orphan scan/delete (#463) -- scriptable equivalent of the Dashboard's
+			// "Remote orphans" screen, for agencies driving many sites without an admin UI.
+			add_action( 'cli_init', [ \BackupRidge\Core\WpCliRemoteOrphanCommand::class, 'register' ] );
 			// Benchmark harness for the extreme-site fixture (plugin#524 / docker-dev#80,
 			// epic #516). Testing/tooling only; harmless to ship (WP-CLI-only, no admin UI).
 			add_action( 'cli_init', [ \BackupRidge\Core\WpCliBenchmarkCommand::class, 'register' ] );

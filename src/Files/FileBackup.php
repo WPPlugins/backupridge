@@ -389,17 +389,19 @@ class FileBackup {
 				? null
 				: ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 );
 			$this->status->set_part_size_at_floor(
-				null !== $part_size_bound_by
-					&& in_array( $part_size_bound_by, [ 'safety_cap', 'throughput_objective_floor' ], true )
+				'safety_cap' === $part_size_bound_by
 					&& ArchiveOperationEstimator::is_part_size_at_floor( $max_size_bytes )
 			);
 
-			// Disclose the throughput objective's inputs whenever a measured per-part
-			// overhead is in play (#689), the same principle as #668's job-start
-			// disclosure: the operator can see *why* the effective part size differs
-			// from the configured one, from the measured quantities themselves.
-			$part_overhead = ArchiveOperationEstimator::get_part_fixed_overhead_seconds();
-			if ( ! $this->part_size_pinned && $part_overhead > 0.0 ) {
+			// Disclose the derived part-size recommendation whenever one is available
+			// (#739): unlike the pre-#739 objective, this can never change what
+			// $max_size_bytes actually is -- it is a settings-dashboard-style
+			// recommendation surfaced in the job log too, the same principle as
+			// #668's job-start disclosure, so the operator can see it without
+			// waiting for a finalized job's advisory notice.
+			$part_overhead     = ArchiveOperationEstimator::get_part_fixed_overhead_seconds();
+			$recommended_bytes = ArchiveOperationEstimator::recommended_part_size_bytes( $max_size_mb * 1024 * 1024 );
+			if ( ! $this->part_size_pinned && null !== $recommended_bytes ) {
 				$this->status->log_if_changed(
 					$job_id,
 					'info',
@@ -418,7 +420,7 @@ class FileBackup {
 					'info',
 					sprintf(
 						/* translators: 1: effective max part size, 2: configured max part size, 3: measured close throughput in seconds per MB */
-						__( 'Part size capped to %1$s this slice (configured max %2$s) -- measured close throughput %3$.2f s/MB.', 'backupridge' ),
+						__( 'Part size capped to %1$s this slice (configured max %2$s) -- a single close at the configured size would not fit this slice\'s time budget, measured close throughput %3$.2f s/MB.', 'backupridge' ),
 						size_format( $max_size_bytes, 2 ),
 						size_format( $max_size_mb * 1024 * 1024, 2 ),
 						ArchiveOperationEstimator::get_close_seconds_per_mb()
@@ -577,8 +579,8 @@ class FileBackup {
 		// in manifest files avoids re-scanning on every resumption. V2 stores an index
 		// plus per-component files so we only deserialize the current component's list
 		// (e.g. 27K entries instead of 193K).
-		$manifest_path       = $this->get_manifest_path( $job );
-		$manifest_dir        = $this->get_manifest_dir( $job );
+		$manifest_path    = $this->get_manifest_path( $job );
+		$manifest_dir     = $this->get_manifest_dir( $job );
 		$component_index  = [];
 		$total_file_count = 0;
 
@@ -721,7 +723,7 @@ class FileBackup {
 				'file_count' => count( $files ),
 				'total_size' => array_sum( array_column( $files, 'size' ) ),
 			];
-			$total_file_count += count( $files );
+			$total_file_count             += count( $files );
 
 			// Checkpoint this component's scan result immediately, rather than waiting for
 			// should_resume() (a graceful hand-off) or the end of the whole scan loop: a
@@ -865,6 +867,13 @@ class FileBackup {
 			$current_offset = (int) ( $checkpoints[ $offset_cp_key ] ?? 0 );
 			$batch_count    = count( $batches );
 
+			// This component has not processed any batches yet -- either the job's first
+			// slice, or a later slice reaching it for the first time. Either way, drop any
+			// stale identity manifest content before this slice starts appending (#885).
+			if ( 0 === $current_batch && 0 === $current_offset ) {
+				$this->reset_identity_manifest( $job, $component );
+			}
+
 			$flush_threshold       = $this->calculate_flush_threshold( $handler, $max_size_bytes );
 			$total_unflushed_bytes = 0;
 
@@ -935,6 +944,13 @@ class FileBackup {
 					return []; // Resuming: next segment runs in a new process with fresh memory.
 				}
 
+				// Buffered here (not written to disk per file) and flushed once below, at
+				// the same per-batch cadence as $written -- one append per processed batch
+				// instead of one per file (#885).
+				$batch_written_paths = [];
+				$on_entry_written    = static function ( string $rel_path ) use ( &$batch_written_paths ): void {
+					$batch_written_paths[] = $rel_path;
+				};
 				list( $processed, $stopped_early, $batch_unflushed, $aborted, $written, $skipped ) = $this->process_batch(
 					$batches[ $i ],
 					$start_offset,
@@ -948,16 +964,18 @@ class FileBackup {
 					$abort_check,
 					$persist_mid_batch,
 					$close_seconds_per_mb,
-					$max_size_bytes
+					$max_size_bytes,
+					$on_entry_written
 				);
-				$files_added_total                     += $written;
-				$checkpoints['files_added_total']       = $files_added_total;
-				$files_skipped_total                   += $skipped;
-				$checkpoints['files_skipped_total']     = $files_skipped_total;
-				$component_skipped                     += $skipped;
-				$checkpoints[ $component_skipped_key ]  = $component_skipped;
-				$cumulative_processed                  += $processed;
-				$made_progress                          = true;
+				$this->append_identity_manifest_entries( $job, $component, $batch_written_paths );
+				$files_added_total                    += $written;
+				$checkpoints['files_added_total']      = $files_added_total;
+				$files_skipped_total                  += $skipped;
+				$checkpoints['files_skipped_total']    = $files_skipped_total;
+				$component_skipped                    += $skipped;
+				$checkpoints[ $component_skipped_key ] = $component_skipped;
+				$cumulative_processed                 += $processed;
+				$made_progress                         = true;
 				// Adds that replaced an existing entry are inside $written; record them
 				// alongside it so verification can subtract them again (#735).
 				$this->sync_replaced_entry_checkpoints( $checkpoints );
@@ -1346,6 +1364,23 @@ class FileBackup {
 					}
 				}
 			}
+
+			// a plain path list, read straight off the on-disk identity manifest already
+			// built incrementally during archiving above, one component's text at a time,
+			// so embedding never requires materializing every component's path list into
+			// one PHP array. Below, this same on-disk content is what identity
+			// verification compares against; embedding it also carries it inside the
+			// archive itself, for a restore-time preflight to use later.
+			$identity_entry_names = [];
+			foreach ( array_keys( $component_index ) as $identity_component ) {
+				$identity_content = $this->read_identity_manifest_raw( $job, $identity_component );
+				if ( '' === $identity_content ) {
+					continue;
+				}
+				$identity_entry_name = 'backupridge-entries/' . $identity_component . '.txt';
+				$handler->add_string( $identity_content, $identity_entry_name, true );
+				$identity_entry_names[] = $identity_entry_name;
+			}
 			// Refresh the lock + PHP time limit immediately before the long close() so a
 			// slow finalize is less likely to look stale to the watchdog (#278).
 			$this->resumption->record_activity();
@@ -1422,7 +1457,14 @@ class FileBackup {
 			// this point on reports the file phase as done rather than in progress (#740).
 			$this->status->preserve_file_phase_session_totals();
 
-			$this->verify_archive_entry_count( $job_id, $handler, $paths, $files_added_total, $embedded_files, $db_entries_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $files_skipped_total );
+			$this->verify_archive_entry_count( $job_id, $handler, $archive_path, $paths, $files_added_total, $embedded_files, $db_entries_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $files_skipped_total, $job, array_keys( $component_index ), $identity_entry_names );
+
+			// The identity manifests fed into the embed step and verification above are
+			// no longer needed on disk once a successful run has used them, mirroring the
+			// scan manifest cleanup above (#885).
+			foreach ( array_keys( $component_index ) as $identity_component ) {
+				$this->delete_identity_manifest( $job, $identity_component );
+			}
 
 			// Record the finalized archive so a redundant resumption (e.g. a watchdog-
 			// spawned duplicate worker) returns these paths via the early-out instead of
@@ -1451,7 +1493,9 @@ class FileBackup {
 	 *
 	 * @param string                  $job_id             Job ID (for logging).
 	 * @param ArchiveHandlerInterface $handler            Archive handler used to write the archive.
-	 * @param string[]                $paths              Final archive part paths.
+	 * @param string                  $archive_path       Part 1's final path (base name parts are derived from).
+	 * @param string[]                $paths              Final archive part paths, as derived by the handler
+	 *                                                     and the rename-to-final-name step.
 	 * @param int                     $files_added_total  Files (incl. database) tracked as added.
 	 * @param mixed                   $embedded_files      Extra self-describing files embedded via the
 	 *                                                     backupridge_archive_embedded_files filter.
@@ -1463,19 +1507,51 @@ class FileBackup {
 	 * @param int                     $files_skipped       Files skipped across the whole job (vanished or
 	 *                                                     unreadable between scan and archive), for the
 	 *                                                     failure message (#736).
+	 * @param array<string, mixed>    $job                 Job configuration array, for reading each
+	 *                                                     component's on-disk identity manifest (#885).
+	 * @param string[]                $components          Component names processed this job, for the
+	 *                                                     identity check (#885).
+	 * @param string[]                $identity_entry_names Archive entry names the identity manifests
+	 *                                                     themselves were embedded under, excluded from the
+	 *                                                     identity comparison as metadata rather than content (#885).
 	 * @return void
 	 * @throws \RuntimeException When the archive contains fewer entries than were tracked as added,
-	 *                          by more than re-archiving after an interrupted hand-off can explain.
+	 *                          by more than re-archiving after an interrupted hand-off can explain,
+	 *                          when the part paths themselves cannot be trusted (#730), or when a
+	 *                          specific tracked file is not present in the archive by name (#885).
 	 */
-	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0, int $rearchive_allowance = 0, int $files_skipped = 0 ): void {
+	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, string $archive_path, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0, int $rearchive_allowance = 0, int $files_skipped = 0, array $job = [], array $components = [], array $identity_entry_names = [] ): void {
 		if ( empty( $paths ) ) {
 			// Nothing to verify against; a real handler with files_added_total > 0 always
 			// yields at least one part path here (guaranteed by the empty-archive guard above).
 			return;
 		}
 
+		// Verify the part paths themselves before trusting them to count entries (#730):
+		// counting entries at paths the writer merely believes it wrote can only confirm
+		// the writer's own bookkeeping, not what is actually on disk.
+		$discovered_paths = $this->discover_part_paths_from_disk( $archive_path );
+		$this->verify_part_path_integrity( $job_id, $paths, $discovered_paths );
+		$paths = $discovered_paths;
+
+		// Identity-based check (#885): compares each component's on-disk identity
+		// manifest against the entry names actually present, so N duplicate entries
+		// can no longer mask N missing ones behind a total that still balances below.
+		// Deliberately runs, and can throw, before the count-only comparison: a
+		// specific missing file is the more actionable failure to report.
+		$known_metadata_names   = $identity_entry_names;
+		$known_metadata_names[] = 'backupridge-manifest.json';
+		if ( is_array( $embedded_files ) ) {
+			foreach ( array_keys( $embedded_files ) as $embed_name ) {
+				if ( is_string( $embed_name ) ) {
+					$known_metadata_names[] = $embed_name;
+				}
+			}
+		}
+		$this->verify_archive_entry_identity( $job_id, $handler, $paths, $job, $components, $known_metadata_names );
+
 		// +1 for backupridge-manifest.json, always embedded above.
-		$metadata_entries = 1;
+		$metadata_entries = 1 + count( $identity_entry_names );
 		if ( is_array( $embedded_files ) ) {
 			$metadata_entries += count( $embedded_files );
 		}
@@ -1600,6 +1676,225 @@ class FileBackup {
 	}
 
 	/**
+	 * Compare each component's on-disk identity manifest against the entry names
+	 * actually present in the finished archive, by name rather than by count (#885).
+	 *
+	 * The count-based check above can only compare totals: a file duplicated
+	 * N times and a different file missing N times net to zero there and pass as a
+	 * clean match. This walks the expected set one component's manifest at a time
+	 * (never holding more than one component's path list in memory, matching the
+	 * scan manifest's per-component-file-on-disk discipline) against a single
+	 * name -> count map built from every part's actual entries, so a duplicate
+	 * masking a loss is caught even when the totals agree.
+	 *
+	 * Skips identity verification entirely, the same as the count-based check above,
+	 * when this host cannot enumerate entry names for a part -- an inconclusive read
+	 * must never manufacture a false failure.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param string                  $job_id               Job ID, for logging.
+	 * @param ArchiveHandlerInterface $handler              Archive handler used to write the archive.
+	 * @param string[]                $paths                Disk-discovered part paths.
+	 * @param array<string, mixed>    $job                  Job configuration array.
+	 * @param string[]                $components           Component names processed this job.
+	 * @param string[]                $known_metadata_names Archive entry names that are metadata, not
+	 *                                                       tracked content, and so excluded from the comparison.
+	 * @return void
+	 * @throws \RuntimeException When a file tracked as archived is not present in the
+	 *                          finished archive by name.
+	 */
+	private function verify_archive_entry_identity( string $job_id, ArchiveHandlerInterface $handler, array $paths, array $job, array $components, array $known_metadata_names ): void {
+		if ( empty( $components ) ) {
+			return;
+		}
+
+		$actual_counts = [];
+		foreach ( $paths as $part_path ) {
+			$names = $handler->list_entry_names( $part_path );
+			if ( null === $names ) {
+				// Could not enumerate this part's entries on this host (no ZipArchive/PclZip
+				// available for reading, or the part is unreadable) -- skip identity
+				// verification entirely, the same bail-out as count_entries()'s -1.
+				return;
+			}
+			foreach ( $names as $name ) {
+				$actual_counts[ $name ] = ( $actual_counts[ $name ] ?? 0 ) + 1;
+			}
+		}
+		foreach ( $known_metadata_names as $metadata_name ) {
+			unset( $actual_counts[ $metadata_name ] );
+		}
+		// Database chunks (embed_database_chunk()'s fixed 'database/{name}.sql.partNNN'
+		// convention) are added outside process_batch() entirely, so no identity manifest
+		// ever tracks them; without this they would misreport as "unexpected" on every
+		// backup that combines the database with file components -- the common case.
+		foreach ( array_keys( $actual_counts ) as $actual_name ) {
+			if ( str_starts_with( $actual_name, 'database/' ) ) {
+				unset( $actual_counts[ $actual_name ] );
+			}
+		}
+
+		$sample_cap     = 20;
+		$missing_total  = 0;
+		$missing_sample = [];
+		foreach ( $components as $component ) {
+			foreach ( $this->read_identity_manifest_entries( $job, $component ) as $expected_name ) {
+				if ( ( $actual_counts[ $expected_name ] ?? 0 ) > 0 ) {
+					--$actual_counts[ $expected_name ];
+					continue;
+				}
+				++$missing_total;
+				if ( count( $missing_sample ) < $sample_cap ) {
+					$missing_sample[] = $expected_name;
+				}
+			}
+		}
+
+		if ( $missing_total > 0 ) {
+			$message = sprintf(
+				/* translators: 1: number of missing files, 2: sample of missing entry names */
+				__( 'Archive verification failed: %1$d file(s) tracked as archived are not present in the finished archive by name (examples: %2$s). The overall entry count can still balance when a different file was duplicated in its place -- this check compares names, not just totals, specifically to catch that. Failing this backup instead of reporting a false success.', 'backupridge' ),
+				$missing_total,
+				implode( ', ', $missing_sample )
+			);
+			$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+			throw new \RuntimeException( $message );
+		}
+
+		// Whatever is left over, after every expected occurrence claimed one match, is
+		// either a genuine duplicate of an expected file (harmless -- last write wins on
+		// restore) or an entirely unrecognised name; both are reported by name here, not
+		// failed, matching the tolerant surplus handling in verify_archive_entry_count().
+		$duplicate_total  = 0;
+		$duplicate_sample = [];
+		foreach ( $actual_counts as $name => $count ) {
+			if ( $count <= 0 ) {
+				continue;
+			}
+			$duplicate_total += $count;
+			if ( count( $duplicate_sample ) < $sample_cap ) {
+				$duplicate_sample[] = $name;
+			}
+		}
+		if ( $duplicate_total > 0 ) {
+			$this->status->log(
+				$job_id,
+				LogManager::LEVEL_WARNING,
+				sprintf(
+					/* translators: 1: number of surplus entries, 2: sample of duplicated/unexpected entry names */
+					__( 'Archive verification: %1$d archive entry name(s) appear more times than expected, or were not tracked as added (examples: %2$s). Every tracked file was found by name; restore is not expected to be affected (duplicate ZIP entries extract to the same path).', 'backupridge' ),
+					$duplicate_total,
+					implode( ', ', $duplicate_sample )
+				)
+			);
+			return;
+		}
+
+		$this->status->log( $job_id, LogManager::LEVEL_INFO, __( 'Archive verification: every tracked file was confirmed present in the archive by name.', 'backupridge' ) );
+	}
+
+	/**
+	 * Discover an archive's part paths from disk, independent of the writing handler (#730).
+	 *
+	 * Calling get_all_part_paths() replays the same handler that wrote the archive: if
+	 * that handler's own part-path derivation is broken, the writer and a verifier built on
+	 * top of it agree on the wrong answer. #727 was exactly this shape -- every part
+	 * number resolved to the same path, file_exists() passed on every call, and the
+	 * bug was invisible to any check built from that method. Part paths follow one
+	 * fixed, handler-independent convention (enforced by the rename step above): part 1
+	 * is the archive's base path, and part N (N >= 2) is "{stem}.part{N}.{ext}" beside
+	 * it. Globbing for that pattern answers "what is actually on disk" without asking
+	 * the writer anything.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param string $archive_path Part 1's final path.
+	 * @return string[] Discovered part paths, ordered by part number ascending.
+	 */
+	private function discover_part_paths_from_disk( string $archive_path ): array {
+		$discovered = [];
+		if ( file_exists( $archive_path ) ) {
+			$discovered[1] = $archive_path;
+		}
+
+		$archive_dir  = dirname( $archive_path );
+		$archive_stem = pathinfo( $archive_path, PATHINFO_FILENAME );
+		$archive_ext  = pathinfo( $archive_path, PATHINFO_EXTENSION );
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_read_glob -- Local backup-directory scan, not a remote path.
+		$matches = glob( $archive_dir . '/' . $archive_stem . '.part*.' . $archive_ext );
+		if ( is_array( $matches ) ) {
+			$suffix_pattern = '/\.part(\d+)\.' . preg_quote( $archive_ext, '/' ) . '$/';
+			foreach ( $matches as $match ) {
+				if ( preg_match( $suffix_pattern, $match, $part_match ) ) {
+					$part_number = (int) $part_match[1];
+					if ( $part_number >= 2 ) {
+						$discovered[ $part_number ] = $match;
+					}
+				}
+			}
+		}
+
+		ksort( $discovered, SORT_NUMERIC );
+		return array_values( $discovered );
+	}
+
+	/**
+	 * Assert that an archive's part paths can be trusted before they are used to count
+	 * entries (#730).
+	 *
+	 * Two independent guards:
+	 * - Distinctness: if the writer's own path list contains the same path more than
+	 *   once, part numbers have collapsed onto each other -- #727's shape, where a
+	 *   multi-part archive silently lost every part but one while every add appeared to
+	 *   succeed. One duplicate is enough to prove the archive is not what it claims.
+	 * - Agreement with disk: the writer's list and an independent glob of the plugin's
+	 *   own naming convention (discover_part_paths_from_disk()) must describe the same
+	 *   set of files. A verifier that only re-reads the writer's own list can confirm
+	 *   the writer's bookkeeping but not catch the writer being wrong about it.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param string   $job_id            Job ID (for logging).
+	 * @param string[] $writer_paths      Final part paths as derived by the handler and rename step.
+	 * @param string[] $discovered_paths  Final part paths discovered independently via disk glob.
+	 * @return void
+	 * @throws \RuntimeException When the writer's paths are not distinct, or disagree with disk.
+	 */
+	private function verify_part_path_integrity( string $job_id, array $writer_paths, array $discovered_paths ): void {
+		$distinct_paths = array_unique( $writer_paths );
+		if ( count( $distinct_paths ) !== count( $writer_paths ) ) {
+			$message = sprintf(
+				/* translators: 1: number of part paths reported, 2: number of distinct paths among them */
+				__( 'Archive verification failed: the archive writer reported %1$d part path(s) but only %2$d distinct path(s) among them -- multiple part numbers resolved to the same file. This is the shape of a known data-loss bug (#727): entries from the collapsed parts are missing even though every write appeared to succeed. Failing this backup instead of reporting a false success.', 'backupridge' ),
+				count( $writer_paths ),
+				count( $distinct_paths )
+			);
+			$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+			throw new \RuntimeException( $message );
+		}
+
+		$writer_sorted     = $writer_paths;
+		$discovered_sorted = $discovered_paths;
+		sort( $writer_sorted );
+		sort( $discovered_sorted );
+		if ( $writer_sorted !== $discovered_sorted ) {
+			$message = sprintf(
+				/* translators: 1: number of parts the writer reported, 2: number of parts found on disk */
+				__( 'Archive verification failed: the archive writer reports %1$d part(s), but %2$d part(s) matching this job\'s naming pattern were found on disk. Verifying against what was actually written, independently of the writer\'s own path derivation, instead of trusting it (#730).', 'backupridge' ),
+				count( $writer_paths ),
+				count( $discovered_paths )
+			);
+			$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+			throw new \RuntimeException( $message );
+		}
+	}
+
+	/**
 	 * Describe what an archive's entry count is made of, for the verification log line.
 	 *
 	 * An archive holds more entries than the job has source files: the chunked database
@@ -1708,8 +2003,11 @@ class FileBackup {
 	}
 
 	/**
-	 * Build the part-size objective disclosure line logged at job start whenever a
-	 * measured per-part overhead is in play (#689).
+	 * Build the part-size objective disclosure line logged at job start whenever
+	 * ArchiveOperationEstimator::recommended_part_size_bytes() has something to
+	 * recommend (#689, re-gated by #739 on the recommendation itself rather than on
+	 * a measured per-part overhead alone -- #739's motivating field case is exactly
+	 * the interim-floor scenario where $part_overhead is still 0.0).
 	 *
 	 * Distinguishes a genuinely derived optimum from the MIN_PART_CAP_BYTES floor
 	 * (#715): printing the floor constant as "derived optimal part size" is
@@ -1719,13 +2017,13 @@ class FileBackup {
 	 * is null only when the formula never ran at all).
 	 *
 	 * Also formats the per-part upload overhead with adaptive precision instead of
-	 * a fixed one decimal place: this line only fires when that value is > 0.0
-	 * (the caller's gate), but a small real overhead (e.g. ~0.02 s) rounded to one
-	 * decimal prints as "0.0 s", making the gate look self-contradictory (#715).
+	 * a fixed one decimal place: a small real overhead (e.g. ~0.02 s) rounded to
+	 * one decimal prints as "0.0 s", indistinguishable from the genuinely
+	 * unmeasured (0.0) case (#715).
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param float $part_overhead Measured per-part upload overhead in seconds; must be > 0.0.
+	 * @param float $part_overhead Measured per-part upload overhead in seconds; 0.0 when unmeasured.
 	 * @return string Log message.
 	 */
 	private static function describe_part_size_objective( float $part_overhead ): string {
@@ -1806,9 +2104,10 @@ class FileBackup {
 	 * @param callable|null                              $persist_mid_batch_checkpoint Optional. Callable( int $next_file_index ): void; persists the checkpoint after the inner end_batch() has committed it (#470).
 	 * @param float                                      $close_seconds_per_mb    Optional. Learned close throughput (seconds/MB, from ArchiveOperationEstimator::get_close_seconds_per_mb()); 0.0 disables the budget-aware early flush (#478).
 	 * @param int                                        $max_size_bytes          Optional. Effective part-size ceiling in bytes; 0 disables the per-file projected-ceiling check (#738).
+	 * @param callable|null                              $on_entry_written        Optional. Callable( string $rel_path ): void; invoked immediately after each successful add_file(), so the caller can record the identity manifest at the same batch cadence as files_added_total (#885).
 	 * @return array{0: int, 1: bool, 2: int, 3: bool, 4: int, 5: int} [files_processed, stopped_early, unflushed_bytes, aborted, files_written, files_skipped].
 	 */
-	private function process_batch( array $files, int $start_offset, string $root, string $component, array $job, ArchiveHandlerInterface $handler, int $flush_threshold, int $processed_before_batch = -1, int $total_file_count = 0, ?callable $abort_check = null, ?callable $persist_mid_batch_checkpoint = null, float $close_seconds_per_mb = 0.0, int $max_size_bytes = 0 ): array {
+	private function process_batch( array $files, int $start_offset, string $root, string $component, array $job, ArchiveHandlerInterface $handler, int $flush_threshold, int $processed_before_batch = -1, int $total_file_count = 0, ?callable $abort_check = null, ?callable $persist_mid_batch_checkpoint = null, float $close_seconds_per_mb = 0.0, int $max_size_bytes = 0, ?callable $on_entry_written = null ): array {
 		$settings     = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
 		$skip_ext_str = $settings['skip_compression_extensions'] ?? 'jpg,jpeg,png,gif,zip,rar,7z,tar,gz,bz2';
 		$skip_exts    = array_map( 'trim', explode( ',', strtolower( $skip_ext_str ) ) );
@@ -1880,6 +2179,9 @@ class FileBackup {
 			$entries_before_add = $handler->get_open_part_entry_count();
 			if ( $handler->add_file( $path, $rel_path, $compress ) ) {
 				$this->note_add_replaced_existing_entry( $handler, $entries_before_add, $rel_path );
+				if ( null !== $on_entry_written ) {
+					$on_entry_written( $rel_path );
+				}
 				$this->status->add_bytes_processed( $file_info['size'] );
 				$bytes_since_flush += $file_info['size'];
 				++$written;
@@ -2459,7 +2761,7 @@ class FileBackup {
 
 		$part_size_bound_by = ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 );
 		$this->status->set_part_size_at_floor(
-			in_array( $part_size_bound_by, [ 'safety_cap', 'throughput_objective_floor' ], true )
+			'safety_cap' === $part_size_bound_by
 				&& ArchiveOperationEstimator::is_part_size_at_floor( $max_size_bytes )
 		);
 
@@ -3295,6 +3597,135 @@ class FileBackup {
 	 */
 	private function get_manifest_path( array $job ): string {
 		return $this->resolve_temp_dir( $job ) . '/scan_manifest.dat';
+	}
+
+	/**
+	 * Path to the on-disk identity manifest for one component (#885).
+	 *
+	 * One plain-text file per component, one archive-relative path per line --
+	 * deliberately the same per-component-file-on-disk shape as the scan manifest
+	 * (get_manifest_path()/load_component_files()), so a 100K+ entry site never
+	 * requires holding every component's file list in memory at once, either to
+	 * write it during archiving or to diff it during verification.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return string Identity manifest file path.
+	 */
+	private function get_identity_manifest_path( array $job, string $component ): string {
+		return $this->resolve_temp_dir( $job ) . '/identity_manifest_' . $component . '.dat';
+	}
+
+	/**
+	 * Discard any stale identity manifest content for a component before its first
+	 * batch of this job starts appending (#885).
+	 *
+	 * Called only when a component's checkpoint shows no batches processed yet, so a
+	 * resumed slice picking up mid-component never truncates entries an earlier
+	 * slice already recorded.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return void
+	 */
+	private function reset_identity_manifest( array $job, string $component ): void {
+		$this->write_file_with_retry( $this->get_identity_manifest_path( $job, $component ), '' );
+	}
+
+	/**
+	 * Append the archive-relative paths written by one batch to a component's
+	 * identity manifest (#885).
+	 *
+	 * One append per batch (not per file) keeps this at the same I/O cadence as
+	 * the rest of process_batch()'s per-batch bookkeeping. Written independently of
+	 * files_added_total's checkpoint commit, but at the same call boundary, so the
+	 * two can never drift apart: a kill before process_batch() returns loses both
+	 * identically, exactly like the existing count-based accounting already does.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @param string[]             $rel_paths Archive-relative paths successfully added this batch.
+	 * @return void
+	 */
+	private function append_identity_manifest_entries( array $job, string $component, array $rel_paths ): void {
+		if ( empty( $rel_paths ) ) {
+			return;
+		}
+		$path = $this->get_identity_manifest_path( $job, $component );
+		$data = \implode( "\n", $rel_paths ) . "\n";
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Internal temp file; append-only, one write per processed batch.
+		@\file_put_contents( $path, $data, \FILE_APPEND | \LOCK_EX );
+	}
+
+	/**
+	 * Read one component's identity manifest content, raw (#885).
+	 *
+	 * Used both to embed the manifest inside the finished archive (streamed
+	 * straight from disk, one component's text at a time, so embedding never
+	 * requires materializing every component's path list in one PHP array) and to
+	 * read it back for verification.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return string Raw manifest content (newline-delimited paths), or '' if missing/unreadable.
+	 */
+	private function read_identity_manifest_raw( array $job, string $component ): string {
+		$path = $this->get_identity_manifest_path( $job, $component );
+		if ( ! \file_exists( $path ) || ! \is_readable( $path ) ) {
+			return '';
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Internal temp file.
+		$raw = \file_get_contents( $path );
+		return false !== $raw ? $raw : '';
+	}
+
+	/**
+	 * Read one component's identity manifest as a list of archive-relative paths (#885).
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return string[] Archive-relative paths recorded for this component.
+	 */
+	private function read_identity_manifest_entries( array $job, string $component ): array {
+		$raw = $this->read_identity_manifest_raw( $job, $component );
+		if ( '' === $raw ) {
+			return [];
+		}
+		return \array_values(
+			\array_filter(
+				\explode( "\n", $raw ),
+				static function ( string $line ): bool {
+					return '' !== $line;
+				}
+			)
+		);
+	}
+
+	/**
+	 * Delete a component's identity manifest file (#885).
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return void
+	 */
+	private function delete_identity_manifest( array $job, string $component ): void {
+		$path = $this->get_identity_manifest_path( $job, $component );
+		if ( \file_exists( $path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
+			@\unlink( $path );
+		}
 	}
 
 	/**

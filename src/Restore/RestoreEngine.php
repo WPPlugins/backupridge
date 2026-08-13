@@ -215,6 +215,15 @@ class RestoreEngine {
 		try {
 			$source = $source_options['source'] ?? 'local';
 
+			// Preflight (#886): a local archive can degrade after a successful, verified
+			// backup -- storage-side corruption, retention pruning a part out from under
+			// the job record, a part deleted by hand. resolve_archive_paths() below would
+			// otherwise drop a missing/unreadable part silently and let extraction proceed
+			// on an incomplete set. Check the job's recorded parts before touching anything.
+			if ( 'local' === $source ) {
+				$this->assert_archive_parts_intact( $job['archives'] ?? [], __( 'backup', 'backupridge' ) );
+			}
+
 			// Resolve archives from the chosen source (local, remote download, or upload path).
 			$archives = $this->resolve_archives_for_source( $job_id, $job, $source_options, $source );
 			if ( empty( $archives ) ) {
@@ -264,7 +273,10 @@ class RestoreEngine {
 			// lock) because remote sources download during resolution.
 			$baseline_archive_paths = [];
 			if ( 'chain' === $chain_plan['mode'] && is_array( $chain_plan['baseline_job'] ?? null ) ) {
-				$baseline_job           = $chain_plan['baseline_job'];
+				$baseline_job = $chain_plan['baseline_job'];
+				if ( 'local' === $source ) {
+					$this->assert_archive_parts_intact( $baseline_job['archives'] ?? [], __( 'baseline', 'backupridge' ) );
+				}
 				$baseline_source        = $this->resolve_archives_for_source( (string) $baseline_job['id'], $baseline_job, $source_options, $source );
 				$baseline_archive_paths = $this->resolve_archive_paths( $baseline_source, $baseline_job );
 				$baseline_archive_paths = $this->maybe_decrypt_archives( $baseline_archive_paths, $baseline_job, $extract_base . '/baseline' );
@@ -839,6 +851,78 @@ class RestoreEngine {
 			return __( 'Local archives not found. This backup is available on remote storage. Use the restore modal to select a remote source.', 'backupridge' );
 		}
 		return __( 'Local archives were deleted and no remote copies are available. You can restore from an uploaded ZIP file.', 'backupridge' );
+	}
+
+	/**
+	 * Verify a job's recorded local archive parts are still present, readable, and
+	 * non-empty before extraction begins (#886, split from #730's item 4).
+	 *
+	 * `resolve_archive_paths()` silently drops anything unreadable, so without this check
+	 * a part that went missing after a fully-verified backup -- truncated by storage-side
+	 * corruption, pruned by retention out from under the job record, or simply deleted by
+	 * hand -- would let extraction quietly proceed on an incomplete archive set instead of
+	 * failing loudly. Catching that here, before `ArchiveExtractor::extract_to()` touches
+	 * anything on the target site, is the point: a bad archive discovered mid-extraction
+	 * can leave the site partially overwritten with no way back.
+	 *
+	 * Scope note: this checks presence/readability/non-emptiness of the recorded parts
+	 * only. Comparing the archive's actual entry set against a manifest (the other half of
+	 * once #885 lands.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param array<int, mixed> $recorded_paths Archive part paths recorded on the job (or
+	 *                                          baseline job) at backup completion. Empty
+	 *                                          means nothing recorded to check here --
+	 *                                          resolve_archives_for_source()'s own
+	 *                                          empty-archives error handles that case.
+	 * @param string            $label          Human-readable label for this archive set
+	 *                                         (e.g. "backup" or "baseline"), for the error.
+	 * @return void
+	 * @throws \RuntimeException When a recorded part is missing, unreadable, or empty.
+	 */
+	private function assert_archive_parts_intact( array $recorded_paths, string $label ): void {
+		$recorded_paths = array_values( array_filter( $recorded_paths, 'is_string' ) );
+		if ( empty( $recorded_paths ) ) {
+			return;
+		}
+
+		$problems = [];
+		foreach ( $recorded_paths as $path ) {
+			if ( ! file_exists( $path ) ) {
+				$problems[] = sprintf(
+					/* translators: %s: archive part file path */
+					__( '%s (missing)', 'backupridge' ),
+					$path
+				);
+			} elseif ( ! is_readable( $path ) ) {
+				$problems[] = sprintf(
+					/* translators: %s: archive part file path */
+					__( '%s (not readable)', 'backupridge' ),
+					$path
+				);
+			} elseif ( (int) filesize( $path ) <= 0 ) {
+				$problems[] = sprintf(
+					/* translators: %s: archive part file path */
+					__( '%s (empty)', 'backupridge' ),
+					$path
+				);
+			}
+		}
+
+		if ( empty( $problems ) ) {
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+		throw new \RuntimeException(
+			sprintf(
+				/* translators: 1: archive set label (e.g. "backup" or "baseline"), 2: itemized list of problems found */
+				__( 'Restore preflight failed: the %1$s archive is no longer intact -- %2$s. Stopping before any file on this site is touched. This can happen if a part was deleted, truncated, or corrupted after the backup completed (for example by storage cleanup, retention pruning, or manual deletion).', 'backupridge' ),
+				$label,
+				implode( '; ', $problems )
+			)
+		);
 	}
 
 	/**

@@ -54,14 +54,24 @@ defined( 'ABSPATH' ) || exit;
 						</ul>
 					</div>
 					<div class="backupridge-plan-compare__col backupridge-plan-compare__col--featured">
-						<div class="backupridge-plan-compare__name"><?php esc_html_e( 'Pro / Agency', 'backupridge' ); ?></div>
+						<div class="backupridge-plan-compare__name"><?php esc_html_e( 'Personal / Business / Agency', 'backupridge' ); ?></div>
+						<p class="backupridge-plan-compare__price">
+							<?php
+							printf(
+								/* translators: %s: starting price, e.g. "$49/year". */
+								esc_html__( 'From %s', 'backupridge' ),
+								esc_html( backupridge_get_pro_starting_price() )
+							);
+							?>
+						</p>
 						<ul class="backupridge-plan-compare__list">
 							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Everything in Free', 'backupridge' ); ?></li>
 							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Incremental backups', 'backupridge' ); ?></li>
 							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Google Drive, Dropbox, OneDrive, B2 + OAuth', 'backupridge' ); ?></li>
 							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Backup encryption', 'backupridge' ); ?></li>
 							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Custom cron', 'backupridge' ); ?></li>
-							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Verification & reporting', 'backupridge' ); ?></li>
+							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Multiple concurrent backups', 'backupridge' ); ?></li>
+							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Backup verification', 'backupridge' ); ?></li>
 							<li class="backupridge-plan-compare__item backupridge-plan-compare__item--yes"><?php esc_html_e( 'Priority support', 'backupridge' ); ?></li>
 						</ul>
 					</div>
@@ -72,12 +82,17 @@ defined( 'ABSPATH' ) || exit;
 			</div>
 		<?php endif; ?>
 
-		<?php if ( $can_activate_license || $premium_enabled ) : ?>
 		<div class="backupridge-card">
 			<h2 class="backupridge-card__title"><?php esc_html_e( 'License', 'backupridge' ); ?></h2>
 			<p class="backupridge-card__description">
 				<?php esc_html_e( 'Enter your license key to enable premium features: incremental backups, advanced scheduling, cloud storage (Google Drive, Dropbox, OneDrive, Backblaze B2), backup encryption, verification, reporting, and server-side cron triggers.', 'backupridge' ); ?>
 			</p>
+
+			<?php if ( ! $can_activate_license ) : ?>
+				<div class="backupridge-notice backupridge-notice--error">
+					<p><?php esc_html_e( 'This build has no license server configured, so a license key cannot be activated here. Please contact support or reinstall the Pro package.', 'backupridge' ); ?></p>
+				</div>
+			<?php endif; ?>
 
 			<?php if ( $premium_enabled && ! empty( $status['product_name'] ) ) : ?>
 				<p>
@@ -177,7 +192,6 @@ defined( 'ABSPATH' ) || exit;
 				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-deactivate-license-btn" data-modal="backupridge-deactivate-modal"><?php esc_html_e( 'Deactivate', 'backupridge' ); ?></button>
 			<?php endif; ?>
 		</div>
-		<?php endif; ?>
 	</div>
 	<div class="backupridge-card backupridge-about" style="text-align: center;">
 		<?php backupridge_render_logo_icon( 48, 'backupridge-about__logo' ); ?>

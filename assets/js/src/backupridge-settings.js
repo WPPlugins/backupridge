@@ -78,6 +78,23 @@
   }
 
   /**
+   * Human-readable byte size for the retention preview table/footer (#414).
+   *
+   * @param {*} bytes Raw byte count.
+   * @return {string}
+   */
+  function formatRetentionBytes(bytes) {
+    var n = Number(bytes) || 0;
+    if (n <= 0) {
+      return '0 B';
+    }
+    var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
+    var value = n / Math.pow(1024, i);
+    return (i === 0 ? value : value.toFixed(1)) + ' ' + units[i];
+  }
+
+  /**
    * Clamp upload chunk size field to PHP upload_max_filesize / post_max_size (see PhpUploadLimits).
    */
   backupridgeAdmin.Settings.applyUploadChunkLimitUI = function() {
@@ -189,6 +206,7 @@
     this.initCompressionLevelDisplay();
     this.updateNextRunDisplay();
     this.initAdvancedSchedules();
+    this.initLicenseGatedToggles();
     this.initIncrementalScheduleWarning();
     // Snapshot form after populate so dirty check only triggers on real changes.
     const form = document.getElementById('backupridge-settings-form');
@@ -1004,6 +1022,7 @@
     this.updatePresetDescription(key, null);
     this.handleFormChange();
   };
+
 
   /**
    * Bind event listeners
@@ -2894,6 +2913,44 @@
   };
 
   /**
+   * License-gated Pro toggles (incremental, encryption, tiered/GFS retention): on a
+   * Pro build without an active license, hide the interactive control(s) and show a
+   * license-inactive prompt instead, so the settings form cannot report success
+   * while silently discarding the value server-side (issue #848).
+   */
+  backupridgeAdmin.Settings.initLicenseGatedToggles = function() {
+    var groups = [
+      {
+        feature: 'incremental',
+        contentIds: ['backupridge-incremental-setting', 'backupridge-incremental-max-generations-setting'],
+        promptId: 'backupridge-incremental-license-prompt'
+      },
+      {
+        feature: 'encryption',
+        contentIds: ['backupridge-encrypt-archive-setting', 'backupridge-encryption-key-setting'],
+        promptId: 'backupridge-encryption-license-prompt'
+      },
+      {
+        feature: 'advanced_retention',
+        contentIds: ['backupridge-retention-mode-group'],
+        promptId: 'backupridge-retention-gfs-license-prompt'
+      }
+    ];
+    groups.forEach(function(group) {
+      var prompt = document.getElementById(group.promptId);
+      // This markup only exists in the Pro build branch, so its presence means the
+      // feature is off for a reason other than "not on Pro" (see #500, #848).
+      if (!prompt) return;
+      var hasFeature = window.backupridgeAdmin && window.backupridgeAdmin.commerce && window.backupridgeAdmin.commerce.features && window.backupridgeAdmin.commerce.features[group.feature];
+      group.contentIds.forEach(function(id) {
+        var el = document.getElementById(id);
+        if (el) el.style.display = hasFeature ? '' : 'none';
+      });
+      prompt.style.display = hasFeature ? 'none' : '';
+    });
+  };
+
+  /**
    */
   backupridgeAdmin.Settings.initAdvancedSchedules = function() {
     var wrap = document.getElementById('backupridge-advanced-schedules-wrap');
@@ -3056,6 +3113,10 @@
     var retention = schedule ? (schedule.retention_count || 3) : 3;
     var id = schedule ? schedule.id : null;
     var settingsOverride = (schedule && schedule.settings_override && typeof schedule.settings_override === 'object') ? schedule.settings_override : {};
+    // retention_mode defaults to 'inherit' (#415), matching AdvancedScheduler::resolve_schedule_retention_spec()'s
+    // fallback for a schedule that has never set an explicit override.
+    var retentionMode = (schedule && schedule.retention_mode) ? schedule.retention_mode : 'inherit';
+    var retentionGfs = (schedule && schedule.retention_gfs && typeof schedule.retention_gfs === 'object') ? schedule.retention_gfs : {};
 
     modal.setAttribute('data-schedule-id', id || '');
     document.getElementById('backupridge-schedule-form-name').value = name;
@@ -3068,6 +3129,22 @@
     if (cronInput) cronInput.value = cronExpr;
     document.getElementById('backupridge-schedule-form-backup-type').value = backupType;
     document.getElementById('backupridge-schedule-form-retention').value = String(Math.max(1, Math.min(100, retention)));
+
+    var retentionModeInput = document.getElementById('backupridge-schedule-form-retention-mode-' + (['inherit', 'count', 'gfs'].indexOf(retentionMode) !== -1 ? retentionMode : 'inherit'));
+    if (retentionModeInput) retentionModeInput.checked = true;
+    var retentionGfsDefaults = { last: 1, daily: 7, weekly: 4, monthly: 6, yearly: 0 };
+    ['last', 'daily', 'weekly', 'monthly', 'yearly'].forEach(function(tierKey) {
+      var tierInput = document.getElementById('backupridge-schedule-form-retention-gfs-' + tierKey);
+      if (!tierInput) return;
+      var value = retentionGfs[tierKey] !== undefined ? retentionGfs[tierKey] : retentionGfsDefaults[tierKey];
+      tierInput.value = String(value);
+    });
+    var previewResultsEl = document.getElementById('backupridge-schedule-form-retention-preview-results');
+    if (previewResultsEl) {
+      previewResultsEl.style.display = 'none';
+      previewResultsEl.innerHTML = '';
+    }
+    backupridgeAdmin.Settings.updateScheduleRetentionModeVisibility();
 
     var compWrap = document.getElementById('backupridge-schedule-form-components');
     if (compWrap) {
@@ -3174,6 +3251,9 @@
     var backupEl = document.getElementById('backupridge-schedule-form-backup-type');
     var retEl = document.getElementById('backupridge-schedule-form-retention');
     var retention = retEl ? Math.max(1, Math.min(100, parseInt(retEl.value, 10) || 3)) : 3;
+    var retentionModeRadio = document.querySelector('input[name="schedule_retention_mode"]:checked');
+    var retentionMode = retentionModeRadio ? retentionModeRadio.value : 'inherit';
+    var retentionGfs = backupridgeAdmin.Settings.readScheduleRetentionGfsSpec ? backupridgeAdmin.Settings.readScheduleRetentionGfsSpec() : null;
     var components = {};
     document.querySelectorAll('#backupridge-schedule-form-components input[name="schedule_components[]"]:checked').forEach(function(c) {
       components[c.value] = true;
@@ -3208,6 +3288,8 @@
       backup_components: components,
       storage_destinations: storage,
       retention_count: retention,
+      retention_mode: retentionMode,
+      retention_gfs: retentionGfs,
       enabled: true,
       settings_override: settingsOverride,
     };
@@ -3224,10 +3306,16 @@
       'schedule[frequency]': data.frequency,
       'schedule[backup_type]': data.backup_type,
       'schedule[retention_count]': String(data.retention_count),
+      'schedule[retention_mode]': data.retention_mode || 'inherit',
       'schedule[enabled]': '1',
       settings_override: JSON.stringify(data.settings_override),
     });
     if (data.cron_expression) body.append('schedule[cron_expression]', data.cron_expression);
+    if (data.retention_gfs) {
+      ['last', 'daily', 'weekly', 'monthly', 'yearly'].forEach(function(tierKey) {
+        body.append('schedule[retention_gfs][' + tierKey + ']', String(data.retention_gfs[tierKey]));
+      });
+    }
     (data.storage_destinations || []).forEach(function(s) {
       body.append('schedule[storage_destinations][]', s);
     });

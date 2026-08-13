@@ -23,6 +23,7 @@ use BackupRidge\Database\DatabaseBackup;
 use BackupRidge\Files\FileBackup;
 use BackupRidge\Files\ExclusionManager;
 use BackupRidge\Archive\ArchiveManager;
+use BackupRidge\Storage\AbstractProvider;
 use BackupRidge\Storage\ParallelUploadCoordinator;
 use BackupRidge\Storage\StorageManager;
 use BackupRidge\Admin\SettingsManager;
@@ -858,11 +859,19 @@ class BackupEngine {
 			// persisted meant cleanup_old_backups() didn't yet count the job that just
 			// finished. Isolated in its own try/catch — a retention failure must never turn a
 			// successfully completed backup into a failed one.
+			//
+			// maybe_cleanup_pre_update_snapshots() call is here for the same reason (#867): it
+			// used to run off the backupridge_backup_finalized hook fired from inside
+			// phase_finalize(), i.e. before this job's own status was persisted as complete, so
+			// cleanup_pre_update_snapshots()'s re-query of list_jobs() never counted the job
+			// that had just triggered it. That left the bucket steady-stating at N+1 instead of
+			// converging to keep-last-N.
 			try {
-				$this->storage_manager->enforce_retention_for_job( $job );
+				$this->log_retention_events_for_job( $job );
 				$post_completion_scheduler = \BackupRidge\Core\Plugin::get_scheduler();
 				if ( null !== $post_completion_scheduler ) {
 					$post_completion_scheduler->cleanup_old_backups();
+					$post_completion_scheduler->maybe_cleanup_pre_update_snapshots( $job );
 				}
 			} catch ( \Throwable $e ) {
 				\do_action( 'backupridge_retention_error', $e->getMessage() );
@@ -1470,6 +1479,81 @@ class BackupEngine {
 		$failed    = \is_array( $job['upload_failures'] ?? null ) ? count( $job['upload_failures'] ) : 0;
 
 		return $succeeded + $failed;
+	}
+
+	/**
+	 * Run {@see StorageManager::enforce_retention_for_job()}, writing every
+	 * `backupridge_retention_error` / `_orphan_files` / `_baseline_protected` event raised
+	 * during the pass to this job's own log unconditionally (#424). Previously these events
+	 * only reached {@see \backupridge_debug_log()}, gated behind BACKUPRIDGE_DEBUG, so an
+	 * admin who never enabled that constant had no record of them anywhere an admin would
+	 * actually look (the job's View Log). A retention pass that fails on every run, or that
+	 * finds orphaned remote archives, or that protects a baseline from deletion, is now
+	 * always visible there.
+	 *
+	 * Listeners are added immediately before the call and removed immediately after so they
+	 * never fire for a retention pass belonging to a different job — in particular,
+	 * {@see StorageManager::enforce_retention_for_configured_providers()}'s daily-cron sweep
+	 * runs independent of any job and has no job log to write to; it relies on the
+	 * {@see \BackupRidge\Storage\RetentionErrorNotifier} admin notice instead.
+	 *
+	 * @since 1.35.2
+	 *
+	 * @param array<string, mixed> $job Completed job data.
+	 * @return void
+	 */
+	private function log_retention_events_for_job( array $job ): void {
+		$job_id = (string) ( $job['id'] ?? '' );
+
+		$log_error              = function ( string $message, ?AbstractProvider $provider = null ) use ( $job_id ): void {
+			$label = null !== $provider ? $provider->get_display_name() : '';
+			$this->status->log(
+				$job_id,
+				'warning',
+				'' !== $label ? \sprintf( 'Retention (%s): %s', $label, $message ) : \sprintf( 'Retention: %s', $message )
+			);
+		};
+		$log_orphans            = function ( array $orphan_groups, AbstractProvider $provider ) use ( $job_id ): void {
+			$keys = \array_map(
+				static function ( array $group ): string {
+					return (string) ( $group['key'] ?? '' );
+				},
+				$orphan_groups
+			);
+			$this->status->log(
+				$job_id,
+				'info',
+				\sprintf(
+					'Retention (%s): %d orphan archive group(s) not counted or deleted (review under Remote Storage): %s',
+					$provider->get_display_name(),
+					\count( $orphan_groups ),
+					\implode( ', ', $keys )
+				)
+			);
+		};
+		$log_baseline_protected = function ( array $group, AbstractProvider $provider ) use ( $job_id ): void {
+			$this->status->log(
+				$job_id,
+				'info',
+				\sprintf(
+					'Retention (%s): kept protected baseline %s -- a differential backup still depends on it',
+					$provider->get_display_name(),
+					(string) ( $group['key'] ?? '' )
+				)
+			);
+		};
+
+		\add_action( 'backupridge_retention_error', $log_error, 10, 2 );
+		\add_action( 'backupridge_retention_orphan_files', $log_orphans, 10, 2 );
+		\add_action( 'backupridge_retention_baseline_protected', $log_baseline_protected, 10, 2 );
+
+		try {
+			$this->storage_manager->enforce_retention_for_job( $job );
+		} finally {
+			\remove_action( 'backupridge_retention_error', $log_error, 10 );
+			\remove_action( 'backupridge_retention_orphan_files', $log_orphans, 10 );
+			\remove_action( 'backupridge_retention_baseline_protected', $log_baseline_protected, 10 );
+		}
 	}
 
 	/**

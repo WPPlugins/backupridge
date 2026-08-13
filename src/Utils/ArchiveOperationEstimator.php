@@ -100,24 +100,26 @@ class ArchiveOperationEstimator {
 	private const MIN_PART_CAP_BYTES = 25 * 1024 * 1024;
 
 	/**
-	 * Minimum estimated close cost (seconds), for a part sized at the user's
-	 * configured max, below which the throughput objective is not allowed to
-	 * undercut that configured max (#714).
+	 * Minimum difference in estimated close cost (seconds), between a part sized at
+	 * the configured max and one sized at the derived throughput target, below which
+	 * recommended_part_size_bytes() will not surface a recommendation (#714,
+	 * repurposed by #739 as the recommendation-significance threshold — it no
+	 * longer gates anything on the binding path).
 	 *
 	 * Throughput_target_bytes() is deliberately eager to shrink parts under the
 	 * no-fixed-cost interim model (#664) and floors at MIN_PART_CAP_BYTES whenever
 	 * per-part overhead is unmeasured, regardless of how small the true optimum
 	 * is. On a fast host that floor can sit well below a user's explicit max
 	 * (e.g. 50 MB) even though closing a *max-sized* part there is cheap -- a
-	 * fraction of a second -- so honouring the smaller derived target buys an
-	 * imperceptible amount of wall time while still fragmenting the backup,
-	 * contradicting the user's stated intent and adding an extra object to
-	 * manage/verify. This gate asks the cheaper, more direct question than
-	 * modelling total job savings: is closing a part at the user's own max
-	 * itself expensive enough to be worth optimising away? Chosen well below the
+	 * fraction of a second -- so recommending the smaller derived target would buy
+	 * an imperceptible amount of wall time while still suggesting the user
+	 * fragment their backup into an extra object to manage/verify. This gate asks
+	 * the cheaper, more direct question than modelling total job savings: does
+	 * closing at the derived target actually save enough, versus closing at the
+	 * configured size, to be worth suggesting? Chosen well below the
 	 * tens-of-seconds closes the #663 slow-host field case pays (where the
-	 * override must keep applying) and above the sub-second closes a fast host
-	 * with a modest configured max sees (where it must not).
+	 * recommendation must still surface) and above the sub-second closes a fast
+	 * host with a modest configured max sees (where it must not).
 	 *
 	 * @var float
 	 */
@@ -130,12 +132,16 @@ class ArchiveOperationEstimator {
 	 *
 	 * Exists so consumers of effective_limits.archive_max_size_mb.bound_by (e.g.
 	 * SettingsDriftAdvisor's job-specific drift check, #664/#668) can recognise any
-	 * evidence-backed narrowing without hardcoding which of the three specific
-	 * reason codes part_size_bound_by() currently distinguishes.
+	 * evidence-backed narrowing without hardcoding the reason code(s)
+	 * part_size_bound_by() currently distinguishes. Since #739 removed the
+	 * throughput objective from the binding path, 'safety_cap' is the only
+	 * remaining member — kept as a set (not a single constant) so a future
+	 * sanctioned auto-shrink reason (e.g. a #545/#580 variant surfaced through this
+	 * same field) can be added here without every consumer needing an update.
 	 *
 	 * @var string[]
 	 */
-	public const PART_SIZE_MEASURED_BOUND_REASONS = [ 'safety_cap', 'throughput_objective', 'throughput_objective_floor' ];
+	public const PART_SIZE_MEASURED_BOUND_REASONS = [ 'safety_cap' ];
 
 	/**
 	 * Option key for the per-part upload time regression (#689): running least-squares
@@ -381,51 +387,35 @@ class ArchiveOperationEstimator {
 	}
 
 	/**
-	 * Compute the part-size ceiling that minimises total close work for the job,
-	 * while still respecting the safety ceiling above (#664, #689).
+	 * Compute the effective part-size ceiling: the configured max, tightened only
+	 * by the safety cap above (#739 policy decision).
 	 *
-	 * A full-part rewrite's cost is ≈f(part_disk_size) (#517): closing a part that
-	 * has grown to size P by appending in increments of B costs ≈k·P²/(2B) summed
-	 * over that part's life, so across T/P parts total close work ≈k·T·P/(2B) —
-	 * strictly *increasing* in P. What trades off against it is the *per-part* fixed
-	 * cost c_p (multipart init/finalize, per-part HTTP round-trips, finalize
-	 * verification), which scales with part count: c_p·T/P, strictly *decreasing*
-	 * in P. Minimising the sum gives the closed-form optimum P* = √(2·B·c_p/k)
-	 * (#689) — larger parts on fast disks (small k), collapsing toward the floor on
-	 * slow ones. Until c_p has real samples (see record_part_upload_duration()) the
-	 * objective keeps #664's interim behavior: smaller is always better under the
-	 * no-fixed-cost model, so it targets MIN_PART_CAP_BYTES, the smallest part size
-	 * the plugin allows. The #692 field-scale sweep confirmed that floor empirically
-	 * for local destinations, where c_p ≈ 0.
+	 * Prior to #739 this also layered a throughput objective (#664/#689) that let
+	 * measured close throughput undercut a user's configured max whenever doing so
+	 * minimised total close work — collapsing to MIN_PART_CAP_BYTES on any measured
+	 * host under the (still-accurate for local destinations, #692) no-fixed-cost
+	 * model. That silently overrode an explicit operator choice: a #739 field case
+	 * had a user's own 50 MB undercut to the 25 MB floor with no failure involved.
+	 * The policy decided on #739 is that the configured size — default or
+	 * user-chosen — is honoured; a larger archive (fewer parts) can be the
+	 * operator's deliberate preference even when a smaller one would close faster.
+	 * The throughput objective's derivation (throughput_target_bytes()) still runs;
+	 * it just no longer binds here. It is repurposed as a settings-dashboard
+	 * *recommendation* source instead — see recommended_part_size_bytes() — never
+	 * auto-applied (#668's rule).
 	 *
-	 * This is gated on having a *real* recorded close-duration sample
-	 * (has_measured_close_throughput()), not the conservative uncalibrated default:
-	 * the objective exists to let measured evidence override a stale setting (the
-	 * same principle SettingsManager::calculate_effective_window() already applies
-	 * to the kill window), and an untimed host has no such evidence yet — it keeps
-	 * running on the safety cap alone, as before.
-	 *
-	 * Unlike compute_safety_cap_bytes(), the result here is allowed to sit below
-	 * $user_max_bytes: a user's configured max is honoured only when it is already
-	 * tighter than what measured throughput recommends, *and* undercutting it
-	 * would save a material amount of close time — see the materiality gate below
-	 * (#714). Callers must not persist this value back into settings — it is an
-	 * effective override, not a new default; disclose it instead (#668).
-	 *
-	 * Materiality gate (#714): the derived target is only allowed to undercut
-	 * $user_max_bytes when closing a part sized at $user_max_bytes would itself
-	 * cost more than MATERIALITY_MIN_CLOSE_SECONDS on this host's measured
-	 * throughput. Below that, the "optimisation" fragments the backup for a
-	 * saving too small to matter — see MATERIALITY_MIN_CLOSE_SECONDS. This never
-	 * loosens the objective beyond what it already targets, only suppresses
-	 * undercutting the user's own setting when doing so would not pay for itself.
+	 * The safety cap remains: it is not an optimisation, it is the ceiling that
+	 * keeps a single close from overrunning what a slice can ever complete (#518),
+	 * and automatic narrowing for that reason — plus the #545/#580 reactive
+	 * rotations layered on top of it elsewhere — stays in place as one of #739's
+	 * sanctioned "serious issue" exceptions to honouring the configured size.
 	 *
 	 * @since 1.0.0
 	 *
 	 * @param float $slice_budget_seconds Current slice's time budget in seconds.
 	 * @param int   $user_max_bytes       User-configured max part size in bytes; 0 means the
 	 *                                    user requested no size-based ceiling, in which case
-	 *                                    the derived cap alone applies.
+	 *                                    the safety cap alone applies.
 	 * @return int Effective part-size ceiling in bytes.
 	 */
 	public static function compute_max_part_bytes( float $slice_budget_seconds, int $user_max_bytes ): int {
@@ -434,14 +424,11 @@ class ArchiveOperationEstimator {
 			return $user_max_bytes;
 		}
 
-		$throughput_target = self::materiality_gated_throughput_target_bytes( $user_max_bytes );
-		$cap_bytes         = min( $safety_cap, $throughput_target );
-
 		if ( $user_max_bytes <= 0 ) {
-			return $cap_bytes;
+			return $safety_cap;
 		}
 
-		return min( $user_max_bytes, $cap_bytes );
+		return min( $user_max_bytes, $safety_cap );
 	}
 
 	/**
@@ -463,32 +450,56 @@ class ArchiveOperationEstimator {
 	}
 
 	/**
-	 * Throughput_target_bytes(), gated by the #714 materiality check: when the raw
-	 * target would undercut $user_max_bytes but closing a part at $user_max_bytes
-	 * itself costs no more than MATERIALITY_MIN_CLOSE_SECONDS, the user's own max is
-	 * returned instead so the override is not applied for an immaterial saving.
+	 * The derived part size to *recommend* in the settings dashboard, or null when
+	 * there is nothing worth recommending (#739).
 	 *
-	 * Shared by compute_max_part_bytes() and part_size_bound_by() so the two can
-	 * never disagree about whether the materiality gate suppressed the override for
-	 * a given set of inputs (#714/#715).
+	 * Prior to #739 this quantity (via the now-removed materiality_gated_throughput_target_bytes())
+	 * fed compute_max_part_bytes() directly, letting measured evidence silently
+	 * override the configured size. #739 retired that: the configured size is now
+	 * always honoured by the binding path (see compute_max_part_bytes()), and this
+	 * method is what the derivation is repurposed as instead — a value for a caller
+	 * (SettingsDriftAdvisor) to offer through the advisory pipeline, never to apply
+	 * automatically (#668's rule).
+	 *
+	 * Returns null until a real close has been timed (has_measured_close_throughput()) —
+	 * an untimed host has no evidence to recommend anything from — or when the
+	 * derived optimum equals $configured_bytes exactly (nothing to suggest).
+	 *
+	 * Materiality gate (#714, repurposed by #739 as the recommendation-significance
+	 * threshold): a recommendation is only surfaced when closing a part at
+	 * $configured_bytes and closing one at the derived target differ by more than
+	 * MATERIALITY_MIN_CLOSE_SECONDS of estimated close time. This is symmetric —
+	 * unlike the old binding-path gate, which only ever suppressed the "go smaller"
+	 * direction, a recommendation to go *larger* (the #689 P* case on a fast host
+	 * with real per-part overhead evidence) is equally worth suppressing when the
+	 * saving per part is imperceptible.
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param int $user_max_bytes User-configured max part size in bytes; 0 means no
-	 *                            size-based ceiling requested.
-	 * @return int The (possibly gated) throughput target in bytes.
+	 * @param int $configured_bytes User-configured max part size in bytes; 0 means
+	 *                               no size-based ceiling configured, in which case
+	 *                               there is nothing to recommend against.
+	 * @return int|null The recommended part size in bytes, or null when unmeasured,
+	 *                  unchanged, or the difference is not material.
 	 */
-	private static function materiality_gated_throughput_target_bytes( int $user_max_bytes ): int {
-		$throughput_target = self::throughput_target_bytes();
-
-		if ( $user_max_bytes > 0 && $throughput_target < $user_max_bytes ) {
-			$user_max_close_seconds = self::estimate_seconds( $user_max_bytes, self::get_close_seconds_per_mb() );
-			if ( $user_max_close_seconds <= self::MATERIALITY_MIN_CLOSE_SECONDS ) {
-				return $user_max_bytes;
-			}
+	public static function recommended_part_size_bytes( int $configured_bytes ): ?int {
+		if ( $configured_bytes <= 0 || ! self::has_measured_close_throughput() ) {
+			return null;
 		}
 
-		return $throughput_target;
+		$target = self::throughput_target_bytes();
+		if ( PHP_INT_MAX === $target || $target === $configured_bytes ) {
+			return null;
+		}
+
+		$seconds_per_mb   = self::get_close_seconds_per_mb();
+		$configured_close = self::estimate_seconds( $configured_bytes, $seconds_per_mb );
+		$target_close     = self::estimate_seconds( $target, $seconds_per_mb );
+		if ( \abs( $configured_close - $target_close ) <= self::MATERIALITY_MIN_CLOSE_SECONDS ) {
+			return null;
+		}
+
+		return $target;
 	}
 
 	/**
@@ -595,21 +606,20 @@ class ArchiveOperationEstimator {
 
 	/**
 	 * Which constraint actually bound the effective part-size ceiling that
-	 * compute_max_part_bytes() would return for the same inputs (#715).
+	 * compute_max_part_bytes() would return for the same inputs (#715, re-scoped by #739).
 	 *
-	 * Mirrors compute_max_part_bytes()'s own min()-of-three selection without
-	 * changing it, purely so callers can disclose *why* a narrowing happened
-	 * instead of hardcoding a single reason code regardless of which of the three
-	 * ceilings (user's configured max, the safety cap, or the throughput
-	 * objective) actually won.
+	 * Mirrors compute_max_part_bytes()'s own selection without changing it. Since
+	 * #739 removed the throughput objective from the binding path, only two reasons
+	 * remain possible: the user's own configured value, or the safety cap narrowing
+	 * it for a serious reason (#518) — never a throughput-objective variant, because
+	 * that value no longer binds anything here.
 	 *
 	 * @since 1.0.0
 	 *
 	 * @param float $slice_budget_seconds Current slice's time budget in seconds.
 	 * @param int   $user_max_bytes       User-configured max part size in bytes; 0 means no
 	 *                                    size-based ceiling requested.
-	 * @return string One of 'configured', 'safety_cap', 'throughput_objective',
-	 *                'throughput_objective_floor'.
+	 * @return string One of 'configured', 'safety_cap'.
 	 */
 	public static function part_size_bound_by( float $slice_budget_seconds, int $user_max_bytes ): string {
 		$safety_cap = self::compute_safety_cap_bytes( $slice_budget_seconds );
@@ -617,18 +627,11 @@ class ArchiveOperationEstimator {
 			return 'configured';
 		}
 
-		$throughput_target = self::materiality_gated_throughput_target_bytes( $user_max_bytes );
-		$derived_cap       = min( $safety_cap, $throughput_target );
-
-		if ( $user_max_bytes > 0 && $user_max_bytes <= $derived_cap ) {
+		if ( $user_max_bytes > 0 && $user_max_bytes <= $safety_cap ) {
 			return 'configured';
 		}
 
-		if ( $safety_cap <= $throughput_target ) {
-			return 'safety_cap';
-		}
-
-		return self::throughput_target_is_floored() ? 'throughput_objective_floor' : 'throughput_objective';
+		return 'safety_cap';
 	}
 
 	/**

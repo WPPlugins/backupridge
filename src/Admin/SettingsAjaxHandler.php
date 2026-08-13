@@ -8,6 +8,7 @@
 namespace BackupRidge\Admin;
 
 use BackupRidge\Core\FilenameTemplate;
+use BackupRidge\Retention\RetentionPreviewBuilder;
 use BackupRidge\Utils\WebhookPayloadBuilder;
 
 defined( 'ABSPATH' ) || exit;
@@ -34,6 +35,7 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_test_webhook', [ $this, 'handle_test_webhook' ] );
 		\add_action( 'wp_ajax_backupridge_validate_local_backup_subdirectory', [ $this, 'handle_validate_local_backup_subdirectory' ] );
 		\add_action( 'wp_ajax_backupridge_preview_filename_prefix', [ $this, 'handle_preview_filename_prefix' ] );
+		\add_action( 'wp_ajax_backupridge_retention_preview', [ $this, 'handle_retention_preview' ] );
 		\add_action( 'wp_ajax_backupridge_save_dashboard_preferences', [ $this, 'handle_save_dashboard_preferences' ] );
 		\add_action( 'wp_ajax_backupridge_save_dashboard_list_preferences', [ $this, 'handle_save_dashboard_list_preferences' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_onboarding', [ $this, 'handle_dismiss_onboarding' ] );
@@ -390,6 +392,105 @@ class SettingsAjaxHandler extends AjaxHandler {
 		$this->send_success(
 			[
 				'preview' => $stem,
+			]
+		);
+	}
+
+	/**
+	 * Handle retention_preview AJAX request: a read-only dry run of the retention policy the
+	 * user is about to save, against their real backup history (#414, part of epic #418).
+	 *
+	 * Deletes nothing -- runs {@see RetentionPreviewBuilder} (which only reads job records) over
+	 * the *unsaved* posted mode/values, never the currently-saved settings, so a user can see
+	 * exactly what a policy would do before clicking Save. `retention_mode: 'gfs'` is silently
+	 * folded back to count mode when the advanced_retention gate is not enabled (unlicensed Pro,
+	 * {@see SettingsManager::get_effective_retention_policy()}'s "ignored, not an error" rule so
+	 * a preview can never show GFS behavior a save would not actually apply.
+	 *
+	 * An optional `schedule_id` (#415) scopes the preview to that schedule's own job pool
+	 * (jobs with a matching schedule_id) instead of the global (no schedule_id) partition --
+	 * see {@see RetentionPreviewBuilder::preview()}'s `$schedule_id` parameter. Combined with
+	 * `retention_mode: 'inherit'`, this previews exactly what a schedule set to "inherit" would
+	 * actually do: the current global effective policy, evaluated against that schedule's own
+	 * runs.
+	 *
+	 * @since 1.35.0
+	 * @since 1.36.0 Accepts `schedule_id` and `retention_mode: 'inherit'` (#415).
+	 *
+	 * @return void
+	 */
+	public function handle_retention_preview(): void {
+		\backupridge_verify_ajax_request();
+
+		$defaults = SettingsManager::get_defaults();
+
+		$mode = isset( $_POST['retention_mode'] ) ? \sanitize_key( (string) \wp_unslash( $_POST['retention_mode'] ) ) : 'count';
+		if ( ! \in_array( $mode, [ 'count', 'gfs', 'inherit' ], true ) ) {
+			$mode = 'count';
+		}
+
+		// Per-schedule preview (#415): filters the job pool by schedule_id instead of the global
+		// (no schedule_id) partition. Absent/empty keeps the existing global preview (#414).
+		$schedule_id = isset( $_POST['schedule_id'] ) ? \sanitize_text_field( (string) \wp_unslash( $_POST['schedule_id'] ) ) : '';
+		$schedule_id = '' !== $schedule_id ? $schedule_id : null;
+
+		$count_raw = isset( $_POST['retention_count'] ) ? (int) $_POST['retention_count'] : (int) $defaults['retention_count'];
+		$count     = \max( 1, \min( 100, $count_raw ) );
+
+		// posted 'gfs' without the gate must be reported (and evaluated) as the count fallback,
+		// never echoed back as 'gfs' when it was not actually applied.
+		$effective_mode = 'count';
+		$spec           = [
+			'last'    => $count,
+			'daily'   => 0,
+			'weekly'  => 0,
+			'monthly' => 0,
+			'yearly'  => 0,
+		];
+
+		if ( 'inherit' === $mode ) {
+			// 'inherit' has no local spec of its own -- preview the same effective policy
+			// matching how Scheduler::cleanup_old_backups() calls it unconditionally.
+			$policy         = SettingsManager::get_effective_retention_policy();
+			$effective_mode = $policy['mode'];
+			$spec           = SettingsManager::get_effective_retention_spec();
+		} elseif ( 'gfs' === $mode ) {
+		}
+
+		$builder = new RetentionPreviewBuilder( $this->task_manager );
+		$runs    = $builder->preview( $spec, \wp_timezone(), $schedule_id );
+
+		// Transitively-retained baselines (#416) are counted separately from the policy's own
+		// kept set, with their own byte total, so the summary never folds "the policy asked to
+		// keep this" and "this survives only because a kept differential still depends on it"
+		// into one misleading number.
+		$reclaimed_bytes          = 0;
+		$kept_count               = 0;
+		$deleted_count            = 0;
+		$protected_baseline_count = 0;
+		$protected_baseline_bytes = 0;
+		foreach ( $runs as $run ) {
+			$reason = $run['reason'];
+			if ( RetentionPreviewBuilder::STATUS_DELETE === $run['status'] ) {
+				$reclaimed_bytes += $run['size'];
+				++$deleted_count;
+			} elseif ( 0 === \strpos( $reason, RetentionPreviewBuilder::REASON_PROTECTED_BASELINE_PREFIX ) ) {
+				$protected_baseline_bytes += $run['size'];
+				++$protected_baseline_count;
+			} else {
+				++$kept_count;
+			}
+		}
+
+		$this->send_success(
+			[
+				'mode'                     => $effective_mode,
+				'runs'                     => $runs,
+				'kept_count'               => $kept_count,
+				'deleted_count'            => $deleted_count,
+				'reclaimed_bytes'          => $reclaimed_bytes,
+				'protected_baseline_count' => $protected_baseline_count,
+				'protected_baseline_bytes' => $protected_baseline_bytes,
 			]
 		);
 	}

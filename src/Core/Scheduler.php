@@ -271,9 +271,16 @@ class Scheduler {
 		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_pre_update_snapshots' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_old_failed_jobs' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_orphaned_temp_dirs' ] );
-		// Trim the pre-update snapshot bucket right after one finalizes, not just on the
-		// daily cron -- see cleanup_pre_update_snapshots() (#780).
-		\add_action( 'backupridge_backup_finalized', [ $this, 'maybe_cleanup_pre_update_snapshots' ], 20, 1 );
+		// Trimming the pre-update snapshot bucket right after one finalizes is NOT wired via
+		// the backupridge_backup_finalized hook: that fires from inside
+		// BackupEngine::phase_finalize(), before the job's own status is persisted as
+		// complete, so cleanup_pre_update_snapshots()'s list_jobs() re-query never counted the
+		// job that had just triggered it -- the bucket steady-stated at N+1 instead of
+		// converging to keep-last-N (#867). BackupEngine::run() now calls
+		// maybe_cleanup_pre_update_snapshots() directly, right after transition_status()
+		// persists the final status (see cleanup_old_backups() call at the same site, moved
+		// there for the identical reason in #409). The daily backupridge_cleanup pass above
+		// remains a correct backstop and needs no change.
 		// Fired by BackupEngine at the start of a run: the ideal moment to notice dead weight
 		// in the directory the job is about to write several GB into (#605).
 		\add_action( 'backupridge_sweep_orphaned_temp_dirs', [ $this, 'purge_orphaned_temp_dirs' ] );
@@ -1274,8 +1281,9 @@ class Scheduler {
 			}
 			$jobs_by_id[ $job_id ] = $job_row;
 			$runs[]                = [
-				'key' => $job_id,
-				'ts'  => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+				'key'     => $job_id,
+				'ts'      => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+				'is_full' => ! TaskManager::is_differential_job( $job_row ),
 			];
 		}
 
@@ -1416,9 +1424,13 @@ class Scheduler {
 	}
 
 	/**
-	 * Hook: backupridge_backup_finalized. Trims the pre-update snapshot bucket immediately
-	 * after a pre-update snapshot completes (#780), so a burst of same-day plugin updates
-	 * self-trims instead of waiting for the next daily backupridge_cleanup pass.
+	 * Trims the pre-update snapshot bucket immediately after a pre-update snapshot completes
+	 * (#780), so a burst of same-day plugin updates self-trims instead of waiting for the
+	 * next daily backupridge_cleanup pass.
+	 *
+	 * Called directly by BackupEngine::run(), right after transition_status() persists the
+	 * job's final status -- not off the backupridge_backup_finalized hook, which fires too
+	 * early (before that persistence) for a job to count itself in its own cleanup pass (#867).
 	 *
 	 * @since 1.34.0
 	 *
@@ -1433,18 +1445,33 @@ class Scheduler {
 
 	/**
 	 *
-	 * Deletes oldest completed jobs for this schedule_id beyond retention_count.
+	 * Deletes completed jobs for this schedule_id that the given retention policy would not
+	 * keep. Routed through the same {@see RetentionPolicy} evaluator as cleanup_old_backups()
+	 * and StorageManager::enforce_retention(), so a schedule's own policy can be a plain "keep
+	 * last N" (`{last: N, daily: 0, weekly: 0, monthly: 0, yearly: 0}`), a full GFS spec, or the
+	 * global effective policy resolved by the caller at enforcement time -- see
+	 *
+	 * Same protections as cleanup_old_backups(), scoped to this schedule's own job pool: a
+	 * baseline a surviving incremental needs (#328), the newest full-site backup in this pool
+	 * (#419), a backup the user has pinned "keep forever" (#421), and the same >50%-of-partition
+	 * deletion cap (#413) so a misconfigured per-schedule policy degrades to "deleted less than
+	 * intended" rather than a surprise bulk purge.
 	 *
 	 * @since 1.0.0
+	 * @since 1.36.0 Takes a {@see RetentionPolicy} spec array instead of a bare retention_count
+	 *               int, so a schedule can carry its own GFS tiers or inherit the global
+	 *               effective policy (#415).
 	 *
-	 * @param string $schedule_id      Schedule ID.
-	 * @param int    $retention_count  Number of backups to keep.
+	 * @param string                                                      $schedule_id Schedule ID.
+	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int} $policy      Retention spec (see {@see RetentionPolicy}).
 	 * @return void
 	 */
-	public function cleanup_schedule_retention( string $schedule_id, int $retention_count ): void {
-		if ( $retention_count < 1 ) {
+	public function cleanup_schedule_retention( string $schedule_id, array $policy ): void {
+		$total = $policy['last'] + $policy['daily'] + $policy['weekly'] + $policy['monthly'] + $policy['yearly'];
+		if ( $total <= 0 ) {
 			return;
 		}
+
 		$result    = $this->task_manager->list_jobs( 1, 1000 );
 		$completed = \array_filter(
 			$result['jobs'],
@@ -1452,11 +1479,6 @@ class Scheduler {
 				$s = $j['status'] ?? '';
 				return ( 'complete' === $s || 'complete_with_warnings' === $s ) && ( $j['schedule_id'] ?? '' ) === $schedule_id;
 			}
-		);
-
-		\usort(
-			$completed,
-			fn( $a, $b ) => ( $a['created_at'] ?? 0 ) <=> ( $b['created_at'] ?? 0 )
 		);
 
 		// See cleanup_old_backups() — never prune a baseline a surviving incremental needs (#328),
@@ -1473,14 +1495,67 @@ class Scheduler {
 			$protected_stems[ $pinned_stem ] = true;
 		}
 
-		$to_delete = \max( 0, \count( $completed ) - $retention_count );
-		for ( $i = 0; $i < $to_delete; $i++ ) {
-			$job_row = $completed[ $i ];
-			$stem    = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
+		$runs       = [];
+		$jobs_by_id = [];
+		foreach ( $completed as $job_row ) {
+			$job_id = (string) ( $job_row['id'] ?? '' );
+			if ( '' === $job_id ) {
+				continue;
+			}
+			$jobs_by_id[ $job_id ] = $job_row;
+			$runs[]                = [
+				'key' => $job_id,
+				'ts'  => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+			];
+		}
+
+		$retention_policy = new RetentionPolicy( $policy, \wp_timezone() );
+		$evaluated         = $retention_policy->evaluate( $runs );
+
+		$candidate_delete = [];
+		foreach ( $evaluated['delete'] as $job_id ) {
+			$job_row = $jobs_by_id[ $job_id ] ?? null;
+			if ( null === $job_row ) {
+				continue;
+			}
+			$stem = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
 			if ( '' !== $stem && isset( $protected_stems[ $stem ] ) ) {
 				continue;
 			}
-			$this->delete_job_with_files( $job_row );
+			$candidate_delete[] = $job_id;
+		}
+
+		// Delete oldest-first, matching the pre-GFS behavior.
+		\usort(
+			$candidate_delete,
+			static function ( string $a, string $b ) use ( $jobs_by_id ): int {
+				$ts_a = (int) ( $jobs_by_id[ $a ]['backup_start_time'] ?? $jobs_by_id[ $a ]['created_at'] ?? 0 );
+				$ts_b = (int) ( $jobs_by_id[ $b ]['backup_start_time'] ?? $jobs_by_id[ $b ]['created_at'] ?? 0 );
+				return $ts_a <=> $ts_b;
+			}
+		);
+
+		// Deletion cap: mirrors cleanup_old_backups() (#413) — a misconfigured per-schedule
+		// policy must degrade to "deleted less than intended", never a surprise bulk purge.
+		$partition_size = \count( $runs );
+		if ( $partition_size > 0 && \count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
+			$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
+			if ( ! $allow_bulk ) {
+				\do_action(
+					'backupridge_retention_error',
+					\sprintf(
+						'Per-schedule retention cleanup (%s): deletion cap tripped (%d of %d runs), skipping pass',
+						$schedule_id,
+						\count( $candidate_delete ),
+						$partition_size
+					)
+				);
+				return;
+			}
+		}
+
+		foreach ( $candidate_delete as $job_id ) {
+			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
 		}
 	}
 

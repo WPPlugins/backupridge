@@ -473,12 +473,17 @@ class BackupDiscoveryService {
 	 * Derive the canonical `backup_name_stem` for an adopted/imported dataset. See
 	 * {@see StorageManager::derive_retention_run_key()}.
 	 *
+	 * Public since 1.36.0: the local Discover preview (#464) uses this as the stable per-dataset
+	 * key it hands back to the client, then re-derives from a fresh scan on register to locate the
+	 * matching dataset again -- the same "never trust the client's copy" discipline the remote
+	 * orphan panel's group_key already applies (see StorageAjaxHandler::handle_adopt_remote_backup()).
+	 *
 	 * @since 1.34.0
 	 *
 	 * @param array<int, string> $archive_paths Dataset archive paths (parts share one stem).
 	 * @return string Canonical stem, or empty string if no usable path is present.
 	 */
-	private function derive_import_backup_stem( array $archive_paths ): string {
+	public function derive_import_backup_stem( array $archive_paths ): string {
 		$first = $archive_paths[0] ?? '';
 		if ( ! is_string( $first ) || '' === $first ) {
 			return '';
@@ -490,12 +495,15 @@ class BackupDiscoveryService {
 	 * Derive the `created_at` timestamp for an adopted/imported job from its archive files'
 	 * actual mtimes, rather than the moment it was adopted (#429 item 2).
 	 *
+	 * Public since 1.36.0: the local Discover preview (#464) shows this same archive-mtime value
+	 * as the "Modified" column, rather than reading filemtime() a second time with its own copy.
+	 *
 	 * @since 1.34.0
 	 *
 	 * @param array<int, string> $archive_paths Dataset archive paths.
 	 * @return int Unix timestamp; falls back to the current time if no mtime is readable.
 	 */
-	private function derive_import_created_at( array $archive_paths ): int {
+	public function derive_import_created_at( array $archive_paths ): int {
 		$oldest = null;
 		foreach ( $archive_paths as $path ) {
 			if ( ! is_string( $path ) || '' === $path ) {

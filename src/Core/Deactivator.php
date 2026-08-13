@@ -32,6 +32,7 @@ class Deactivator {
 		'backupridge_cleanup',
 		'backupridge_health_check',
 		'backupridge_scheduled_backup',
+		FoundingOfferFlagChecker::CRON_HOOK,
 	];
 
 	/**

@@ -419,6 +419,21 @@ class TaskManager {
 	 * @return array<int, string> Baseline stems that must not be pruned while a dependent exists.
 	 */
 	public function get_protected_baseline_stems(): array {
+		return array_keys( $this->get_protected_baseline_details() );
+	}
+
+	/**
+	 * Same protection set as {@see get_protected_baseline_stems()}, but keyed with the
+	 * timestamp of the (newest, if more than one) differential that establishes protection for
+	 * each baseline stem -- used to label a transitively-retained baseline distinctly in the
+	 * retention preview instead of folding it into the generic "protected" reason (#416).
+	 *
+	 * @since 1.36.0
+	 *
+	 * @return array<string, int> Protected baseline stem => backup_start_time (or created_at)
+	 *                            of the dependent differential that protects it.
+	 */
+	public function get_protected_baseline_details(): array {
 		$result = $this->list_jobs( 1, 1000 );
 		$jobs   = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
 
@@ -459,12 +474,18 @@ class TaskManager {
 		// Precise per-stream protection: a surviving differential protects exactly the
 		// baseline job it points at (#341). A baseline whose id equals its own baseline_id
 		// (a full run tags itself) does not self-protect — only a *differential* dependent does.
+		// When more than one differential depends on the same baseline, attribute protection to
+		// the newest one (#416) — the most relevant "required by" date to surface to the user.
 		foreach ( $complete as $entry ) {
 			if ( 'differential' !== $entry['role'] || '' === $entry['baseline_id'] ) {
 				continue;
 			}
-			if ( isset( $stem_by_id[ $entry['baseline_id'] ] ) ) {
-				$protected[ $stem_by_id[ $entry['baseline_id'] ] ] = true;
+			if ( ! isset( $stem_by_id[ $entry['baseline_id'] ] ) ) {
+				continue;
+			}
+			$stem = $stem_by_id[ $entry['baseline_id'] ];
+			if ( ! isset( $protected[ $stem ] ) || $entry['time'] > $protected[ $stem ] ) {
+				$protected[ $stem ] = $entry['time'];
 			}
 		}
 
@@ -488,7 +509,9 @@ class TaskManager {
 			foreach ( $complete as $entry ) {
 				if ( 'differential' === $entry['role'] && '' === $entry['baseline_id'] ) {
 					if ( null !== $current_baseline ) {
-						$protected[ $current_baseline ] = true;
+						if ( ! isset( $protected[ $current_baseline ] ) || $entry['time'] > $protected[ $current_baseline ] ) {
+							$protected[ $current_baseline ] = $entry['time'];
+						}
 					}
 					continue;
 				}
@@ -498,7 +521,7 @@ class TaskManager {
 			}
 		}
 
-		return array_keys( $protected );
+		return $protected;
 	}
 
 	/**
@@ -712,6 +735,7 @@ class TaskManager {
 		\delete_option( 'backupridge_job_' . $job_id );
 		\delete_option( 'backupridge_checkpoints_' . $job_id );
 		\delete_option( 'backupridge_status_' . $job_id );
+		\delete_option( 'backupridge_verify_' . $job_id );
 		// Removes the shared upload-state option and, for a parallel run (#272), the
 		// destination-scoped option and status record each worker kept.
 		$destinations = [];

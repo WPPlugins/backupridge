@@ -214,4 +214,24 @@ abstract class AbstractProvider {
 	protected function get_config( string $key, mixed $default = null ): mixed {
 		return $this->config[ $key ] ?? $default;
 	}
+
+	/**
+	 * Human-readable label for this destination, for admin-facing messages (notices, job
+	 * log entries) that need to name which storage provider they're about (#424).
+	 *
+	 * Falls back to the configured type, then the class name, so a destination missing its
+	 * user-set name still gets an identifiable label rather than an empty string.
+	 *
+	 * @since 1.35.2
+	 *
+	 * @return string
+	 */
+	public function get_display_name(): string {
+		$name = isset( $this->config['name'] ) && is_string( $this->config['name'] ) ? \trim( $this->config['name'] ) : '';
+		if ( '' !== $name ) {
+			return $name;
+		}
+		$type = isset( $this->config['type'] ) && is_string( $this->config['type'] ) ? \trim( $this->config['type'] ) : '';
+		return '' !== $type ? $type : static::class;
+	}
 }

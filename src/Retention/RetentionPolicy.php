@@ -34,32 +34,52 @@ final class RetentionPolicy {
 	private const REASON_NO_POLICY = 'no-retention-policy';
 
 	/**
+	 * Anchor strategy: the bucket's slot is always the newest run in it, regardless of
+	 * whether that run is a full backup or a differential. Used by `daily`/`weekly` -- they
+	 * exist for granularity, and the resulting restore chain is short and local (#416).
+	 */
+	private const ANCHOR_NEWEST_RUN = 'newest';
+
+	/**
+	 * Anchor strategy: the bucket's slot is the newest *full* backup in it, when at least one
+	 * exists; only a bucket containing exclusively differentials falls back to the newest run.
+	 * Used by `monthly`/`yearly` -- a long-term archive should be a self-contained
+	 * single-archive restore, not a multi-archive chain (#416).
+	 */
+	private const ANCHOR_PREFER_FULL = 'prefer_full';
+
+	/**
 	 * Tier definitions in the order they are evaluated (finest to coarsest).
-	 * Each entry names the spec key, the label used in the "keep" reason,
-	 * and the PHP date() bucket format (applied in the configured timezone).
+	 * Each entry names the spec key, the label used in the "keep" reason, the PHP date()
+	 * bucket format (applied in the configured timezone), and the anchor strategy used to pick
+	 * which run in a selected bucket receives that tier's "keep" reason (#416).
 	 *
-	 * @var array<int, array{spec_key:string,label:string,format:string}>
+	 * @var array<int, array{spec_key:string,label:string,format:string,anchor:string}>
 	 */
 	private const TIERS = [
 		[
 			'spec_key' => 'daily',
 			'label'    => 'daily',
 			'format'   => 'Y-m-d',
+			'anchor'   => self::ANCHOR_NEWEST_RUN,
 		],
 		[
 			'spec_key' => 'weekly',
 			'label'    => 'weekly',
 			'format'   => 'o-\WW',
+			'anchor'   => self::ANCHOR_NEWEST_RUN,
 		],
 		[
 			'spec_key' => 'monthly',
 			'label'    => 'monthly',
 			'format'   => 'Y-m',
+			'anchor'   => self::ANCHOR_PREFER_FULL,
 		],
 		[
 			'spec_key' => 'yearly',
 			'label'    => 'yearly',
 			'format'   => 'Y',
+			'anchor'   => self::ANCHOR_PREFER_FULL,
 		],
 	];
 
@@ -92,7 +112,14 @@ final class RetentionPolicy {
 	/**
 	 * Decide which runs to keep and which are deletion candidates.
 	 *
-	 * @param array<int, array{key: string, ts: int}> $runs Backup runs (any order).
+	 * @param array<int, array{key: string, ts: int, is_full?: bool}> $runs Backup runs (any
+	 *                                                                order). `is_full` is
+	 *                                                                optional and defaults to
+	 *                                                                true (a caller that has not
+	 *                                                                been updated to pass it
+	 *                                                                reproduces pre-#416
+	 *                                                                newest-run-anchors-bucket
+	 *                                                                behavior for every tier).
 	 * @return array{keep: array<string, string>, delete: array<int, string>}
 	 */
 	public function evaluate( array $runs ): array {
@@ -103,7 +130,13 @@ final class RetentionPolicy {
 			];
 		}
 
-		$sorted = $runs;
+		$sorted = array_map(
+			static function ( array $run ): array {
+				$run['is_full'] = ! array_key_exists( 'is_full', $run ) || (bool) $run['is_full'];
+				return $run;
+			},
+			$runs
+		);
 		usort( $sorted, [ $this, 'compare_runs' ] );
 
 		$total = $this->spec['last'] + $this->spec['daily'] + $this->spec['weekly'] + $this->spec['monthly'] + $this->spec['yearly'];
@@ -129,28 +162,27 @@ final class RetentionPolicy {
 			$keep[ $sorted[ $i ]['key'] ] = self::REASON_KEEP_LAST;
 		}
 
-		// Walk each tier newest -> oldest, keeping the first run seen in
-		// every not-yet-filled bucket, until the tier's bucket count is used.
+		// Walk each tier newest -> oldest, taking the first N distinct buckets. Which run
+		// within a taken bucket receives the tier's "keep" reason depends on the tier's anchor
+		// strategy (#416): `daily`/`weekly` always anchor the newest run in the bucket;
+		// `monthly`/`yearly` anchor the newest *full* backup in the bucket when one exists,
+		// falling back to the newest run only when the bucket is all differentials.
 		foreach ( self::TIERS as $tier ) {
 			$count = $this->spec[ $tier['spec_key'] ];
 			if ( 0 >= $count ) {
 				continue;
 			}
 
-			$seen_buckets = [];
-			foreach ( $sorted as $run ) {
-				if ( count( $seen_buckets ) >= $count ) {
+			$used = 0;
+			foreach ( $this->group_into_buckets( $sorted, $tier['format'] ) as $bucket ) {
+				if ( $used >= $count ) {
 					break;
 				}
+				++$used;
 
-				$bucket = $this->bucket_key( $run['ts'], $tier['format'] );
-				if ( isset( $seen_buckets[ $bucket ] ) ) {
-					continue;
-				}
-				$seen_buckets[ $bucket ] = true;
-
-				if ( ! isset( $keep[ $run['key'] ] ) ) {
-					$keep[ $run['key'] ] = $tier['label'] . ' ' . $bucket;
+				$anchor = $this->select_bucket_anchor( $bucket['runs'], $tier['anchor'] );
+				if ( ! isset( $keep[ $anchor['key'] ] ) ) {
+					$keep[ $anchor['key'] ] = $tier['label'] . ' ' . $bucket['bucket'];
 				}
 			}
 		}
@@ -202,6 +234,60 @@ final class RetentionPolicy {
 		$date = new \DateTimeImmutable( '@' . $ts );
 		$date = $date->setTimezone( $this->tz );
 		return $date->format( $format );
+	}
+
+	/**
+	 * Group a newest -> oldest sorted run list into contiguous buckets for a tier's date
+	 * format, preserving newest -> oldest order both across buckets and within each bucket.
+	 *
+	 * Contiguity holds because bucket key is a monotonic function of ts and $runs is already
+	 * ts-sorted: every run belonging to a given calendar bucket (day/week/month/year) sits
+	 * together in the sorted list, with no other bucket's run interleaved.
+	 *
+	 * @param array<int, array{key: string, ts: int, is_full: bool}> $sorted_runs Runs, newest -> oldest.
+	 * @param string                                                 $format      PHP date() bucket format.
+	 * @return array<int, array{bucket: string, runs: array<int, array{key: string, ts: int, is_full: bool}>}>
+	 */
+	private function group_into_buckets( array $sorted_runs, string $format ): array {
+		$buckets       = [];
+		$current_key   = null;
+		$current_index = -1;
+
+		foreach ( $sorted_runs as $run ) {
+			$bucket = $this->bucket_key( $run['ts'], $format );
+			if ( $bucket !== $current_key ) {
+				$current_key = $bucket;
+				++$current_index;
+				$buckets[ $current_index ] = [
+					'bucket' => $bucket,
+					'runs'   => [],
+				];
+			}
+			$buckets[ $current_index ]['runs'][] = $run;
+		}
+
+		return $buckets;
+	}
+
+	/**
+	 * Select which run within a chosen bucket anchors it -- i.e. receives the tier's "keep"
+	 * reason and is the run whose selection "uses up" that bucket slot (#416).
+	 *
+	 * @param array<int, array{key: string, ts: int, is_full: bool}> $bucket_runs Runs in the
+	 *                                                                bucket, newest -> oldest.
+	 * @param string                                                 $strategy    One of the
+	 *                                                                self::ANCHOR_* constants.
+	 * @return array{key: string, ts: int, is_full: bool}
+	 */
+	private function select_bucket_anchor( array $bucket_runs, string $strategy ): array {
+		if ( self::ANCHOR_PREFER_FULL === $strategy ) {
+			foreach ( $bucket_runs as $run ) {
+				if ( $run['is_full'] ) {
+					return $run;
+				}
+			}
+		}
+		return $bucket_runs[0];
 	}
 
 	/**

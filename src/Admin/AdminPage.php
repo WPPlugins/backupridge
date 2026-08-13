@@ -32,6 +32,7 @@ class AdminPage {
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_health_advisory_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_settings_drift_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_parallel_uploads_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_error_notice' ], 1 );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_update_backup_warning' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_storage_unavailable_notice' ] );
@@ -39,6 +40,7 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_settings_drift_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_parallel_uploads_suggestion_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_review_request_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
 
 		\add_filter(
 			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
@@ -405,6 +407,97 @@ class AdminPage {
 		}
 		\update_user_meta( \get_current_user_id(), 'backupridge_settings_drift_notice_dismissed_at', \time() );
 		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-settings' ) );
+		exit;
+	}
+
+	/**
+	 * Show a dismissible notice naming the destination and message behind the most recent
+	 * retention-pass failure, backed by {@see \BackupRidge\Storage\RetentionErrorNotifier}
+	 * (#424). Before this, `backupridge_retention_error` had no listener at all, so a
+	 * destination whose retention pass failed on every run (expired token, revoked bucket
+	 * permission) looked identical to one succeeding — storage quietly filled with nothing
+	 * ever pruned, and the user found out only when an unrelated upload later failed.
+	 *
+	 * Dismissal is keyed to the error's own timestamp rather than a fixed snooze window: a
+	 * user who dismisses today's failure should still see tomorrow's, even a day later, but
+	 * must not see the same one twice.
+	 *
+	 * @since 1.35.2
+	 *
+	 * @return void
+	 */
+	public function maybe_show_retention_error_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+
+		$error = \BackupRidge\Storage\RetentionErrorNotifier::get_last_error();
+		if ( null === $error ) {
+			return;
+		}
+
+		$dismissed_time = (int) \get_user_meta( \get_current_user_id(), 'backupridge_retention_error_notice_dismissed_time', true );
+		if ( $dismissed_time === $error['time'] ) {
+			return;
+		}
+
+		$message = '' !== $error['provider']
+			? \sprintf(
+				/* translators: 1: storage destination name, 2: error message. */
+				\__( 'A retention cleanup pass on "%1$s" failed: %2$s. Old backups may not be pruned there until this is resolved.', 'backupridge' ),
+				$error['provider'],
+				$error['message']
+			)
+			: \sprintf(
+				/* translators: %s: error message. */
+				\__( 'A retention cleanup pass failed: %s. Old backups may not be pruned until this is resolved.', 'backupridge' ),
+				$error['message']
+			);
+
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_retention_error', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_dismiss_retention_error'
+		);
+		?>
+		<div class="notice notice-warning is-dismissible backupridge-retention-error-notice">
+			<p><?php echo \esc_html( $message ); ?></p>
+			<p>
+				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
+					<?php \esc_html_e( 'Dismiss', 'backupridge' ); ?>
+				</a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Persist dismissal of the retention-error admin notice, keyed to that specific error's
+	 * timestamp so a later failure still surfaces.
+	 *
+	 * @since 1.35.2
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_retention_error_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_retention_error'] ) || '1' !== $_GET['backupridge_dismiss_retention_error'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_retention_error' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$error        = \BackupRidge\Storage\RetentionErrorNotifier::get_last_error();
+		$dismiss_time = null !== $error ? $error['time'] : \time();
+		\update_user_meta( \get_current_user_id(), 'backupridge_retention_error_notice_dismissed_time', $dismiss_time );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
 		exit;
 	}
 
@@ -1757,9 +1850,21 @@ class AdminPage {
 			'archive_count_many'      => \__( '%d archives', 'backupridge' ),
 
 			// Discover / queue / backup flow toasts.
-			'scanning_backups' => \__( 'Scanning for backups...', 'backupridge' ),
-			/* translators: 1: registered count, 2: skipped count */
-			'scan_complete_summary' => \__( 'Scan complete. Registered %1$d, skipped %2$d.', 'backupridge' ),
+			'scanning_backups' => \__( 'Searching…', 'backupridge' ),
+			/* translators: %d: number of local backups found that are not yet in Backup History */
+			'local_scan_found'          => \__( 'Found %d backup(s) not in your history.', 'backupridge' ),
+			'local_scan_none_found'     => \__( 'No backups found here that are not already in your history.', 'backupridge' ),
+			'local_scan_col_backup'     => \__( 'Backup', 'backupridge' ),
+			'local_scan_col_modified'   => \__( 'Modified', 'backupridge' ),
+			'local_scan_col_parts'      => \__( 'Parts', 'backupridge' ),
+			'local_scan_col_size'       => \__( 'Size', 'backupridge' ),
+			'local_scan_badge_foreign'  => \__( 'Different site', 'backupridge' ),
+			'local_scan_register'         => \__( 'Add to Backup History', 'backupridge' ),
+			'local_scan_register_foreign' => \__( 'Adopt from another site…', 'backupridge' ),
+			'local_scan_registering'      => \__( 'Adding…', 'backupridge' ),
+			'local_scan_registered'       => \__( 'Backup added to Backup History.', 'backupridge' ),
+			'local_scan_register_failed'  => \__( 'Could not add this backup.', 'backupridge' ),
+			'local_scan_register_confirm' => \__( 'This backup does not match this site\'s name. Adopt it anyway?', 'backupridge' ),
 			'backup_queued'         => \__( 'Backup queued.', 'backupridge' ),
 			/* translators: %d: queue position */
 			'backup_queued_position' => \__( 'Backup queued (position %d).', 'backupridge' ),

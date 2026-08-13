@@ -547,32 +547,126 @@
   }
 
   /**
-   * Scan the server for unregistered backup datasets. Shared by the same entry
-   * points as handleImportBackupTrigger() above.
+   * Render the read-only preview returned by backupridge_preview_local_backups (#464): one row
+   * per unregistered local dataset, with a per-row action that registers just that one — the
+   * dashboard counterpart of backupridge-storage.js's renderOrphanResults(). A foreign-classified
+   * dataset gets the warning-styled "Adopt from another site…" action instead of the primary
+   * "Add to Backup History" one; both route through the same click handler, since the server
+   * (not this render) decides whether a confirmation step is required.
+   *
+   * @param {HTMLElement} panel Container for the results table.
+   * @param {Array} items Preview items from the AJAX response.
+   * @return {void}
+   */
+  function renderLocalScanResults(panel, items) {
+    if (!panel) return;
+    if (!items || items.length === 0) {
+      panel.innerHTML = '<p class="backupridge-text-secondary">' + domEscapeHtml(t('local_scan_none_found', 'No backups found here that are not already in your history.')) + '</p>';
+      panel.style.display = '';
+      return;
+    }
+    var rows = items.map(function(item) {
+      var modified = item.modified ? new Date(item.modified * 1000).toLocaleString() : '';
+      var size = (backupridgeAdmin.Dashboard && backupridgeAdmin.Dashboard.formatSize) ? backupridgeAdmin.Dashboard.formatSize(item.total_size) : String(item.total_size);
+      var foreignBadge = item.foreign ? ' <span class="backupridge-badge backupridge-badge--warning">' + domEscapeHtml(t('local_scan_badge_foreign', 'Different site')) + '</span>' : '';
+      var btnClass = item.foreign ? 'backupridge-btn--warning' : 'backupridge-btn--primary';
+      var btnLabel = item.foreign ? t('local_scan_register_foreign', 'Adopt from another site…') : t('local_scan_register', 'Add to Backup History');
+      return '<tr data-local-scan-stem="' + domEscapeAttr(item.stem) + '">' +
+        '<td>' + domEscapeHtml(item.display_name) + foreignBadge + '</td>' +
+        '<td>' + domEscapeHtml(modified) + '</td>' +
+        '<td>' + domEscapeHtml(String(item.part_count)) + '</td>' +
+        '<td>' + domEscapeHtml(size) + '</td>' +
+        '<td><button type="button" class="backupridge-btn ' + btnClass + ' backupridge-btn--sm backupridge-local-scan-register" data-stem="' + domEscapeAttr(item.stem) + '">' + domEscapeHtml(btnLabel) + '</button></td>' +
+        '</tr>';
+    }).join('');
+    panel.innerHTML = '<div class="backupridge-table-container"><table class="backupridge-table backupridge-table--local-scan">' +
+      '<thead><tr>' +
+      '<th>' + domEscapeHtml(t('local_scan_col_backup', 'Backup')) + '</th>' +
+      '<th>' + domEscapeHtml(t('local_scan_col_modified', 'Modified')) + '</th>' +
+      '<th>' + domEscapeHtml(t('local_scan_col_parts', 'Parts')) + '</th>' +
+      '<th>' + domEscapeHtml(t('local_scan_col_size', 'Size')) + '</th>' +
+      '<th></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    panel.style.display = '';
+    panel.querySelectorAll('.backupridge-local-scan-register').forEach(function(btn) {
+      btn.addEventListener('click', handleRegisterLocalBackupClick);
+    });
+  }
+
+  /**
+   * Handle a per-row "Add to Backup History" / "Adopt from another site…" click from the local
+   * Discover preview (#464). Always sends unconfirmed first; the server answers
+   * `requires_confirmation` only for a foreign-classified dataset (mirroring
+   * backupridge-storage.js's handleAdoptForeignOrphanClick() -- a foreign match is always a guess
+   * the user must confirm, never a threshold to cross), and this retries with `confirmed` once
+   * the user accepts the server's message via window.confirm.
+   *
+   * @param {Event} e Click event from a `.backupridge-local-scan-register` button.
+   * @return {void}
+   */
+  function handleRegisterLocalBackupClick(e) {
+    var btn = e.currentTarget;
+    var stem = btn.getAttribute('data-stem');
+    if (!stem) return;
+
+    var send = function(confirmed) {
+      btn.disabled = true;
+      var originalText = btn.textContent;
+      btn.textContent = t('local_scan_registering', 'Adding…');
+      var payload = { stem: stem };
+      if (confirmed) payload.confirmed = '1';
+      backupridgeAdmin.Core.ajax('backupridge_register_local_backup', payload, function(res) {
+        btn.disabled = false;
+        btn.textContent = originalText;
+        if (!res || !res.success) {
+          var msg = (res && res.data && res.data.message) ? res.data.message : t('local_scan_register_failed', 'Could not add this backup.');
+          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+          return;
+        }
+        if (res.data && res.data.requires_confirmation) {
+          if (window.confirm(res.data.message || t('local_scan_register_confirm', 'This backup does not match this site\'s name. Adopt it anyway?'))) {
+            send(true);
+          }
+          return;
+        }
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('success', (res.data && res.data.message) || t('local_scan_registered', 'Backup added to Backup History.'));
+        }
+        var row = btn.closest('tr');
+        if (row && row.parentNode) row.parentNode.removeChild(row);
+        if (backupridgeAdmin.Dashboard && backupridgeAdmin.Dashboard.loadBackupList) {
+          backupridgeAdmin.Dashboard.loadBackupList(1);
+        }
+      });
+    };
+
+    send(false);
+  }
+
+  /**
+   * Scan the server for unregistered backup datasets and render a read-only, classified preview
+   * (#464) -- registering any one of them is a separate, explicitly-confirmed click via
+   * handleRegisterLocalBackupClick(), the same preview-then-act model the remote orphan panel
+   * uses. Shared by the same entry points as handleImportBackupTrigger() above.
    *
    * @param {HTMLElement} scanBackupsBtn The clicked trigger, disabled for the duration of the scan.
    * @return {void}
    */
   function handleScanBackupsTrigger(scanBackupsBtn) {
     scanBackupsBtn.disabled = true;
-    if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('info', t('scanning_backups', 'Scanning for backups...'));
-    backupridgeAdmin.Core.ajax('backupridge_scan_unregistered_backups', {}, function(res) {
+    if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('info', t('scanning_backups', 'Searching…'));
+    var panel = document.getElementById('backupridge-local-scan-results');
+    backupridgeAdmin.Core.ajax('backupridge_preview_local_backups', {}, function(res) {
       scanBackupsBtn.disabled = false;
       if (res && res.success) {
-        const reg = (res.data && res.data.registered) || 0;
-        const skip = (res.data && res.data.skipped) || 0;
+        const items = (res.data && res.data.items) || [];
+        if (panel) renderLocalScanResults(panel, items);
         if (backupridgeAdmin.Toast) {
-          backupridgeAdmin.Toast.show(
-            'success',
-            formatWithTwoInts(
-              t('scan_complete_summary', 'Scan complete. Registered %1$d, skipped %2$d.'),
-              reg,
-              skip
-            )
-          );
-        }
-        if (backupridgeAdmin.Dashboard && backupridgeAdmin.Dashboard.loadBackupList) {
-          backupridgeAdmin.Dashboard.loadBackupList(1);
+          if (items.length > 0) {
+            backupridgeAdmin.Toast.show('info', formatWithInt(t('local_scan_found', 'Found %d backup(s) not in your history.'), items.length));
+          } else {
+            backupridgeAdmin.Toast.show('success', t('local_scan_none_found', 'No backups found here that are not already in your history.'));
+          }
         }
       } else {
         const msg = (res && res.data && res.data.message) ? res.data.message : t('scan_failed', 'Scan failed.');
@@ -2523,10 +2617,26 @@
       var pinnedBadge = job.pinned
         ? '<span class="backupridge-badge backupridge-badge--pinned" title="' + domEscapeAttr(t('pin', 'Pin (keep forever)')) + '"><span class="dashicons dashicons-sticky"></span> ' + domEscapeHtml(t('pinned_badge', 'Pinned')) + '</span>'
         : '';
+      // GFS retention tier badge (#414): legible after the fact, not just at configuration
+      // time. Absent (null) outside GFS mode and for runs kept only via keep-last/no-policy.
+      var retentionTierLabels = {
+        daily: t('retention_tier_daily', 'Daily'),
+        weekly: t('retention_tier_weekly', 'Weekly'),
+        monthly: t('retention_tier_monthly', 'Monthly'),
+        yearly: t('retention_tier_yearly', 'Yearly'),
+        protected_baseline: t('retention_tier_protected_baseline', 'Protected baseline')
+      };
+      // A transitively-retained baseline (#416) carries the specific "(required by <date>
+      // differential)" detail in job.retention_reason -- surfaced as a tooltip so the compact
+      // badge label stays consistent with the other GFS tier badges.
+      var retentionTierTitle = job.retention_reason ? ' title="' + domEscapeAttr(job.retention_reason) + '"' : '';
+      var retentionTierBadge = (job.retention_tier && retentionTierLabels[job.retention_tier])
+        ? '<span class="backupridge-badge backupridge-badge--retention-tier backupridge-badge--retention-tier-' + job.retention_tier.replace(/_/g, '-') + '"' + retentionTierTitle + '>' + domEscapeHtml(retentionTierLabels[job.retention_tier]) + '</span>'
+        : '';
       var sizeTitleAttr = ptsTitle ? ' title="' + domEscapeAttr(ptsTitle) + '"' : '';
       row.innerHTML =
         '<td><input type="checkbox" class="backupridge-history-row-select" data-job-id="' + job.id + '" aria-label="' + t('select_backup_row', 'Select') + '"></td>' +
-        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + (pinnedBadge ? ' ' + pinnedBadge : '') + '</div></td>' +
+        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + (pinnedBadge ? ' ' + pinnedBadge : '') + (retentionTierBadge ? ' ' + retentionTierBadge : '') + '</div></td>' +
         '<td>' + componentsStr + '</td>' +
         '<td class="backupridge-cell-duration">' + durationStr + '</td>' +
         '<td class="backupridge-cell-size"' + sizeTitleAttr + '>' + sizeStr + '</td>' +

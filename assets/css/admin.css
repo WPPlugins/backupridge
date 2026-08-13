@@ -409,6 +409,65 @@ a.backupridge-btn--secondary:focus-visible {
   color: var(--backupridge-warning);
 }
 
+/* ── GFS retention tier badge in backup history (#414) ── */
+.backupridge-badge--retention-tier {
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  padding: 1px var(--backupridge-space-sm);
+  vertical-align: baseline;
+  background: var(--backupridge-primary-light);
+  color: var(--backupridge-primary);
+}
+
+.backupridge-badge--retention-tier-protected-baseline {
+  background: var(--backupridge-warning-light);
+  color: var(--backupridge-warning);
+}
+
+/* ── Tiered retention (GFS) settings block (#414) ── */
+.backupridge-retention-gfs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: var(--backupridge-space-md);
+  max-width: 560px;
+}
+
+.backupridge-retention-gfs-grid .backupridge-form-group__input-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.backupridge-retention-gfs-summary {
+  font-weight: 600;
+  margin-top: var(--backupridge-space-sm);
+}
+
+.backupridge-retention-preview-results {
+  margin-top: var(--backupridge-space-md);
+}
+
+.backupridge-retention-preview-row--deleted {
+  opacity: 0.65;
+}
+
+/* ── Transitively-retained baseline row/badge in the retention preview (#416) ── */
+.backupridge-retention-preview-row--protected-baseline {
+  background: var(--backupridge-warning-light);
+}
+
+.backupridge-badge--protected-baseline {
+  background: var(--backupridge-warning-light);
+  color: var(--backupridge-warning);
+}
+
+.backupridge-retention-preview-footer {
+  font-weight: 600;
+  margin-top: var(--backupridge-space-sm);
+}
+
 .backupridge-badge--pinned .dashicons {
   font-size: 14px;
   width: 14px;
@@ -3473,6 +3532,15 @@ input[type="range"].backupridge-input::-moz-range-thumb {
 }
 
 .backupridge-storage-card__orphans .backupridge-table-container {
+  margin: 0;
+}
+
+/* ── Discover local backups: preview-then-act results (#464) ── */
+.backupridge-local-scan-results {
+  margin: 0 var(--backupridge-space-lg) var(--backupridge-space-md);
+}
+
+.backupridge-local-scan-results .backupridge-table-container {
   margin: 0;
 }
 

@@ -191,4 +191,21 @@ interface ArchiveHandlerInterface {
 	 *             either outcome).
 	 */
 	public function get_open_part_entry_count(): int;
+
+	/**
+	 * List entry names in a finished archive part, read-only.
+	 *
+	 * Sibling to count_entries() (#885): an integer count cannot distinguish "every
+	 * file present once" from "one file present N times" -- N duplicate entries
+	 * mask N missing ones behind an identical total. Callers use this to verify
+	 * identity (which names are actually present) rather than just quantity.
+	 *
+	 * @param string $part_path Path to a finished (closed) archive part.
+	 * @return array<int, string>|null Entry names, or null if they could not be
+	 *              determined on this host -- callers must skip identity
+	 *              verification entirely in that case, the same as count_entries()'s
+	 *              -1 sentinel, rather than risk a false failure from an
+	 *              inconclusive read.
+	 */
+	public function list_entry_names( string $part_path ): ?array;
 }

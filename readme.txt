@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.35.1
+Stable tag: 1.36.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -42,6 +42,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Restore is not a paywall.** Restore, including component selection and migration receive, ships in this plugin at no cost — and archives are self-describing, so they restore on a brand-new install too.
 * **Per-destination truth.** If a backup reaches two destinations and fails a third, the job says exactly that — no false green checkmarks.
 * **Real logs.** Every job writes a readable log you can view and download, plus a one-click diagnostics bundle for support.
+* **We publish our restore tests.** Every release goes through an automated backup → wipe → restore drill; results are public at [backupridge.com/restore-log](https://backupridge.com/restore-log).
 
 = Free Features =
 
@@ -54,6 +55,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Restore** — Restore from a local backup, remote storage, or an uploaded archive, with component-level selection (database, themes, plugins, uploads, core) so you only restore what you need.
 * **Site migration (receive)** — Bring another WordPress site into this one: upload its backup archive via Import Backup on the Dashboard (split/multi-part archives supported) and restore it — old domain URLs are replaced with this site's URL automatically. The Migrate admin page handles live site-to-site transfer (receiving a push sent from BackupRidge Pro, plus history).
 * **WP-CLI discover/import** — `wp backupridge discover` scans for archives already placed under `wp-content/uploads/backupridge/backups/` (e.g. copied over via `scp`) and registers them in Backup History; `wp backupridge import <path>` does the same for a single archive file anywhere on disk. Both are the scriptable equivalent of the Dashboard's "Discover local backups" / "Import Backup" buttons — useful for disaster-recovery runbooks that rebuild a site entirely from the command line.
+* **WP-CLI remote orphan scan/delete** — `wp backupridge remote-orphans scan <provider-id>` lists archives on a remote storage destination that this site's Backup History no longer tracks, classified by likely cause; `wp backupridge remote-orphans delete <provider-id> <group-key>` removes one such group after confirmation (`--yes` to skip). The scriptable equivalent of the Dashboard's remote orphan scan, for agencies managing storage across many sites from the command line.
 * **Dashboard** — View backup status, history, progress, and logs. Start, stop, continue, or retry backups from the admin UI.
 * **Backup watchdog** — A cron-based watchdog recovers backups that stall due to missed cron events or loopback failures.
 * **Custom backup filenames** — Choose a filename prefix (BackupRidge, site URL, or site name) with automatic date/time stamping.
@@ -71,6 +73,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Backup verification** — SHA-256 integrity checks on every archive part after backup completes.
 * **System cron integration** — Managed system cron setup and WP-CLI commands for triggering and automating backups, instead of relying on WP-Cron.
 * **Custom filename templates** — Build filenames from placeholders (`{type}`, `{seq}`, and more) instead of a fixed prefix.
+* **Tiered (GFS) retention** — Grandfather-Father-Son backup retention: keep a shrinking set of daily, weekly, monthly, and yearly backups instead of only the most recent N, with per-schedule overrides and a live preview of exactly what a policy would keep and delete before you save it.
 
 = Requirements =
 
@@ -93,7 +96,7 @@ Yes — this is the problem BackupRidge was built around. A backup runs as a ser
 
 = Does restoring cost anything, or is it locked behind a license? =
 
-Restore ships in this plugin at no cost, with no nags in the middle of it: full-site restore, component selection (database, themes, plugins, uploads, core), restore from remote storage, and restore of uploaded archives are all included. Each archive embeds a self-describing manifest, so it can be restored on a fresh WordPress install — you are never locked out of your own backups.
+Restore ships in this plugin at no cost, with no nags in the middle of it: full-site restore, component selection (database, themes, plugins, uploads, core), restore from remote storage, and restore of uploaded archives are all included. Each archive embeds a self-describing manifest, so it can be restored on a fresh WordPress install — you are never locked out of your own backups. We don't just claim restore works — every release runs an automated backup → wipe → restore drill, with results published at [backupridge.com/restore-log](https://backupridge.com/restore-log).
 
 = Where are backups stored? =
 
@@ -133,11 +136,11 @@ Install WordPress and BackupRidge on the new host, then get the backup archive o
 
 = I'm switching from BackWPup — what do I need to know? =
 
-Scheduled backups, restore, and uploading each backup to several destinations at once are all included in the free version. S3, R2, FTP, SFTP, and local storage need no upgrade; Google Drive, Dropbox, and OneDrive require Pro — the same split BackWPup applies in its paid plans. Keep the backup archives made by your old plugin until BackupRidge has completed a few scheduled runs and you have verified a restore. Releases are incremental and changelog-driven: every version ships with a full changelog entry (see below), and settings are migrated automatically on update.
+Scheduled backups, restore, and uploading each backup to several destinations at once are all included in the free version. S3, R2, FTP, SFTP, and local storage need no upgrade; Google Drive, Dropbox, and OneDrive require Pro — the same split BackWPup applies in its paid plans. Keep the backup archives made by your old plugin until BackupRidge has completed a few scheduled runs and you have verified a restore. Releases are incremental and changelog-driven: every version ships with a full changelog entry (see below), and settings are migrated automatically on update. Full walkthrough: [backupridge.com/docs/switching/backwpup](https://backupridge.com/docs/switching/backwpup).
 
 = I'm switching from All-in-One WP Migration — is there a size limit? =
 
-No. BackupRidge has no size caps on backups, imports, or restores in any version. Large sites are handled by splitting archives into numbered parts and resuming from checkpoints, not by limiting how much data you can move. Backups are standard ZIP archives that any unzip tool can open — there is no proprietary format. Existing `.wpress` archives can't be imported, though: start with a fresh BackupRidge backup of your site instead.
+No. BackupRidge has no size caps on backups, imports, or restores in any version. Large sites are handled by splitting archives into numbered parts and resuming from checkpoints, not by limiting how much data you can move. Backups are standard ZIP archives that any unzip tool can open — there is no proprietary format. Existing `.wpress` archives can't be imported, though: start with a fresh BackupRidge backup of your site instead. Full walkthrough: [backupridge.com/docs/switching/aiowm](https://backupridge.com/docs/switching/aiowm).
 
 = How does archive splitting work? =
 
@@ -158,6 +161,12 @@ If uploads fail above a certain chunk size (for example above 8 MB), increase PH
 * `post_max_size = 24M`
 
 Then set **Settings → Upload → Upload chunk size** to a value below those limits (8 MB in this example). Keep `post_max_size` higher than `upload_max_filesize`.
+
+= What is tiered (GFS) retention, and how many backups does it actually keep? =
+
+By default, retention just keeps the most recent N backups and deletes the rest. [BackupRidge Pro](https://backupridge.com/pricing) adds Grandfather-Father-Son (GFS) tiered retention: instead of one flat count, you set a count for each of five tiers — the last N backups, plus daily, weekly, monthly, and yearly. A single backup can satisfy several tiers at once and is stored only once, so this stays cheap on storage even though it spans a long history.
+
+Worked example: with daily scheduled backups and no tiered retention, a year of backups means 365 archives to store. With the default tiered policy (keep the last 1, 7 daily, 4 weekly, and 6 monthly), you instead keep about 18 archives at any one time — the last week in full daily detail, the last month or so in weekly snapshots, and roughly six months of history in monthly snapshots — with older backups outside those tiers pruned automatically as new ones arrive. Settings → Retention has a Preview button that shows exactly which existing backups a policy would keep and delete before you save it, and changes nothing until you do.
 
 = What is the difference between this plugin and BackupRidge Pro? =
 
@@ -278,6 +287,20 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.36.0 =
+**Tiered (GFS) backup retention (Premium), stronger archive/restore verification, and license-signature hardening.**
+
+* Feature: (Premium) Grandfather-Father-Son (GFS) tiered retention -- keep a shrinking set of daily, weekly, monthly, and yearly backups instead of only the most recent N, configurable globally and per schedule, with a live "keeps ~N backups" summary and a Preview button that shows exactly which existing backups a policy would keep and delete before you save it.
+* Changed: Backup History rows now show a tier badge (daily/weekly/monthly/yearly/keep-last) explaining why a GFS-retained backup was kept.
+* Feature: New `wp backupridge remote-orphans scan`/`delete` WP-CLI commands list and remove untracked remote archives, the scriptable equivalent of the Dashboard's remote orphan scan -- useful for agencies managing storage across many sites.
+* Feature: Backups now embed a per-file identity manifest in the archive, and post-backup verification checks it by name against the archive's actual contents -- catching a missing or duplicated file that a simple entry-count check could miss.
+* Feature: Restoring from a local backup now verifies every archive part is present, readable, and non-empty before extraction starts, instead of proceeding on an archive set that quietly lost a part after the backup finished.
+* Fix: Archive part-path verification now cross-checks the writer's reported parts against what's actually on disk, closing a gap where a corrupted part list could still pass verification.
+* Changed: "Discover local backups" now previews what it would import before making changes, and skips backup files that belong to a different site.
+* Fix: A failed retention pass is now surfaced to admins and in the job log instead of failing silently.
+* Changed: License-gated settings (incremental backups, encryption, GFS retention) are now consistently gated on license state across every settings screen.
+* Changed: License responses from the update server are now checked against an Ed25519 signature when using the default license server URL (log-only for now -- a bad signature is recorded but doesn't change plugin behavior yet).
+
 = 1.35.1 =
 **Reliability fixes for Pro license activation and the dashboard.**
 
@@ -304,28 +327,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: Database restores on MariaDB hosts now commit the final imported table reliably; previously the last table in the dump could fail to persist even though the restore reported success.
 * Fix: Backup time-remaining estimates no longer turn far too pessimistic while files are still being scanned, the "throughput is decaying" advisory is no longer raised when a phase is nearly finished, and its suggested remedy now says when the upload part size is already at your host's measured floor.
 
-= 1.34.1 =
-**Bugfix release.**
-
-* Fix: The WordPress.org listing correctly shows "BackupRidge Pro" again (a packaging bug had rewritten it to "BackupRidge Advanced").
-* Fix: Pinning or unpinning a completed backup no longer corrupts its displayed Duration.
-* Fix: The "leftover job temp" advisory no longer counts a running job's own working files as debris from a failed job.
-* Fix: The "throughput is decaying" health advisory no longer false-fires during the upload phase on a steady, bursty multipart transfer.
-
-= 1.34.0 =
-**Pre-update snapshots with one-click rollback, cross-site adopt/restore, encryption key export, and a ZIP-only archive format.**
-
-* Feature: Pre-update snapshots -- before a plugin, theme, or core update runs (including unattended WP-Cron auto-updates), the plugin takes an automatic snapshot; a new Restore Points widget lets you roll back to it in one click.
-* Feature: (Premium) Export and back up the archive-encryption key on its own, so encrypted archives stay restorable even after a fresh WordPress install.
-* Feature: New `wp backupridge discover`/`import` WP-CLI commands register existing archive files already on disk as restorable jobs.
-* Feature: The adopt flow now recognizes and can restore backups authored by another site or domain -- a rebuilt site, a host move, or a custom filename prefix.
-* Feature: Onboarding wizard adds a dedicated "I'm restoring or moving an existing site" branch alongside the fresh-setup path.
-* Changed: Backup archives are now ZIP-only; tar.gz support has been removed following its part-convergence and resumption issues.
-* Changed: Restore and migration now correct the site URL immediately after the database import, before the full search-and-replace sweep runs.
-* Changed: Imported and adopted jobs now persist their full backup manifest for accurate URL and table-prefix detection during restore.
-* Fix: A backup that finished archiving could be incorrectly marked failed over entries that were re-archived but not actually a problem.
-* Fix: Skipped-file counts are now reported correctly across a backup that resumes more than once.
-* Fix: R2/S3 multipart upload completion failures now surface the storage provider's actual error in the job log instead of a generic message.
-* Fix: The onboarding wizard now reliably resumes instead of restarting.
-
-For the complete version history, see the plugin's SVN changelog.
+For the complete version history (including 1.34.1 and earlier), see the plugin's SVN changelog.

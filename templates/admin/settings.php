@@ -1092,7 +1092,8 @@ defined( 'ABSPATH' ) || exit;
 					<span class="backupridge-collapsible__icon dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
 				</button>
 				<div id="backupridge-section-retention" class="backupridge-collapsible__content" role="region">
-					<div class="backupridge-form-group">
+
+					<div class="backupridge-form-group" id="backupridge-retention-count-setting">
 						<label for="backupridge-retention-count" class="backupridge-form-group__label">
 							<?php esc_html_e( 'Keep recent backups:', 'backupridge' ); ?>
 						</label>
@@ -1101,6 +1102,24 @@ defined( 'ABSPATH' ) || exit;
 							<?php esc_html_e( 'Older backups beyond this count will be automatically deleted.', 'backupridge' ); ?>
 						</p>
 					</div>
+
+						<?php
+						backupridge_render_feature_offer(
+							array(
+								'id'          => 'backupridge-retention-gfs-feature-offer',
+								'class'       => 'backupridge-offer--retention-gfs',
+								'icon'        => 'dashicons-backup',
+								'label'       => __( 'Tiered retention (GFS)', 'backupridge' ),
+								'description' => __( 'Keep a shrinking set of older backups automatically -- recent days, then weeks, months, and years -- instead of only the last N.', 'backupridge' ),
+								'features'    => array(
+									__( 'Daily, weekly, monthly, and yearly tiers, each with its own count.', 'backupridge' ),
+									__( 'A single backup can anchor several tiers and is stored once.', 'backupridge' ),
+									__( 'Preview exactly what a policy keeps and deletes before you save it.', 'backupridge' ),
+								),
+								'campaign'    => 'offer-retention-gfs',
+							)
+						);
+						?>
 
 					<div class="backupridge-form-group">
 						<label for="backupridge-log-retention" class="backupridge-form-group__label">

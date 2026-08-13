@@ -692,18 +692,23 @@ function backupridge_should_show_offsite_card(): bool {
 }
 
 /**
- * Whether the founding-member waitlist campaign is currently active.
+ * Whether the founding-member offer campaign is currently active.
  *
- * Controls the default destination of backupridge_get_store_url(). Flip via the
- * `backupridge_founding_offer_active` filter (or override BACKUPRIDGE_STORE_URL directly)
- * once regular checkout goes live and the offer ends.
+ * Controls the default destination of backupridge_get_store_url(). The default consults
+ * FoundingOfferFlagChecker's cached remote flag (#364) when one has been fetched, so the
+ * installed base can be flipped from /get-pro to /pricing at launch via a single server-side
+ * change; otherwise (no cache yet) it defaults to true, matching the offer's current state.
+ * Flip per-site via the `backupridge_founding_offer_active` filter (or override
+ * BACKUPRIDGE_STORE_URL directly), which always has the final say over the remote value.
  *
  * @since 1.29.0
  *
- * @return bool True while CTAs should route to the /get-pro waitlist.
+ * @return bool True while CTAs should route to the /get-pro offer page.
  */
 function backupridge_founding_offer_active(): bool {
-	return (bool) apply_filters( 'backupridge_founding_offer_active', true );
+	$remote  = \BackupRidge\Core\FoundingOfferFlagChecker::get_cached_value();
+	$default = null !== $remote ? $remote : true;
+	return (bool) apply_filters( 'backupridge_founding_offer_active', $default );
 }
 
 /**

@@ -1075,8 +1075,14 @@ class StorageManager {
 	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int}|null $spec Optional. GFS
 	 *                                                 spec from {@see SettingsManager::get_effective_retention_spec()}.
 	 *                                                 When null, $retention_count drives count mode.
+	 * @param array<string, bool>|null                                         $is_full_map     Optional. Stem => is-full-backup, from
+	 *                                                                                           {@see get_complete_job_is_full_map()} (#416).
+	 *                                                                                           Feeds RetentionPolicy's monthly/yearly
+	 *                                                                                           full-over-differential bucket anchoring; a
+	 *                                                                                           stem absent from the map defaults to full
+	 *                                                                                           (RetentionPolicy's own safe default).
 	 */
-	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null, ?array $spec = null ): void {
+	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null, ?array $spec = null, ?array $is_full_map = null ): void {
 		if ( null === $spec && $retention_count <= 0 ) {
 			return;
 		}
@@ -1129,8 +1135,9 @@ class StorageManager {
 				}
 				$groups_by_key[ $key ] = $group;
 				$runs[]                = [
-					'key' => $key,
-					'ts'  => self::resolve_group_decision_ts( $group, $run_map ),
+					'key'     => $key,
+					'ts'      => self::resolve_group_decision_ts( $group, $run_map ),
+					'is_full' => $is_full_map[ $key ] ?? true,
 				];
 			}
 
@@ -1183,7 +1190,8 @@ class StorageManager {
 							'Retention: deletion cap tripped (%d of %d runs), skipping pass',
 							count( $candidate_delete ),
 							$partition_size
-						)
+						),
+						$provider
 					);
 					return;
 				}
@@ -1233,14 +1241,15 @@ class StorageManager {
 							'Retention: failed to delete %s (group %s); remaining parts of this group left in place',
 							$id,
 							$key
-						)
+						),
+						$provider
 					);
 					continue 2;
 				}
 			}
 		} catch ( \Throwable $e ) {
 			// Retention failure is non-fatal; log but continue.
-			\do_action( 'backupridge_retention_error', $e->getMessage() );
+			\do_action( 'backupridge_retention_error', $e->getMessage(), $provider );
 		}
 	}
 
@@ -1252,7 +1261,7 @@ class StorageManager {
 	 *
 	 * @since 1.30.0
 	 *
-	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}}
+	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>, is_full_map: array<string, bool>, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}}
 	 */
 	private function get_retention_context(): array {
 		$settings        = \get_option( 'backupridge_settings', [] );
@@ -1270,6 +1279,7 @@ class StorageManager {
 			'trusted_stems'   => $trusted_stems,
 			'protected_stems' => $protected_stems,
 			'run_map'         => $run_map,
+			'is_full_map'     => $this->get_complete_job_is_full_map(),
 			'spec'            => SettingsManager::get_effective_retention_spec(),
 		];
 	}
@@ -1344,7 +1354,8 @@ class StorageManager {
 					$context['trusted_stems'],
 					$context['protected_stems'],
 					$context['run_map'],
-					$context['spec']
+					$context['spec'],
+					$context['is_full_map']
 				);
 			}
 
@@ -1386,7 +1397,8 @@ class StorageManager {
 					$context['trusted_stems'],
 					$context['protected_stems'],
 					$context['run_map'],
-					$context['spec']
+					$context['spec'],
+					$context['is_full_map']
 				);
 			}
 
@@ -1695,6 +1707,53 @@ class StorageManager {
 	}
 
 	/**
+	 * Companion to {@see get_complete_job_run_map()}: stem => whether the job is a full backup
+	 * (as opposed to a differential), for the same complete-job pool. Feeds RetentionPolicy's
+	 * `is_full` run field (#416) so the remote retention path can apply the same
+	 * full-over-differential monthly/yearly bucket preference as the local path.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @return array<string, bool> is_full keyed by stem. Empty when TaskManager is unavailable.
+	 */
+	private function get_complete_job_is_full_map(): array {
+		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return [];
+		}
+
+		try {
+			$task_manager = new \BackupRidge\Core\TaskManager();
+			$result       = $task_manager->list_jobs( 1, 1000 );
+		} catch ( \Throwable $e ) {
+			return [];
+		}
+
+		$jobs = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+		$map  = [];
+		foreach ( $jobs as $job ) {
+			if ( ! is_array( $job ) ) {
+				continue;
+			}
+			$j_status = $job['status'] ?? '';
+			if ( 'complete' !== $j_status && 'complete_with_warnings' !== $j_status ) {
+				continue;
+			}
+			$stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$stem = $job['backup_name'];
+			}
+			if ( '' === $stem ) {
+				continue;
+			}
+			$map[ $stem ] = ! \BackupRidge\Core\TaskManager::is_differential_job( $job );
+		}
+
+		return $map;
+	}
+
+	/**
 	 * Detect remote archive groups that exist in $provider's storage but are not tracked by a
 	 * complete job record on this site, classified by likely cause.
 	 *
@@ -1977,6 +2036,23 @@ class StorageManager {
 	 */
 	public static function is_adoptable_orphan_class( string $classification ): bool {
 		return \in_array( $classification, self::ADOPTABLE_ORPHAN_CLASSES, true );
+	}
+
+	/**
+	 * Whether an orphan classification may be offered a delete action.
+	 *
+	 * Exposed so callers listing orphan groups (e.g. the WP-CLI scan command, #463) can mark each
+	 * row deletable from the same single source of truth {@see delete_orphan_group()} enforces,
+	 * rather than duplicating {@see self::DELETABLE_ORPHAN_CLASSES}. Delete itself still re-checks
+	 * this server-side regardless; this only decides what a listing reports.
+	 *
+	 * @since 1.36.0
+	 *
+	 * @param string $classification One of the self::ORPHAN_CLASS_* constants.
+	 * @return bool
+	 */
+	public static function is_deletable_orphan_class( string $classification ): bool {
+		return \in_array( $classification, self::DELETABLE_ORPHAN_CLASSES, true );
 	}
 
 	/**
