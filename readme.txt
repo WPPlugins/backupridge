@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.36.1
+Stable tag: 1.36.2
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -287,6 +287,11 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.36.2 =
+**Bug fix: plugin update check.**
+
+* Fix: (Premium) The Pro update check could store WordPress's plugin-update data in an unexpected format once a newer BackupRidge version was available, which caused site errors and hid other plugins' pending updates. The update data now keeps the structure WordPress expects, and any affected data is repaired automatically on the next update check.
+
 = 1.36.1 =
 **Bug fixes: Quick Connect cloud storage, incremental backup verification, and settings UI.**
 
@@ -319,22 +324,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: URL Search & Replace now sits next to Restore Points on the dashboard and stays collapsed until needed.
 * Fix: The plugin build process no longer strips required files from the live plugin folder when preparing distribution copies.
 
-= 1.35.0 =
-**Confirm before uninstall deletes your data, plus dist-build and uninstall fixes.**
-
-* Feature: Deleting the plugin with "Remove data on uninstall" enabled now asks for confirmation before wiping local backups and settings, and lets you opt in to also deleting backups from any configured remote storage destinations.
-* Fix: Uninstalling the plugin no longer wipes settings and local backups when "Remove data on uninstall" is left disabled.
-* Fix: The free-build packaging step now includes the minified JS for the pre-update snapshot, Restore Points, and migration features, which were missing from the distributed build and could leave those admin screens broken.
-
-= 1.34.3 =
-**Bugfix release.**
-
-* Fix: WordPress admin pages load normally again in the free version. Versions 1.34.0 through 1.34.2 registered an admin hook for a feature that is not part of the free build, which prevented wp-admin from loading while the plugin was active. The website frontend and scheduled backups were not affected.
-
-= 1.34.2 =
-**Bugfix release.**
-
-* Fix: Database restores on MariaDB hosts now commit the final imported table reliably; previously the last table in the dump could fail to persist even though the restore reported success.
-* Fix: Backup time-remaining estimates no longer turn far too pessimistic while files are still being scanned, the "throughput is decaying" advisory is no longer raised when a phase is nearly finished, and its suggested remedy now says when the upload part size is already at your host's measured floor.
-
-For the complete version history (including 1.34.1 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.35.0 and earlier), see the plugin's SVN changelog.
