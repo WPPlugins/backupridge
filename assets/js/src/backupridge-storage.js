@@ -9,7 +9,7 @@
   window.backupridgeAdmin = window.backupridgeAdmin || {};
   backupridgeAdmin.Storage = backupridgeAdmin.Storage || {};
 
-  var state = { selectedType: null, editingProviderId: null, pendingDeleteId: null };
+  var state = { selectedType: null, editingProviderId: null, pendingDeleteId: null, testsInProgress: {} };
 
   var SENTINEL_KEEP = 'BACKUPRIDGE_KEEP_EXISTING';
 
@@ -605,8 +605,19 @@
   function handleTestClick(e) {
     var id = e.currentTarget.getAttribute('data-provider-id');
     if (!id) return;
+    // Guard against a stray double-click (or a click racing another in-flight test for the
+    // same provider) sending a second concurrent backupridge_test_storage request (#970).
+    if (state.testsInProgress[id]) return;
+    state.testsInProgress[id] = true;
+    var btn = e.currentTarget;
+    btn.disabled = true;
     backupridgeAdmin.Core.ajax('backupridge_test_storage', { provider_id: id }, function(res) {
-      if (window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers && window.backupridgeAdmin.settings.storage_providers[id]) {
+      delete state.testsInProgress[id];
+      btn.disabled = false;
+      // code 409 means a concurrent test was already running for this provider (#970) --
+      // nothing was actually tested, so the cached status must not be flipped to unavailable.
+      var locked = !res.success && res.data && res.data.code === 409;
+      if (!locked && window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers && window.backupridgeAdmin.settings.storage_providers[id]) {
         window.backupridgeAdmin.settings.storage_providers[id].status = res.success ? 'available' : 'unavailable';
       }
       refreshGrid();

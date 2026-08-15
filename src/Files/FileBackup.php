@@ -415,14 +415,25 @@ class FileBackup {
 					'effective'  => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
 					'bound_by'   => $part_size_bound_by ?? ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
 				];
+				// Name the actual mechanism (#989): the close-fit question is no longer
+				// always judged against this slice's own pacing budget -- it can be
+				// judged against a learned tolerance instead, which is evidence the
+				// operator should see, not just "this slice's time budget" again.
+				$close_fit_basis = ArchiveOperationEstimator::close_fit_tolerance_basis( $this->resumption->get_slice_budget_seconds() );
+				$basis_phrase    = [
+					ArchiveOperationEstimator::CLOSE_FIT_BASIS_KILL_WINDOW      => __( 'a close at the configured size would not fit before this host has been observed to kill a slice', 'backupridge' ),
+					ArchiveOperationEstimator::CLOSE_FIT_BASIS_TOLERATED_WINDOW => __( 'a close at the configured size would not fit within the longest slice this host has been observed to complete', 'backupridge' ),
+					ArchiveOperationEstimator::CLOSE_FIT_BASIS_PACING_SLICE     => __( 'a single close at the configured size would not fit this slice\'s time budget', 'backupridge' ),
+				][ $close_fit_basis ] ?? __( 'a single close at the configured size would not fit this slice\'s time budget', 'backupridge' );
 				$this->status->log(
 					$job_id,
 					'info',
 					sprintf(
-						/* translators: 1: effective max part size, 2: configured max part size, 3: measured close throughput in seconds per MB */
-						__( 'Part size capped to %1$s this slice (configured max %2$s) -- a single close at the configured size would not fit this slice\'s time budget, measured close throughput %3$.2f s/MB.', 'backupridge' ),
+						/* translators: 1: effective max part size, 2: configured max part size, 3: reason phrase naming the evidence basis, 4: measured close throughput in seconds per MB */
+						__( 'Part size capped to %1$s this slice (configured max %2$s) -- %3$s, measured close throughput %4$.2f s/MB.', 'backupridge' ),
 						size_format( $max_size_bytes, 2 ),
 						size_format( $max_size_mb * 1024 * 1024, 2 ),
+						$basis_phrase,
 						ArchiveOperationEstimator::get_close_seconds_per_mb()
 					)
 				);

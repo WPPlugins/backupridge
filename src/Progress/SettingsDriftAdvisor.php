@@ -233,6 +233,13 @@ class SettingsDriftAdvisor {
 	 * effective configuration is a combination of presets, and naming one would
 	 * misdescribe it.
 	 *
+	 * Written for a non-technical reader deciding between "Apply recommended
+	 * settings" and "Dismiss" (#957): knobs are named by their Settings-page field
+	 * labels with units (never raw option keys), and the message states what keeping
+	 * the current values risks, what accepting changes, and when dismissing is fine.
+	 * Must stay plain text: the admin notice renders it through esc_html() and the
+	 * advisory email sends it verbatim as the body.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param array<string, array{current: mixed, suggested: mixed}> $drift            Drifted knobs from detect_io_constrained_drift().
@@ -242,29 +249,107 @@ class SettingsDriftAdvisor {
 	private static function build_message( array $drift, ?float $measured_io_mbps ): string {
 		$knob_descriptions = [];
 		foreach ( $drift as $knob => $values ) {
-			$knob_descriptions[] = sprintf( '%s (%s → %s)', $knob, $values['current'], $values['suggested'] );
+			$knob_descriptions[] = sprintf(
+				/* translators: %1$s: setting name as shown on the Settings page, %2$s: currently saved value, %3$s: recommended value. */
+				__( '%1$s from %2$s to %3$s', 'backupridge' ),
+				self::knob_label( $knob ),
+				self::format_knob_value( $knob, $values['current'] ),
+				self::format_knob_value( $knob, $values['suggested'] )
+			);
 		}
 
 		$intro = null !== $measured_io_mbps
 			? sprintf(
 				/* translators: %s: measured sustained disk write throughput in MB/s. */
-				__( 'Your backups are writing at ~%s MB/s, measured across real runs on this host.', 'backupridge' ),
+				__( 'Backup performance check: during recent backups, this server wrote backup data at about %s MB/s.', 'backupridge' ),
 				number_format_i18n( $measured_io_mbps, 2 )
 			)
-			: __( 'This host has measured disk throughput slower than several saved settings assume.', 'backupridge' );
+			: __( 'Backup performance check: recent backups show this server writes backup data more slowly than your saved settings expect.', 'backupridge' );
 
-		$knob_list = sprintf(
-			/* translators: %1$d: number of settings, %2$s: comma-separated "name (from -> to)" list. */
+		$risk = sprintf(
+			/* translators: %d: number of affected settings. */
 			_n(
-				'%1$d saved setting is looser than that measurement supports: %2$s.',
-				'%1$d saved settings are looser than that measurement supports: %2$s.',
+				'%d of your saved backup settings is tuned for a faster server than that, which makes backups more likely to slow down your site, hit server time limits, or fail partway through.',
+				'%d of your saved backup settings are tuned for a faster server than that, which makes backups more likely to slow down your site, hit server time limits, or fail partway through.',
 				count( $drift ),
 				'backupridge'
 			),
-			count( $drift ),
-			implode( ', ', $knob_descriptions )
+			count( $drift )
 		);
 
-		return __( 'Settings drift: ', 'backupridge' ) . $intro . ' ' . $knob_list . ' ' . __( 'Apply recommended settings to bring them in line.', 'backupridge' );
+		$decision = __( 'Accepting the recommendation resizes each backup step to match the speed this server can actually sustain, so backups are more likely to finish reliably; the trade-off is that a backup may take somewhat longer. What gets backed up stays exactly the same, and you can change any setting back later. If your backups already complete without problems, you can dismiss this and keep your current settings.', 'backupridge' );
+
+		$knob_list = sprintf(
+			/* translators: %s: semicolon-separated list of "Setting name from X to Y" items. */
+			__( 'Recommended changes: %s.', 'backupridge' ),
+			implode( '; ', $knob_descriptions )
+		);
+
+		return $intro . ' ' . $risk . ' ' . $decision . ' ' . $knob_list;
+	}
+
+	/**
+	 * Map a drifted option key to the field label the Settings page shows for it, so
+	 * the advisory names things the reader can actually find in the UI (#957). Falls
+	 * back to the raw key for a knob the map does not know (a new drift source must
+	 * add its label here).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $knob Option key as reported by the drift sources.
+	 * @return string Human-readable label.
+	 */
+	private static function knob_label( string $knob ): string {
+		$labels = [
+			'db_chunk_size'        => __( 'Rows per chunk', 'backupridge' ),
+			'db_insert_buffer_kb'  => __( 'INSERT buffer size', 'backupridge' ),
+			'file_batch_size'      => __( 'File batch size', 'backupridge' ),
+			'upload_chunk_size_mb' => __( 'Upload chunk size', 'backupridge' ),
+			'backup_intensity'     => __( 'Backup intensity', 'backupridge' ),
+			'archive_max_size_mb'  => __( 'Maximum archive size', 'backupridge' ),
+		];
+
+		return $labels[ $knob ] ?? $knob;
+	}
+
+	/**
+	 * Format a drifted knob's value for display: numbers get locale formatting and
+	 * the unit the Settings page shows next to the field; backup_intensity values map
+	 * to their Settings-page option labels (#957).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $knob  Option key as reported by the drift sources.
+	 * @param mixed  $value Saved or suggested value.
+	 * @return string Human-readable value.
+	 */
+	private static function format_knob_value( string $knob, $value ): string {
+		if ( 'backup_intensity' === $knob ) {
+			$intensity_labels = [
+				'unrestricted' => __( 'Unrestricted', 'backupridge' ),
+				'light'        => __( 'Light pacing', 'backupridge' ),
+				'moderate'     => __( 'Moderate pacing', 'backupridge' ),
+				'aggressive'   => __( 'Aggressive pacing', 'backupridge' ),
+			];
+			return $intensity_labels[ (string) $value ] ?? (string) $value;
+		}
+
+		$formatted = is_numeric( $value ) ? number_format_i18n( (float) $value ) : (string) $value;
+
+		$units = [
+			'db_insert_buffer_kb'  => __( 'KB', 'backupridge' ),
+			'upload_chunk_size_mb' => __( 'MB', 'backupridge' ),
+			'archive_max_size_mb'  => __( 'MB', 'backupridge' ),
+		];
+		if ( isset( $units[ $knob ] ) ) {
+			return sprintf(
+				/* translators: %1$s: formatted number, %2$s: unit (KB/MB). */
+				__( '%1$s %2$s', 'backupridge' ),
+				$formatted,
+				$units[ $knob ]
+			);
+		}
+
+		return $formatted;
 	}
 }

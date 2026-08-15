@@ -107,8 +107,9 @@ class OptionPersistence {
 			} else {
 				$existing = \get_option( $option, null );
 			}
-			// Read-back success: stored value matches exactly (WordPress returns unserialized value).
-			if ( null !== $existing && $existing === $value ) {
+			// Read-back success: stored value represents the requested value (see below for
+			// why this cannot be a plain strict comparison).
+			if ( null !== $existing && self::stored_value_matches( $existing, $value ) ) {
 				return;
 			}
 			++$attempt;
@@ -138,5 +139,31 @@ class OptionPersistence {
 			)
 		);
 		// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+	}
+
+	/**
+	 * Whether a stored option value represents the requested value after the wp_options round trip.
+	 *
+	 * WordPress stores scalar option values as strings (true → '1', 1723612800 → '1723612800'),
+	 * so once the row exists a fresh process reads back a string and a strict `===` against a
+	 * non-string scalar can never succeed — update_option() keeps reporting "unchanged" (false)
+	 * and the retry loop throws even though the option is correct (#978). Mirror core's
+	 * `_is_equal_database_value()`: scalars compare by their DB-bound string form; arrays and
+	 * objects round-trip through serialization intact and still compare strictly.
+	 *
+	 * @since 1.37.0
+	 *
+	 * @param mixed $stored    Value read back from get_option().
+	 * @param mixed $requested Value passed to persist_with_retry().
+	 * @return bool
+	 */
+	private static function stored_value_matches( $stored, $requested ): bool {
+		if ( $stored === $requested ) {
+			return true;
+		}
+		if ( \is_scalar( $stored ) && \is_scalar( $requested ) ) {
+			return (string) $stored === (string) $requested;
+		}
+		return false;
 	}
 }

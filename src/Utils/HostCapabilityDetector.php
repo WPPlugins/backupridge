@@ -325,10 +325,10 @@ class HostCapabilityDetector {
 
 		$suggestions = $baselines[ $preset_id ] ?? $baselines['default'];
 
-		// Memory-aware upload chunk.
-		if ( $mem_bytes > 0 && $mem_bytes < 128 * 1024 * 1024 ) {
-			$suggestions['upload_chunk_size_mb'] = 1;
-		} elseif ( $mem_bytes > 0 && $mem_bytes < 256 * 1024 * 1024 ) {
+		// Memory-aware upload chunk. Never below 5: a 5 MB in-memory chunk fits even a
+		// 64 MB PHP limit, and anything smaller fails S3-family multipart's 5 MiB part
+		// minimum at CompleteMultipartUpload — after uploading all the data (#959).
+		if ( $mem_bytes > 0 && $mem_bytes < 256 * 1024 * 1024 ) {
 			$suggestions['upload_chunk_size_mb'] = min( (int) $suggestions['upload_chunk_size_mb'], 5 );
 		}
 
@@ -372,16 +372,23 @@ class HostCapabilityDetector {
 	}
 
 	/**
-	 * Per-preset baseline settings, keyed by preset id (must stay broadly aligned with
-	 * SettingsManager::get_presets()). Single source of truth for suggest_settings()
-	 * and detect_io_constrained_drift() (#639) so the two never quote different
-	 * io_constrained figures for the same knob.
+	 * Per-preset baseline settings, keyed by preset id. THE single source of truth for
+	 * every recommendation path: SettingsManager::get_presets() reads its settings
+	 * arrays from here (#960 — the two tables had drifted, giving "Apply recommended"
+	 * materially worse survival odds than the same-named UI preset), and
+	 * suggest_settings() / detect_io_constrained_drift() (#639) consume it directly so
+	 * no two paths can quote different figures for the same knob.
+	 *
+	 * The upload_chunk_size_mb value never goes below 5 in any preset: S3-compatible services
+	 * reject multipart parts under 5 MiB at CompleteMultipartUpload, after all data
+	 * has been uploaded (#959). ChunkedUploader clamps at runtime as the last line of
+	 * defense, but the recommendation must not steer users into the clamp.
 	 *
 	 * @since 1.0.0
 	 *
 	 * @return array<string, array<string, mixed>> Preset id => flat settings array.
 	 */
-	private static function preset_baselines(): array {
+	public static function preset_baselines(): array {
 		return [
 			'low_ram'     => [
 				'archive_max_size_mb'      => 250,
@@ -394,7 +401,7 @@ class HostCapabilityDetector {
 				'resume_interval_min'      => 60,
 				'resume_interval_max'      => 900,
 				'resume_max_attempts'      => 50,
-				'upload_chunk_size_mb'     => 2,
+				'upload_chunk_size_mb'     => 5,
 				'compression_level'        => 3,
 			],
 			'slow'        => [
@@ -408,7 +415,7 @@ class HostCapabilityDetector {
 				'resume_interval_min'      => 180,
 				'resume_interval_max'      => 900,
 				'resume_max_attempts'      => 50,
-				'upload_chunk_size_mb'     => 1,
+				'upload_chunk_size_mb'     => 5,
 				'compression_level'        => 2,
 			],
 			'io_constrained' => [
@@ -423,8 +430,12 @@ class HostCapabilityDetector {
 				'resume_interval_initial'  => 240,
 				'resume_interval_min'      => 240,
 				'resume_interval_max'      => 900,
-				'resume_max_attempts'      => 50,
-				'upload_chunk_size_mb'     => 1,
+				// The resume-heaviest host class: the #582 field host passed resumption #49
+				// mid-run, and since #549 sitting at the attempts limit for a streak of
+				// slices hard-aborts the job — 50 here vs 500 in the UI preset was the
+				// completed-vs-aborted difference #960 was filed about.
+				'resume_max_attempts'      => 500,
+				'upload_chunk_size_mb'     => 5,
 				'compression_level'        => 2,
 			],
 			'large_site'  => [
@@ -437,9 +448,9 @@ class HostCapabilityDetector {
 				'resume_interval_initial'  => 180,
 				'resume_interval_min'      => 120,
 				'resume_interval_max'      => 900,
-				'resume_max_attempts'      => 50,
+				'resume_max_attempts'      => 500,
 				'upload_chunk_size_mb'     => 5,
-				'compression_level'        => 4,
+				'compression_level'        => 3,
 			],
 			'default'     => [
 				'archive_max_size_mb'      => 100,
@@ -462,10 +473,10 @@ class HostCapabilityDetector {
 				'file_batch_size'          => 500,
 				'backup_intensity'         => 'unrestricted',
 				'resumption_slice_seconds' => 0,
-				'resume_interval_initial'  => 60,
+				'resume_interval_initial'  => 120,
 				'resume_interval_min'      => 60,
 				'resume_interval_max'      => 900,
-				'resume_max_attempts'      => 100,
+				'resume_max_attempts'      => 300,
 				'upload_chunk_size_mb'     => 10,
 				'compression_level'        => 6,
 			],

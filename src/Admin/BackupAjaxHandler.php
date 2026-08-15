@@ -400,7 +400,6 @@ class BackupAjaxHandler extends AjaxHandler {
 				],
 				409
 			);
-			return;
 		}
 		if ( 'queued' === $result['action'] ) {
 			$job      = $result['job'];
@@ -754,7 +753,6 @@ class BackupAjaxHandler extends AjaxHandler {
 				],
 				409
 			);
-			return;
 		}
 		if ( 'queued' === $result['action'] ) {
 			$new_job  = $result['job'];

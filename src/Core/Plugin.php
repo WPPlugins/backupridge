@@ -402,7 +402,9 @@ class Plugin {
 			$migration_ajax->register_hooks();
 		}
 
-		\BackupRidge\Reporting\SimpleWebhookNotifier::register();
+		// Advanced (multi-endpoint) webhook dispatcher takes over the backupridge_send_webhook
+		// behavior when the `reporting` feature is not enabled (#911). Exactly one handler is ever
+			\BackupRidge\Reporting\SimpleWebhookNotifier::register();
 
 		// Founding-offer remote flag checker (#364): background-refreshed, short-TTL cache
 		// feeding backupridge_founding_offer_active() so CTA routing can flip across the

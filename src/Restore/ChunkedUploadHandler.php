@@ -103,20 +103,21 @@ class ChunkedUploadHandler {
 	}
 
 	/**
-	 * Get (and create) the upload directory with .htaccess deny-all.
+	 * Get (and create) the upload directory with deny-all web-access hardening.
+	 *
+	 * Runs backupridge_harden_directory() on every call (idempotent) so existing installs
+	 * with a legacy Apache 2.2-only .htaccess are upgraded to the dual 2.2/2.4 rules and
+	 * get web.config + index.php (#935).
 	 *
 	 * @since 1.0.0
 	 *
 	 * @return string Absolute path to upload directory.
 	 */
 	public function get_upload_dir(): string {
-		if ( ! is_dir( $this->upload_dir ) ) {
+		if ( \function_exists( 'backupridge_harden_directory' ) ) {
+			\backupridge_harden_directory( $this->upload_dir, true );
+		} elseif ( ! is_dir( $this->upload_dir ) ) {
 			wp_mkdir_p( $this->upload_dir );
-			$htaccess = $this->upload_dir . '/.htaccess';
-			if ( ! file_exists( $htaccess ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Intentional .htaccess for uploads directory security.
-				file_put_contents( $htaccess, "Deny from all\n" );
-			}
 		}
 		return $this->upload_dir;
 	}

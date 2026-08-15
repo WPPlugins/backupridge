@@ -999,13 +999,11 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$job_id = \sanitize_text_field( \wp_unslash( $_POST['job_id'] ?? '' ) );
 		if ( empty( $job_id ) ) {
 			\wp_send_json_error( [ 'message' => \__( 'Missing job_id.', 'backupridge' ) ], 400 );
-			return;
 		}
 
 		$job = $this->task_manager->get_job( $job_id );
 		if ( ! $job || 'complete' !== ( $job['status'] ?? '' ) ) {
 			\wp_send_json_error( [ 'message' => \__( 'Job not found or not complete.', 'backupridge' ) ], 404 );
-			return;
 		}
 
 		$archives = $job['archives'] ?? [];
@@ -1015,7 +1013,6 @@ class BackupListAjaxHandler extends AjaxHandler {
 		}
 		if ( empty( $archives ) ) {
 			\wp_send_json_error( [ 'message' => \__( 'No archives found for this backup.', 'backupridge' ) ], 404 );
-			return;
 		}
 
 		$archives_count = \count( $archives );
@@ -1031,7 +1028,6 @@ class BackupListAjaxHandler extends AjaxHandler {
 
 		if ( empty( $archive_paths ) ) {
 			\wp_send_json_error( [ 'message' => \__( 'No local archive files available for download.', 'backupridge' ) ], 404 );
-			return;
 		}
 
 		$manager = new \BackupRidge\Admin\DirectDownloadManager();
@@ -1039,7 +1035,6 @@ class BackupListAjaxHandler extends AjaxHandler {
 
 		if ( '' !== $result['error'] ) {
 			\wp_send_json_error( [ 'message' => $result['error'] ], 500 );
-			return;
 		}
 
 		\wp_send_json_success(
@@ -1527,7 +1522,6 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$backupridge_dir = $this->get_backupridge_upload_base_dir();
 		if ( '' === $backupridge_dir ) {
 			\wp_send_json_success();
-			return;
 		}
 		$handler = new \BackupRidge\Restore\ChunkedUploadHandler( $backupridge_dir );
 		$handler->get_upload_dir();

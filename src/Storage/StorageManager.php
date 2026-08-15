@@ -190,6 +190,16 @@ class StorageManager {
 	private const PROVIDER_STATUS_LOCK_ID = 'storage-provider-status';
 
 	/**
+	 * Lock id prefix guarding {@see test_provider_connection()} per provider_id (#970), so a
+	 * second concurrent test for the same provider (e.g. a manual "Test Connection" click racing
+	 * the scheduled twice-daily check, or a stray double-click) gets a clean rejection instead of
+	 * racing the first attempt against the live provider API with the same credentials.
+	 *
+	 * @since 1.36.3
+	 */
+	private const TEST_CONNECTION_LOCK_PREFIX = 'test-connection-';
+
+	/**
 	 * Default number of *extra* upload rounds a failed destination gets across resumption
 	 * slices, on top of the in-slice `provider_upload_max_retries` attempts (#600).
 	 *
@@ -859,12 +869,58 @@ class StorageManager {
 	 * 3. List files to verify
 	 * 4. Delete the test file
 	 *
+	 * When $provider_id is given, guarded by a short, non-blocking per-provider lock (#970) so a
+	 * second concurrent call for the same provider is rejected cleanly instead of racing this one
+	 * against the live provider API with the same credentials. Callers must not treat a locked
+	 * result (`$result['locked']`) as a genuine connection failure -- e.g. skip marking the
+	 * provider unavailable off it, since nothing about the provider itself was actually tested.
+	 *
 	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $config      Provider configuration.
+	 * @param string               $provider_id Provider ID to lock on, or '' to skip locking (e.g. an unsaved provider under test).
+	 * @return array{success: bool, message: string, locked?: bool} Test result.
+	 */
+	public function test_provider_connection( array $config, string $provider_id = '' ): array {
+		if ( '' === $provider_id ) {
+			return $this->run_provider_connection_test( $config );
+		}
+
+		$lock_dir = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
+		if ( '' === $lock_dir ) {
+			return $this->run_provider_connection_test( $config );
+		}
+		$lock_dir .= '/locks';
+		if ( \function_exists( 'wp_mkdir_p' ) ) {
+			\wp_mkdir_p( $lock_dir );
+		}
+
+		$lock    = new LockManager( $lock_dir );
+		$lock_id = self::TEST_CONNECTION_LOCK_PREFIX . $provider_id;
+		if ( ! $lock->acquire( $lock_id, 90 ) ) {
+			return [
+				'success' => false,
+				'message' => \__( 'A connection test is already running for this provider. Please wait for it to finish.', 'backupridge' ),
+				'locked'  => true,
+			];
+		}
+		try {
+			return $this->run_provider_connection_test( $config );
+		} finally {
+			$lock->release( $lock_id );
+		}
+	}
+
+	/**
+	 * Run the actual provider connection test sequence (moved out of test_provider_connection()
+	 * so the per-provider lock in that method wraps the whole thing without duplicating it).
+	 *
+	 * @since 1.36.3
 	 *
 	 * @param array<string, mixed> $config Provider configuration.
 	 * @return array{success: bool, message: string} Test result.
 	 */
-	public function test_provider_connection( array $config ): array {
+	private function run_provider_connection_test( array $config ): array {
 		try {
 			$provider = $this->instantiate_provider( $config );
 
@@ -1108,17 +1164,16 @@ class StorageManager {
 				// Surface orphan files so the user can decide what to do. No deletion here.
 				\do_action( 'backupridge_retention_orphan_files', $orphan_groups, $provider );
 				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					$orphan_keys = array_map(
-						static function ( array $g ): string {
-							return (string) $g['key'];
-						},
-						$orphan_groups
-					);
+					$scoped = self::scope_orphan_groups_for_log( $orphan_groups );
+					$detail = $scoped['keys'];
+					if ( $scoped['ignored_count'] > 0 ) {
+						$detail[] = \sprintf( '%d unrelated entries ignored', $scoped['ignored_count'] );
+					}
 					\backupridge_debug_log(
 						\sprintf(
 							'Retention: %d orphan archive group(s) skipped (no matching complete job): %s',
-							count( $orphan_groups ),
-							\implode( ', ', $orphan_keys )
+							count( $scoped['keys'] ),
+							\implode( ', ', $detail )
 						)
 					);
 				}
@@ -2053,6 +2108,74 @@ class StorageManager {
 	 */
 	public static function is_deletable_orphan_class( string $classification ): bool {
 		return \in_array( $classification, self::DELETABLE_ORPHAN_CLASSES, true );
+	}
+
+	/**
+	 * Split orphan groups into keys safe to name in a log versus a count of everything else,
+	 * so a job log never prints the name of a file that is not plausibly one of this plugin's
+	 * own archives (#976).
+	 *
+	 * A group counts as archive-like when at least one of its ids ends in `.zip` (a complete
+	 * archive or a `_NNN.zip` split part) or `.part` (an in-progress multipart marker, mirroring
+	 * {@see group_has_partial_upload_signal()}'s own id check). Everything else -- this plugin's
+	 * own local guard files (`.htaccess`, `index.php`, `web.config`), or a user's unrelated
+	 * files sitting in an OAuth provider folder that is not scoped to backups only -- is folded
+	 * into `ignored_count` instead: its filename must never reach a log, because a job log is
+	 * exactly what a user attaches to a support request.
+	 *
+	 * Deliberately permissive about *which* site's archive it is: a differently-prefixed `.zip`
+	 * (e.g. another site sharing the same bucket) still structurally looks like a backup and is
+	 * kept, since that is the genuinely reviewable case {@see classify_orphan_group()}'s
+	 * `foreign` classification exists for -- only the filename shape is being screened here, not
+	 * ownership.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param array<int, array{key: string, ids?: array<int, string>}> $orphan_groups Groups from {@see group_files_for_retention()} (or the `backupridge_retention_orphan_files` action payload).
+	 * @return array{keys: array<int, string>, ignored_count: int} Archive-like group keys, safe to name, and how many other groups were silently ignored.
+	 */
+	public static function scope_orphan_groups_for_log( array $orphan_groups ): array {
+		$keys          = [];
+		$ignored_count = 0;
+
+		foreach ( $orphan_groups as $group ) {
+			if ( ! \is_array( $group ) ) {
+				continue;
+			}
+			if ( self::group_looks_like_archive( $group ) ) {
+				$keys[] = (string) $group['key'];
+			} else {
+				++$ignored_count;
+			}
+		}
+
+		return [
+			'keys'          => $keys,
+			'ignored_count' => $ignored_count,
+		];
+	}
+
+	/**
+	 * Whether a group's ids include at least one filename that structurally looks like a
+	 * BackupRidge archive. See {@see scope_orphan_groups_for_log()} for why this exists.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param array{ids?: array<int, string>} $group Group from {@see group_files_for_retention()}.
+	 * @return bool
+	 */
+	private static function group_looks_like_archive( array $group ): bool {
+		foreach ( (array) ( $group['ids'] ?? [] ) as $id ) {
+			if ( ! \is_string( $id ) ) {
+				continue;
+			}
+			$filename = \basename( $id );
+			if ( 1 === \preg_match( '/\.(?:zip|part)$/i', $filename ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

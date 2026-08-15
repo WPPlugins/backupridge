@@ -808,9 +808,18 @@ class BackupEngine {
 				}
 
 				// Update current phase.
+				$job['current_phase'] = $phase;
 				$this->task_manager->update_job( $job_id, [ 'current_phase' => $phase ] );
 				$this->status->set_phase( $phase );
 				$this->status->log_if_changed( $job_id, 'info', 'starting_phase', sprintf( 'Starting phase: %s', $phase ) );
+
+				// Advanced webhooks' phase_transition event (#912). Cheap subscriber check first
+				// so sites with no multi-endpoint webhooks configured (the vast majority) pay no
+				// per-phase dispatch overhead at all -- do_action() is only reached when at least
+				// one enabled webhooks[] entry actually subscribes to phase_transition or all.
+				if ( $this->has_phase_transition_subscriber( $job ) ) {
+					do_action( 'backupridge_send_webhook', $job, 'phase_transition' );
+				}
 
 				if ( $this->lock->is_abort_requested( $job_id ) ) {
 					$this->handle_abort( $job );
@@ -1514,20 +1523,19 @@ class BackupEngine {
 			);
 		};
 		$log_orphans            = function ( array $orphan_groups, AbstractProvider $provider ) use ( $job_id ): void {
-			$keys = \array_map(
-				static function ( array $group ): string {
-					return (string) ( $group['key'] ?? '' );
-				},
-				$orphan_groups
-			);
+			$scoped = StorageManager::scope_orphan_groups_for_log( $orphan_groups );
+			$detail = $scoped['keys'];
+			if ( $scoped['ignored_count'] > 0 ) {
+				$detail[] = \sprintf( '%d unrelated entries ignored', $scoped['ignored_count'] );
+			}
 			$this->status->log(
 				$job_id,
 				'info',
 				\sprintf(
 					'Retention (%s): %d orphan archive group(s) not counted or deleted (review under Remote Storage): %s',
 					$provider->get_display_name(),
-					\count( $orphan_groups ),
-					\implode( ', ', $keys )
+					\count( $scoped['keys'] ),
+					\implode( ', ', $detail )
 				)
 			);
 		};
@@ -1744,8 +1752,8 @@ class BackupEngine {
 		// no worker could be started on this host, and the sequential path below runs instead.
 		$upload_results = null;
 		if ( ParallelUploadCoordinator::applies_to( $job ) ) {
-			$coordinator    = new ParallelUploadCoordinator( $this->status, $this->resumption );
-			$upload_results = $coordinator->run( $job, $abort_check, $resumption_check );
+			$coordinator    = new ParallelUploadCoordinator( $this->status, $this->resumption, $this->storage_manager );
+			$upload_results = $coordinator->run( $job, $abort_check, $resumption_check, $defer_retry );
 		}
 
 		if ( null === $upload_results ) {
@@ -2096,7 +2104,8 @@ class BackupEngine {
 
 		$webhook_on_success = ( $settings['webhook_on_success'] ?? true ) ? true : false;
 		if ( $webhook_on_success ) {
-			do_action( 'backupridge_send_webhook', $job );
+			// (#911); SimpleWebhookNotifier's hook callback ignores the extra argument.
+			do_action( 'backupridge_send_webhook', $job, 'backup_success' );
 		}
 	}
 
@@ -2127,8 +2136,41 @@ class BackupEngine {
 
 		$webhook_on_failure = ( $settings['webhook_on_failure'] ?? false ) ? true : false;
 		if ( $webhook_on_failure ) {
-			do_action( 'backupridge_send_webhook', $job );
+			do_action( 'backupridge_send_webhook', $job, 'backup_failure' );
 		}
+	}
+
+	/**
+	 * Whether at least one enabled advanced webhook entry subscribes to the
+	 * `phase_transition` event (or `all`), i.e. whether firing that event is
+	 * worth the dispatch overhead at all (#912).
+	 *
+	 * Reads `webhooks[]` directly rather than checking the reporting feature
+	 * gate: when that gate is disabled, SettingsManager::validate() already
+	 * strips `webhooks` to an empty array on save (#910), so an unlicensed or
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return bool True when at least one enabled entry subscribes.
+	 */
+	private function has_phase_transition_subscriber( array $job ): bool {
+		$settings = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
+		if ( ! is_array( $settings ) || empty( $settings['webhooks'] ) || ! is_array( $settings['webhooks'] ) ) {
+			return false;
+		}
+
+		foreach ( $settings['webhooks'] as $entry ) {
+			if ( ! is_array( $entry ) || empty( $entry['enabled'] ) ) {
+				continue;
+			}
+			$events = (array) ( $entry['events'] ?? [] );
+			if ( in_array( 'phase_transition', $events, true ) || in_array( 'all', $events, true ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**

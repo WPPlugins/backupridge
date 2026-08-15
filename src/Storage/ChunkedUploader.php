@@ -155,7 +155,7 @@ class ChunkedUploader {
 	): void {
 		$state_option = UploadState::option_name( $job_id, $state_scope );
 		$settings     = \get_option( 'backupridge_settings', [] );
-		$chunk_size   = $this->get_chunk_size( $settings, $provider );
+		$chunk_size   = $this->get_chunk_size( $settings, $provider, $job_id );
 		$max_retries  = (int) ( $settings['upload_max_retries'] ?? 3 );
 		$retry_delay  = (int) ( $settings['upload_retry_delay'] ?? 5 );
 		// Cooperative throttle (#449/#589): a small pause after each uploaded chunk yields
@@ -541,15 +541,17 @@ class ChunkedUploader {
 	}
 
 	/**
-	 * Get the chunk size from settings, with filter support.
+	 * Get the chunk size from settings, with filter support and provider hard limits.
 	 *
 	 * @since 1.0.0
 	 *
 	 * @param array<string,mixed> $settings Plugin settings.
 	 * @param AbstractProvider    $provider Storage provider (for filter context).
+	 * @param string              $job_id   Job identifier, for the job-log line when the
+	 *                                      size is adjusted; empty logs nothing.
 	 * @return int Chunk size in bytes.
 	 */
-	private function get_chunk_size( array $settings, AbstractProvider $provider ): int {
+	private function get_chunk_size( array $settings, AbstractProvider $provider, string $job_id = '' ): int {
 		$chunk_mb = (int) ( $settings['upload_chunk_size_mb'] ?? 5 );
 		$bytes    = $chunk_mb * 1024 * 1024;
 
@@ -561,6 +563,42 @@ class ChunkedUploader {
 		 * @param int    $bytes         Chunk size in bytes.
 		 * @param string $provider_type Provider class name.
 		 */
-		return (int) \apply_filters( 'backupridge_upload_chunk_size', $bytes, get_class( $provider ) );
+		$bytes = (int) \apply_filters( 'backupridge_upload_chunk_size', $bytes, get_class( $provider ) );
+
+		// Provider hard limits (#959), applied after the filter because they are API
+		// requirements, not tuning preferences: S3-compatible services reject multipart
+		// parts under 5 MiB at CompleteMultipartUpload (EntityTooSmall) — after every
+		// byte has already been uploaded — and OneDrive / Google Drive require fragment
+		// sizes in multiples of 320 KiB / 256 KiB. Garage (the CI S3 stand-in) enforces
+		// none of this, so a bad size here reaches the field unseen by integration tests.
+		if ( $provider instanceof MultipartUploadInterface && $bytes > 0 ) {
+			$requested = $bytes;
+
+			$multiple = $provider->part_size_multiple_bytes();
+			if ( $multiple > 0 ) {
+				$bytes = max( $multiple, (int) floor( $bytes / $multiple ) * $multiple );
+			}
+
+			$min = $provider->min_part_bytes();
+			if ( $min > 0 && $bytes < $min ) {
+				$bytes = $min;
+			}
+
+			if ( $bytes !== $requested && '' !== $job_id ) {
+				$this->status->log(
+					$job_id,
+					'info',
+					\sprintf(
+						/* translators: 1: configured chunk size in bytes, 2: adjusted chunk size in bytes, 3: storage provider class name */
+						\__( 'Upload: adjusted chunk size from %1$d to %2$d bytes to meet the part-size requirements of %3$s.', 'backupridge' ),
+						$requested,
+						$bytes,
+						get_class( $provider )
+					)
+				);
+			}
+		}
+
+		return $bytes;
 	}
 }

@@ -19,6 +19,10 @@
  *   coordinator resumption never re-sends a destination that already finished.
  * - If no worker can be dispatched at all (loopback blocked), the caller falls back to the
  *   sequential upload path — parallel mode never costs a backup.
+ * - A destination whose worker exhausts every dispatch attempt is not declared failed outright:
+ *   the coordinating process (demonstrably alive — it is what detected the stall) takes over that
+ *   one destination itself through the same sequential upload path a worker would have used,
+ *   resuming from the same checkpoint. Only a failure of that in-process attempt is terminal (#996).
  *
  * @package BackupRidge
  * @since   1.33.0
@@ -82,6 +86,14 @@ class ParallelUploadCoordinator {
 	public const STATUS_FAILED = 'failed';
 
 	/**
+	 * Destination's worker exhausted every dispatch attempt; the coordinating process is now
+	 * uploading its remaining parts itself, in-process, through the sequential upload path.
+	 *
+	 * @since 1.36.3
+	 */
+	public const STATUS_FALLBACK = 'fallback';
+
+	/**
 	 * AJAX action a worker request is dispatched to.
 	 *
 	 * @since 1.33.0
@@ -137,16 +149,26 @@ class ParallelUploadCoordinator {
 	private ResumptionManager $resumption;
 
 	/**
+	 * Storage manager used for the in-process sequential fallback when a worker dies (#996).
+	 *
+	 * @since 1.36.3
+	 * @var StorageManager
+	 */
+	private StorageManager $storage_manager;
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.33.0
 	 *
-	 * @param StatusManager     $status     Status manager.
-	 * @param ResumptionManager $resumption Resumption manager of the coordinating request.
+	 * @param StatusManager     $status          Status manager.
+	 * @param ResumptionManager $resumption      Resumption manager of the coordinating request.
+	 * @param StorageManager    $storage_manager Storage manager for the in-process upload fallback.
 	 */
-	public function __construct( StatusManager $status, ResumptionManager $resumption ) {
-		$this->status     = $status;
-		$this->resumption = $resumption;
+	public function __construct( StatusManager $status, ResumptionManager $resumption, StorageManager $storage_manager ) {
+		$this->status          = $status;
+		$this->resumption      = $resumption;
+		$this->storage_manager = $storage_manager;
 	}
 
 	/**
@@ -330,13 +352,17 @@ class ParallelUploadCoordinator {
 	 * @param array<string, mixed> $job              Job data.
 	 * @param callable|null        $abort_check      Callable(): bool; true when the user requested an abort.
 	 * @param callable|null        $resumption_check Callable(): bool; yields the coordinating slice (throws) when spent.
+	 * @param callable|null        $defer_retry      Callable(string[] $provider_ids, int $round, int $backoff_seconds): void, passed
+	 *                                                through to the in-process fallback upload (#996) exactly as the sequential path
+	 *                                                uses it — a destination that exhausts its in-slice attempts there gets further
+	 *                                                retry rounds instead of failing terminally on the spot.
 	 * @return array<string, array{success: bool, message: string, remote_paths: array<int, string>}>|null
 	 *         Per-destination results, or null when no worker could be dispatched.
 	 *
 	 * @throws BackupAbortedException When the user aborted the job while workers were running.
 	 * @throws ResumptionRequiredException When the coordinating slice must yield while workers run.
 	 */
-	public function run( array $job, ?callable $abort_check = null, ?callable $resumption_check = null ): ?array {
+	public function run( array $job, ?callable $abort_check = null, ?callable $resumption_check = null, ?callable $defer_retry = null ): ?array {
 		$job_id       = (string) ( $job['id'] ?? '' );
 		$destinations = self::destinations_of( $job );
 
@@ -357,6 +383,7 @@ class ParallelUploadCoordinator {
 
 			$records   = $this->read_records( $job_id, $destinations );
 			$exhausted = [];
+			$fallback  = [];
 			$pending   = [];
 			$active    = 0;
 			$heartbeat = 0;
@@ -375,6 +402,14 @@ class ParallelUploadCoordinator {
 				}
 
 				if ( self::STATUS_COMPLETE === $status || self::STATUS_FAILED === $status ) {
+					continue;
+				}
+
+				if ( self::STATUS_FALLBACK === $status ) {
+					// A resumed coordinator slice continues the in-process attempt it left off
+					// (#996) rather than treating this destination as newly pending.
+					$never_started = false;
+					$fallback[]    = $destination;
 					continue;
 				}
 
@@ -415,16 +450,27 @@ class ParallelUploadCoordinator {
 				return null;
 			}
 
+			// A worker that burned every dispatch attempt does not cost its destination the run:
+			// the coordinating process is what detected the stall, so it is demonstrably alive on
+			// this host, and can finish the upload itself through the same sequential path a
+			// worker would have used (#996). Only a failure of that in-process attempt is terminal.
 			foreach ( $exhausted as $destination ) {
-				$this->fail_worker( $job_id, $destination, $records[ $destination ] );
+				$this->begin_fallback( $job_id, $destination, $records[ $destination ] );
+				$fallback[] = $destination;
 			}
 
 			// Every destination reached a terminal state.
-			if ( [] === $pending && 0 === $active ) {
+			if ( [] === $pending && [] === $fallback && 0 === $active ) {
 				$results = $this->collect_results( $job_id, $destinations );
 				$this->cleanup( $job_id, $destinations );
 
 				return $results;
+			}
+
+			// Runs synchronously, in this same request — that is the point: it reuses whatever
+			// slice budget is left instead of a background process that just proved unreliable.
+			foreach ( $fallback as $destination ) {
+				$this->run_fallback_upload( $job, $job_id, $destination, $abort_check, $resumption_check, $defer_retry );
 			}
 
 			foreach ( $pending as $destination ) {
@@ -437,10 +483,10 @@ class ParallelUploadCoordinator {
 				}
 			}
 
-			// Nothing is running and nothing could be dispatched: loopback and cron are both
-			// unavailable to us. Hand the phase back so it uploads sequentially rather than
-			// spinning here until the job's resumption budget runs out.
-			if ( 0 === $active && ! $dispatched_any ) {
+			// Nothing is running, nothing is falling back in-process, and nothing could be
+			// dispatched: loopback and cron are both unavailable to us. Hand the phase back so it
+			// uploads sequentially rather than spinning here until the resumption budget runs out.
+			if ( 0 === $active && [] === $fallback && ! $dispatched_any ) {
 				$this->status->log(
 					$job_id,
 					'warning',
@@ -555,20 +601,19 @@ class ParallelUploadCoordinator {
 	}
 
 	/**
-	 * Record a destination as failed because its worker never came back.
+	 * Move a destination whose worker exhausted every dispatch attempt into the in-process
+	 * sequential fallback (#996), instead of declaring it failed outright.
 	 *
-	 * @since 1.33.0
+	 * @since 1.36.3
 	 *
 	 * @param string               $job_id      Job ID.
 	 * @param string               $destination Destination ID.
 	 * @param array<string, mixed> $record      Current worker record.
 	 * @return void
 	 */
-	private function fail_worker( string $job_id, string $destination, array $record ): void {
-		$record['status']       = self::STATUS_FAILED;
-		$record['message']      = \__( 'Upload worker stopped responding.', 'backupridge' );
-		$record['remote_paths'] = [];
-		$record['heartbeat']    = \time();
+	private function begin_fallback( string $job_id, string $destination, array $record ): void {
+		$record['status']    = self::STATUS_FALLBACK;
+		$record['heartbeat'] = \time();
 		self::write_worker( $job_id, $destination, $record );
 
 		$this->status->log(
@@ -576,9 +621,70 @@ class ParallelUploadCoordinator {
 			'warning',
 			\sprintf(
 				/* translators: %s: destination id */
-				\__( 'Upload phase: worker for %s stopped responding after repeated attempts.', 'backupridge' ),
+				\__( 'Upload phase: worker for %s stopped responding after repeated attempts; continuing in-process.', 'backupridge' ),
 				$destination
 			)
+		);
+	}
+
+	/**
+	 * Upload one destination's remaining parts in this process after its worker gave up.
+	 *
+	 * Reuses the exact code path a worker would have used — {@see StorageManager::upload_all()}
+	 * scoped to just this destination — so the existing per-destination checkpoint (#272) picks up
+	 * exactly where the dead worker left off. `$abort_check`, `$resumption_check` and
+	 * `$defer_retry` are the coordinating request's own, so an abort or a yielded slice unwinds
+	 * exactly as it would for a plain sequential upload; the record is left at
+	 * {@see self::STATUS_FALLBACK}, so a resumed coordinator slice continues the in-process attempt
+	 * rather than re-dispatching a worker that has already exhausted its attempts.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param array<string, mixed> $job              Job data.
+	 * @param string               $job_id           Job ID.
+	 * @param string               $destination      Destination ID.
+	 * @param callable|null        $abort_check      Callable(): bool; true when the user requested an abort.
+	 * @param callable|null        $resumption_check Callable(): bool; yields the coordinating slice (throws) when spent.
+	 * @param callable|null        $defer_retry      Callable(string[] $provider_ids, int $round, int $backoff_seconds): void.
+	 * @return void
+	 *
+	 * @throws BackupAbortedException When the user aborted the job.
+	 * @throws ResumptionRequiredException When the coordinating slice must yield mid-upload.
+	 */
+	private function run_fallback_upload( array $job, string $job_id, string $destination, ?callable $abort_check, ?callable $resumption_check, ?callable $defer_retry ): void {
+		$single_destination                        = $job;
+		$single_destination['remote_destinations'] = [ $destination ];
+
+		$results = $this->storage_manager->upload_all( $single_destination, $abort_check, $resumption_check, $defer_retry, $destination );
+
+		$result = $results[ $destination ] ?? [
+			'success'      => false,
+			'message'      => \__( 'Unknown error.', 'backupridge' ),
+			'remote_paths' => [],
+		];
+
+		$record                 = self::read_worker( $job_id, $destination );
+		$record['status']       = $result['success'] ? self::STATUS_COMPLETE : self::STATUS_FAILED;
+		$record['message']      = $result['message'];
+		$record['remote_paths'] = \array_values( $result['remote_paths'] );
+		$record['heartbeat']    = \time();
+		self::write_worker( $job_id, $destination, $record );
+
+		$this->status->log(
+			$job_id,
+			$result['success'] ? 'info' : 'warning',
+			$result['success']
+				? \sprintf(
+					/* translators: %s: destination id */
+					\__( 'Upload phase: in-process fallback for %s completed.', 'backupridge' ),
+					$destination
+				)
+				: \sprintf(
+					/* translators: 1: destination id, 2: error message */
+					\__( 'Upload phase: in-process fallback for %1$s also failed -- %2$s', 'backupridge' ),
+					$destination,
+					$result['message']
+				)
 		);
 	}
 

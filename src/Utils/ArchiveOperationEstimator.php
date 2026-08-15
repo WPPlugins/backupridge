@@ -144,6 +144,38 @@ class ArchiveOperationEstimator {
 	public const PART_SIZE_MEASURED_BOUND_REASONS = [ 'safety_cap' ];
 
 	/**
+	 * Value close_fit_tolerance_basis() returns when no evidence-backed basis
+	 * exceeded the pacing slice, so the cap budgets against
+	 * $slice_budget_seconds as before.
+	 *
+	 * @var string
+	 */
+	public const CLOSE_FIT_BASIS_PACING_SLICE = 'pacing_slice';
+
+	/**
+	 * Value close_fit_tolerance_basis() returns when a fresh
+	 * HostPerformanceProfile tolerated window (a slice this host actually ran
+	 * to completion) exceeds every other candidate, so the cap budgets against
+	 * real evidence of what this host survives rather than a setting or a
+	 * generic assumption.
+	 *
+	 * @var string
+	 */
+	public const CLOSE_FIT_BASIS_TOLERATED_WINDOW = 'tolerated_window';
+
+	/**
+	 * Value close_fit_tolerance_basis() returns when a fresh
+	 * HostPerformanceProfile kill window (this host was observed to kill a
+	 * slice at or after this many seconds) is present and overrides every
+	 * other candidate — an observed kill outranks everything else here, the
+	 * same precedence HostCapabilityDetector::calculate_effective_window() and
+	 * TaskManager::create_job() already apply (#726).
+	 *
+	 * @var string
+	 */
+	public const CLOSE_FIT_BASIS_KILL_WINDOW = 'kill_window';
+
+	/**
 	 * Option key for the per-part upload time regression (#689): running least-squares
 	 * sums for fitting per-part upload wall time W against part size S (in MB), whose
 	 * intercept is the per-part *fixed* overhead c_p — multipart init/finalize,
@@ -381,9 +413,112 @@ class ArchiveOperationEstimator {
 			return 0;
 		}
 
-		$usable_seconds = self::usable_fresh_slice_seconds( $slice_budget_seconds ) * self::PART_CAP_BUDGET_FRACTION;
-		$cap_bytes      = (int) ( ( $usable_seconds / $seconds_per_mb ) * 1024 * 1024 );
+		$tolerance_seconds = self::close_fit_tolerance_seconds( $slice_budget_seconds );
+		$usable_seconds    = self::usable_fresh_slice_seconds( $tolerance_seconds ) * self::PART_CAP_BUDGET_FRACTION;
+		$cap_bytes         = (int) ( ( $usable_seconds / $seconds_per_mb ) * 1024 * 1024 );
 		return max( self::MIN_PART_CAP_BYTES, $cap_bytes );
+	}
+
+	/**
+	 * The seconds to actually budget the close-fit safety question against —
+	 * not necessarily $slice_budget_seconds itself (#989).
+	 *
+	 * $slice_budget_seconds paces *hand-off cadence* (ResumptionManager) and can
+	 * be a saved `resumption_slice_seconds` setting that predates this host's
+	 * real, since-learned tolerance — the #680 field case: a host with
+	 * max_execution_time=0 and a kill window that has *never* fired was still
+	 * capped at ~25 MB because the saved slice was 45 s, when the host had
+	 * separately been observed (HostPerformanceProfile) tolerating 152 s
+	 * slices. #739's policy is to honour the configured archive size unless a
+	 * close would cause a *serious, evidenced* failure — a stale pacing
+	 * setting predicting a failure nothing has actually shown is not that
+	 * evidence.
+	 *
+	 * Same precedence order HostCapabilityDetector::calculate_effective_window()
+	 * and TaskManager::create_job() already use for the analogous "how long
+	 * does this host actually tolerate a request" question (#726):
+	 *
+	 * 1. Start from the pacing slice.
+	 * 2. A fresh tolerated window is a lower bound — this host ran at least
+	 *    that long and handed off voluntarily — so it can only raise the
+	 *    budget further, never lower it below what has already been proven
+	 *    to work.
+	 * 3. A fresh kill window is an observed ceiling and overrides everything
+	 *    above: proof the host kills at (or before) that point outranks any
+	 *    lower bound, because only a kill can actually cost a slice. This is
+	 *    the sanctioned auto-shrink path #739 keeps — it now fires from an
+	 *    observed kill instead of a predicted one.
+	 *
+	 * A brand-new host with no tolerated-window evidence yet still budgets
+	 * against the pacing slice, exactly as before #989 — this only widens the
+	 * budget where real host-tolerance evidence has actually been recorded,
+	 * which a fresh host earns quickly: record_tolerated_window_sample() fires
+	 * from any slice that hands off voluntarily after using most of its
+	 * budget, so the very first few resumptions of a job already start
+	 * building it.
+	 *
+	 * Deliberately does not also treat "no PHP execution-time limit reported"
+	 * as evidence on its own (unlike calculate_effective_window()'s auto-detect
+	 * suggestion): PHP CLI reports max_execution_time=0 by default, which is
+	 * indistinguishable from a genuinely unrestricted production host from this
+	 * value alone — auto-detect's one-off suggestion accepts that ambiguity for
+	 * a recommendation a human reviews, but a value silently widening every
+	 * slice's safety cap should not rest on it.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param float $slice_budget_seconds Current slice's pacing budget in seconds.
+	 * @return float Seconds to budget the close-fit safety question against.
+	 */
+	private static function close_fit_tolerance_seconds( float $slice_budget_seconds ): float {
+		return self::describe_close_fit_tolerance( $slice_budget_seconds )['seconds'];
+	}
+
+	/**
+	 * Which basis close_fit_tolerance_seconds() actually used for the current
+	 * slice, so callers can name the mechanism in the job-log disclosure line
+	 * when the safety cap binds (#739 rule 3, refined by #989) instead of
+	 * always describing it as "this slice's time budget" — misleading once
+	 * that budget can come from a learned tolerance rather than the pacing
+	 * slice.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param float $slice_budget_seconds Current slice's pacing budget in seconds.
+	 * @return string One of the CLOSE_FIT_BASIS_* constants.
+	 */
+	public static function close_fit_tolerance_basis( float $slice_budget_seconds ): string {
+		return self::describe_close_fit_tolerance( $slice_budget_seconds )['basis'];
+	}
+
+	/**
+	 * Shared derivation behind close_fit_tolerance_seconds() and
+	 * close_fit_tolerance_basis(), so the two can never disagree about which
+	 * candidate actually won for the same inputs.
+	 *
+	 * @param float $slice_budget_seconds Current slice's pacing budget in seconds.
+	 * @return array{seconds: float, basis: string}
+	 */
+	private static function describe_close_fit_tolerance( float $slice_budget_seconds ): array {
+		$seconds = $slice_budget_seconds;
+		$basis   = self::CLOSE_FIT_BASIS_PACING_SLICE;
+
+		$tolerated = HostPerformanceProfile::get_fresh_tolerated_window_seconds();
+		if ( null !== $tolerated && $tolerated > $seconds ) {
+			$seconds = (float) $tolerated;
+			$basis   = self::CLOSE_FIT_BASIS_TOLERATED_WINDOW;
+		}
+
+		$kill_window = HostPerformanceProfile::get_fresh_kill_window_seconds();
+		if ( null !== $kill_window ) {
+			$seconds = (float) $kill_window;
+			$basis   = self::CLOSE_FIT_BASIS_KILL_WINDOW;
+		}
+
+		return [
+			'seconds' => $seconds,
+			'basis'   => $basis,
+		];
 	}
 
 	/**
@@ -904,8 +1039,8 @@ class ArchiveOperationEstimator {
 			// Same 60/40 latest-favoring blend as the throughput rates, so B tracks how
 			// the flush cadence actually behaves on this host (size-tiered thresholds
 			// plus the 20 s safety net) rather than any one job's configuration (#689).
-			$existing  = (float) \get_option( self::FLUSH_INCREMENT_OPTION_KEY, 0.0 );
-			$blended   = ( $existing > 0.0 ) ? ( $existing * 0.6 + $increment_bytes * 0.4 ) : (float) $increment_bytes;
+			$existing = (float) \get_option( self::FLUSH_INCREMENT_OPTION_KEY, 0.0 );
+			$blended  = ( $existing > 0.0 ) ? ( $existing * 0.6 + $increment_bytes * 0.4 ) : (float) $increment_bytes;
 			\update_option( self::FLUSH_INCREMENT_OPTION_KEY, $blended, false );
 		}
 

@@ -159,6 +159,35 @@ abstract class AbstractProvider {
 	}
 
 	/**
+	 * Minimum size in bytes for every multipart part except the last, or 0 for none.
+	 *
+	 * Override in subclasses whose service enforces a minimum part size — the
+	 * S3-family (S3/R2/B2) rejects parts under 5 MiB at CompleteMultipartUpload,
+	 * after all data has been uploaded (#959).
+	 *
+	 * @since 1.37.0
+	 *
+	 * @return int Minimum part size in bytes; 0 by default.
+	 */
+	public function min_part_bytes(): int {
+		return 0;
+	}
+
+	/**
+	 * Required alignment in bytes for multipart parts except the last, or 0 for none.
+	 *
+	 * Override in subclasses whose service requires aligned part sizes (OneDrive:
+	 * 320 KiB multiples; Google Drive: 256 KiB multiples) (#959).
+	 *
+	 * @since 1.37.0
+	 *
+	 * @return int Part size alignment in bytes; 0 by default.
+	 */
+	public function part_size_multiple_bytes(): int {
+		return 0;
+	}
+
+	/**
 	 * Build a full remote path for a given filename.
 	 *
 	 * @since 1.0.0

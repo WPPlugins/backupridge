@@ -280,6 +280,21 @@ class S3Provider extends AbstractProvider implements MultipartUploadInterface {
 	}
 
 	/**
+	 * S3-compatible services enforce a 5 MiB minimum for every part except the last;
+	 * smaller parts fail at CompleteMultipartUpload with EntityTooSmall (#959).
+	 * Applies to AWS S3, Cloudflare R2, and Backblaze B2's S3-compatible endpoint
+	 * alike. (Garage, the CI stand-in, does not enforce it — do not trust green
+	 * remote-storage runs on sub-5 MiB parts.)
+	 *
+	 * @since 1.37.0
+	 *
+	 * @return int 5 MiB in bytes.
+	 */
+	public function min_part_bytes(): int {
+		return 5 * 1024 * 1024;
+	}
+
+	/**
 	 * Initiate a multipart upload.
 	 *
 	 * @since 1.0.0

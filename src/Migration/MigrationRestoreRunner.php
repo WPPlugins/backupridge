@@ -152,6 +152,13 @@ class MigrationRestoreRunner {
 			$job['health']      = $health;
 			$job['restored_at'] = \time();
 			\update_option( $job_option, $job, false );
+
+			// Single-use contract: burn the key now that the restore has landed,
+			// so a leaked key cannot authorize a second full-site-overwrite push.
+			// Deliberately after the 'restored' write, not before: a failure
+			// between burn() and here would otherwise strand the source with a
+			// dead key and no way to retry.
+			MigrationKeyManager::burn();
 		} catch ( \Throwable $e ) {
 			$job                  = is_array( \get_option( $job_option, null ) ) ? \get_option( $job_option ) : $job;
 			$job['status']        = 'restore_failed';

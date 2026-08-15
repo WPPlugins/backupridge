@@ -1001,6 +1001,9 @@ defined( 'ABSPATH' ) || exit;
 							);
 							?>
 						</p>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'S3-compatible destinations (S3, R2, B2) require at least 5 MB per uploaded part; smaller values are raised automatically for those destinations during upload.', 'backupridge' ); ?>
+						</p>
 					</div>
 
 					<div class="backupridge-form-group">
@@ -1290,10 +1293,9 @@ defined( 'ABSPATH' ) || exit;
 									__( 'Multiple webhooks, each with its own URL and notification settings.', 'backupridge' ),
 									__( 'Payloads from templates with placeholders (JSON or plain text).', 'backupridge' ),
 									__( 'Optional signed requests and custom HTTP headers per URL.', 'backupridge' ),
-									__( 'Automatic retries and a short send history per URL.', 'backupridge' ),
+									__( 'Automatic retries on delivery failure, logged per endpoint to your backup logs.', 'backupridge' ),
 								),
 								'price_line'    => '',
-								'coming_soon'   => true,
 								'campaign'      => 'offer-advanced-webhooks',
 							)
 						);

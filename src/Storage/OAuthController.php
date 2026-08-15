@@ -21,7 +21,13 @@
 namespace BackupRidge\Storage;
 
 use BackupRidge\Admin\SettingsManager;
+use BackupRidge\Progress\LogManager;
+use BackupRidge\Progress\StatusManager;
+use BackupRidge\Utils\LockManager;
+use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Utils\Security;
+use BackupRidge\Utils\SystemClock;
+use BackupRidge\Utils\TimeoutManager;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -94,16 +100,54 @@ class OAuthController {
 	private SettingsManager $settings_manager;
 
 	/**
+	 * Storage manager used to test a connection before persisting it (#969). Lazily built via
+	 * {@see get_storage_manager()} when not injected, so tests can supply a double instead of
+	 * exercising a real network round trip to Google/Dropbox/Microsoft.
+	 *
+	 * @since 1.36.3
+	 * @var StorageManager|null
+	 */
+	private ?StorageManager $storage_manager;
+
+	/**
 	 * Constructor.
 	 *
 	 * @since 1.0.0
 	 *
 	 * @param Security        $security         Security utility.
 	 * @param SettingsManager $settings_manager Settings manager.
+	 * @param StorageManager  $storage_manager  Optional storage manager (for testing); built lazily otherwise.
 	 */
-	public function __construct( Security $security, SettingsManager $settings_manager ) {
+	public function __construct( Security $security, SettingsManager $settings_manager, ?StorageManager $storage_manager = null ) {
 		$this->security         = $security;
 		$this->settings_manager = $settings_manager;
+		$this->storage_manager  = $storage_manager;
+	}
+
+	/**
+	 * Get (building on first use, if not injected) the StorageManager used to test a connection
+	 * before persisting it.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @return StorageManager
+	 */
+	private function get_storage_manager(): StorageManager {
+		if ( null !== $this->storage_manager ) {
+			return $this->storage_manager;
+		}
+
+		$backupridge_dir = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
+		$clock           = new SystemClock();
+		$timeout         = new TimeoutManager( $clock );
+		$lock            = new LockManager( $backupridge_dir . '/locks' );
+		$resumption      = new ResumptionManager( $clock, $timeout, $lock );
+		$log_manager     = new LogManager( $backupridge_dir . '/logs' );
+		$status_manager  = new StatusManager( $log_manager );
+		$uploader        = new ChunkedUploader( $resumption, $status_manager );
+
+		$this->storage_manager = new StorageManager( $uploader, $this->security );
+		return $this->storage_manager;
 	}
 
 	/**
@@ -411,9 +455,6 @@ class OAuthController {
 			return [ 'success' => false, 'message' => \__( 'Failed to obtain tokens.', 'backupridge' ) ];
 		}
 
-		$settings  = $this->settings_manager->get_all();
-		$providers = $settings['storage_providers'] ?? [];
-
 		$base_config = [
 			'client_id'     => $client_id,
 			'client_secret' => $client_secret,
@@ -424,50 +465,7 @@ class OAuthController {
 			$base_config['folder_id'] = 'root';
 		}
 
-		if ( '' !== $provider_id && isset( $providers[ $provider_id ] ) ) {
-			$existing                            = $providers[ $provider_id ];
-			$existing_c                          = $existing['config'] ?? [];
-			$decrypted                           = $this->security->decrypt_provider_config( $existing_c );
-			$merged                              = array_merge( $decrypted, $base_config );
-			$encrypted                           = $this->security->encrypt_provider_config( $merged );
-			$providers[ $provider_id ]['config'] = $encrypted;
-			$providers[ $provider_id ]['status'] = 'not_tested';
-			$providers[ $provider_id ]['name']   = $existing['name'] ?? \__( 'Google Drive', 'backupridge' );
-			if ( 'onedrive' === $provider_type ) {
-				$providers[ $provider_id ]['name'] = $existing['name'] ?? \__( 'OneDrive', 'backupridge' );
-			}
-			if ( 'dropbox' === $provider_type ) {
-				$providers[ $provider_id ]['name'] = $existing['name'] ?? \__( 'Dropbox', 'backupridge' );
-			}
-			$settings['storage_providers'] = $providers;
-			$this->settings_manager->save( $settings );
-			return [
-				'success'     => true,
-				'message'     => \__( 'Authorization successful.', 'backupridge' ),
-				'provider_id' => $provider_id,
-			];
-		}
-
-		$new_id                        = \wp_generate_uuid4();
-		$name                          = 'gdrive' === $provider_type ? \__( 'Google Drive', 'backupridge' ) : ( 'dropbox' === $provider_type ? \__( 'Dropbox', 'backupridge' ) : \__( 'OneDrive', 'backupridge' ) );
-		$encrypted                     = $this->security->encrypt_provider_config( $base_config );
-		$providers[ $new_id ]          = [
-			'id'          => $new_id,
-			'name'        => $name,
-			'type'        => $provider_type,
-			'config'      => $encrypted,
-			'remote_path' => '/backups',
-			'enabled'     => true,
-			'status'      => 'not_tested',
-		];
-		$settings['storage_providers'] = $providers;
-		$this->settings_manager->save( $settings );
-
-		return [
-			'success'     => true,
-			'message'     => \__( 'Authorization successful. Name this provider and save.', 'backupridge' ),
-			'provider_id' => $new_id,
-		];
+		return $this->test_and_persist_provider( $provider_type, $provider_id, $base_config );
 	}
 
 	/**
@@ -551,25 +549,58 @@ class OAuthController {
 			$base_config['folder_id'] = 'root';
 		}
 
-		$settings  = $this->settings_manager->get_all();
-		$providers = $settings['storage_providers'] ?? [];
+		return $this->test_and_persist_provider( $provider_type, $provider_id, $base_config );
+	}
 
-		if ( '' !== $provider_id && isset( $providers[ $provider_id ] ) ) {
+	/**
+	 * Test the freshly obtained OAuth credentials and persist the provider only if the test
+	 * passes (#969) -- mirrors StorageAjaxHandler::handle_save_storage()'s existing test-before-save
+	 * pattern instead of saving sight-unseen with status 'not_tested' and relying on a client-side
+	 * auto-test to catch a bad connection after the fact.
+	 *
+	 * On reconnect, a failing test leaves the prior (still working) credentials and status
+	 * untouched rather than overwriting them with the new, untested ones.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param string               $provider_type One of gdrive, dropbox, onedrive.
+	 * @param string               $provider_id   Existing provider ID to reconnect, or '' for a new provider.
+	 * @param array<string, mixed> $base_config   Plain (unencrypted) provider config to test and persist.
+	 * @return array{success: bool, message: string, provider_id?: string}
+	 */
+	private function test_and_persist_provider( string $provider_type, string $provider_id, array $base_config ): array {
+		$settings     = $this->settings_manager->get_all();
+		$providers    = $settings['storage_providers'] ?? [];
+		$is_reconnect = '' !== $provider_id && isset( $providers[ $provider_id ] );
+
+		if ( $is_reconnect ) {
+			$decrypted    = $this->security->decrypt_provider_config( $providers[ $provider_id ]['config'] ?? [] );
+			$final_config = array_merge( $decrypted, $base_config );
+		} else {
+			$final_config = $base_config;
+		}
+
+		$config_for_test = [
+			'type'        => $provider_type,
+			'config'      => $final_config,
+			'remote_path' => $final_config['remote_path'] ?? '/backups',
+		];
+		$test_result     = $this->get_storage_manager()->test_provider_connection( $config_for_test, $provider_id );
+		if ( ! $test_result['success'] ) {
+			return [
+				'success' => false,
+				'message' => \__( 'Connection test failed.', 'backupridge' ) . ' ' . $test_result['message'],
+			];
+		}
+
+		$encrypted = $this->security->encrypt_provider_config( $final_config );
+
+		if ( $is_reconnect ) {
 			$existing                            = $providers[ $provider_id ];
-			$existing_c                          = $existing['config'] ?? [];
-			$decrypted                           = $this->security->decrypt_provider_config( $existing_c );
-			$merged                              = array_merge( $decrypted, $base_config );
-			$encrypted                           = $this->security->encrypt_provider_config( $merged );
 			$providers[ $provider_id ]['config'] = $encrypted;
-			$providers[ $provider_id ]['status'] = 'not_tested';
-			$providers[ $provider_id ]['name']   = $existing['name'] ?? \__( 'Google Drive', 'backupridge' );
-			if ( 'onedrive' === $provider_type ) {
-				$providers[ $provider_id ]['name'] = $existing['name'] ?? \__( 'OneDrive', 'backupridge' );
-			}
-			if ( 'dropbox' === $provider_type ) {
-				$providers[ $provider_id ]['name'] = $existing['name'] ?? \__( 'Dropbox', 'backupridge' );
-			}
-			$settings['storage_providers'] = $providers;
+			$providers[ $provider_id ]['status'] = 'available';
+			$providers[ $provider_id ]['name']   = $existing['name'] ?? $this->default_provider_name( $provider_type );
+			$settings['storage_providers']       = $providers;
 			$this->settings_manager->save( $settings );
 			return [
 				'success'     => true,
@@ -579,16 +610,14 @@ class OAuthController {
 		}
 
 		$new_id                        = \wp_generate_uuid4();
-		$name                          = 'gdrive' === $provider_type ? \__( 'Google Drive', 'backupridge' ) : ( 'dropbox' === $provider_type ? \__( 'Dropbox', 'backupridge' ) : \__( 'OneDrive', 'backupridge' ) );
-		$encrypted                     = $this->security->encrypt_provider_config( $base_config );
 		$providers[ $new_id ]          = [
 			'id'          => $new_id,
-			'name'        => $name,
+			'name'        => $this->default_provider_name( $provider_type ),
 			'type'        => $provider_type,
 			'config'      => $encrypted,
 			'remote_path' => '/backups',
 			'enabled'     => true,
-			'status'      => 'not_tested',
+			'status'      => 'available',
 		];
 		$settings['storage_providers'] = $providers;
 		$this->settings_manager->save( $settings );
@@ -598,6 +627,24 @@ class OAuthController {
 			'message'     => \__( 'Authorization successful. Name this provider and save.', 'backupridge' ),
 			'provider_id' => $new_id,
 		];
+	}
+
+	/**
+	 * Default display name for a newly connected OAuth provider.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param string $provider_type One of gdrive, dropbox, onedrive.
+	 * @return string
+	 */
+	private function default_provider_name( string $provider_type ): string {
+		if ( 'dropbox' === $provider_type ) {
+			return \__( 'Dropbox', 'backupridge' );
+		}
+		if ( 'onedrive' === $provider_type ) {
+			return \__( 'OneDrive', 'backupridge' );
+		}
+		return \__( 'Google Drive', 'backupridge' );
 	}
 
 	/**

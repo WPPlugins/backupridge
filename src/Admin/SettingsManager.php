@@ -842,121 +842,48 @@ class SettingsManager {
 	 * Each preset contains only the performance-related keys that differ from defaults.
 	 * Used by the settings UI to apply one-click presets for I/O and resumption tuning.
 	 *
+	 * The settings arrays come from HostCapabilityDetector::preset_baselines() — the
+	 * single source of truth shared with Auto-detect / "Apply recommended settings"
+	 * and the settings-drift advisory. The two tables used to be separate copies and
+	 * drifted (#960: the UI io_constrained preset gave resume_max_attempts=500 while
+	 * Apply-recommended gave 50 — completed-vs-aborted odds under #549's streak
+	 * abort); only labels and descriptions live here now.
+	 *
 	 * @return array<string, array{label: string, description: string, settings: array<string, mixed>}> Preset id => label, description, settings.
 	 */
 	public static function get_presets(): array {
-		$defaults         = self::get_defaults();
-		$default_settings = [
-			'archive_max_size_mb'      => $defaults['archive_max_size_mb'],
-			'db_chunk_size'            => $defaults['db_chunk_size'],
-			'db_insert_buffer_kb'      => $defaults['db_insert_buffer_kb'],
-			'file_batch_size'          => $defaults['file_batch_size'],
-			'backup_intensity'         => $defaults['backup_intensity'],
-			'resumption_slice_seconds' => $defaults['resumption_slice_seconds'],
-			'resume_interval_initial'  => $defaults['resume_interval_initial'],
-			'resume_interval_min'      => $defaults['resume_interval_min'],
-			'resume_interval_max'      => $defaults['resume_interval_max'],
-			'resume_max_attempts'      => $defaults['resume_max_attempts'],
-			'upload_chunk_size_mb'     => $defaults['upload_chunk_size_mb'],
-			'compression_level'        => $defaults['compression_level'],
-		];
+		$baselines = \BackupRidge\Utils\HostCapabilityDetector::preset_baselines();
 
 		return [
 			'low_ram' => [
 				'label'       => \__( 'Low RAM (2–4 GB)', 'backupridge' ),
 				'description' => \__( 'For hosts with 2–4 GB total RAM: small file batches, time-slice handoffs, lower memory pressure (PHP + mysqldump + MySQL share RAM).', 'backupridge' ),
-				'settings'    => [
-					'archive_max_size_mb'      => 250,
-					'db_chunk_size'            => 5000,
-					'db_insert_buffer_kb'      => 32,
-					'file_batch_size'          => 100,
-					'backup_intensity'         => 'unrestricted',
-					'resumption_slice_seconds' => 90,
-					'resume_interval_initial'  => 90,
-					'resume_interval_min'      => 60,
-					'resume_interval_max'      => 900,
-					'resume_max_attempts'      => 50,
-					'upload_chunk_size_mb'     => 2,
-					'compression_level'        => 3,
-				],
+				'settings'    => $baselines['low_ram'],
 			],
 			'slow'    => [
 				'label'       => \__( 'Slow host', 'backupridge' ),
 				'description' => \__( 'For constrained or slow I/O: longer segments (fewer resumptions) and fewer archive parts to reduce overhead.', 'backupridge' ),
-				'settings'    => [
-					'archive_max_size_mb'      => 500,
-					'db_chunk_size'            => 2000,
-					'db_insert_buffer_kb'      => 16,
-					'file_batch_size'          => 150,
-					'backup_intensity'         => 'unrestricted',
-					'resumption_slice_seconds' => 180,
-					'resume_interval_initial'  => 180,
-					'resume_interval_min'      => 180,
-					'resume_interval_max'      => 900,
-					'resume_max_attempts'      => 50,
-					'upload_chunk_size_mb'     => 1,
-					'compression_level'        => 2,
-				],
+				'settings'    => $baselines['slow'],
 			],
 			'io_constrained' => [
 				'label'       => \__( 'IO-constrained (≤10 MB/s)', 'backupridge' ),
 				'description' => \__( 'For very slow disks: prioritize fewer resumptions and fewer archive parts to maximize throughput.', 'backupridge' ),
-				'settings'    => [
-					'archive_max_size_mb'      => 750,
-					'db_chunk_size'            => 2000,
-					'db_insert_buffer_kb'      => 16,
-					'file_batch_size'          => 250,
-					// More pacing by default on measured/selected IO-constrained hosts (#449/#589).
-					'backup_intensity'         => 'moderate',
-					'resumption_slice_seconds' => 240,
-					'resume_interval_initial'  => 240,
-					'resume_interval_min'      => 240,
-					'resume_interval_max'      => 900,
-					'resume_max_attempts'      => 500,
-					'upload_chunk_size_mb'     => 1,
-					'compression_level'        => 2,
-				],
+				'settings'    => $baselines['io_constrained'],
 			],
 			'large_site' => [
 				'label'       => \__( 'Large site / unreliable cron', 'backupridge' ),
 				'description' => \__( 'For 100k+ files or when WP-Cron is unreliable: longer segment interval, higher max resumption attempts. Use with system cron trigger if needed.', 'backupridge' ),
-				'settings'    => [
-					'archive_max_size_mb'      => 500,
-					'db_chunk_size'            => $defaults['db_chunk_size'],
-					'db_insert_buffer_kb'      => $defaults['db_insert_buffer_kb'],
-					'file_batch_size'          => $defaults['file_batch_size'],
-					'backup_intensity'         => $defaults['backup_intensity'],
-					'resumption_slice_seconds' => 90,
-					'resume_interval_initial'  => 180,
-					'resume_interval_min'      => 120,
-					'resume_interval_max'      => 900,
-					'resume_max_attempts'      => 500,
-					'upload_chunk_size_mb'     => $defaults['upload_chunk_size_mb'],
-					'compression_level'        => $defaults['compression_level'],
-				],
+				'settings'    => $baselines['large_site'],
 			],
 			'default' => [
 				'label'       => \__( 'Default', 'backupridge' ),
 				'description' => \__( 'Balanced for most shared and VPS hosting.', 'backupridge' ),
-				'settings'    => $default_settings,
+				'settings'    => $baselines['default'],
 			],
 			'fast'    => [
 				'label'       => \__( 'Fast host', 'backupridge' ),
 				'description' => \__( 'For capable servers: larger chunks and buffers, higher compression, fewer checkpoints.', 'backupridge' ),
-				'settings'    => [
-					'archive_max_size_mb'      => 1024,
-					'db_chunk_size'            => 25000,
-					'db_insert_buffer_kb'      => 128,
-					'file_batch_size'          => 500,
-					'backup_intensity'         => 'unrestricted',
-					'resumption_slice_seconds' => 0,
-					'resume_interval_initial'  => 120,
-					'resume_interval_min'      => 60,
-					'resume_interval_max'      => 900,
-					'resume_max_attempts'      => 300,
-					'upload_chunk_size_mb'     => 10,
-					'compression_level'        => 6,
-				],
+				'settings'    => $baselines['fast'],
 			],
 		];
 	}
@@ -1476,6 +1403,11 @@ class SettingsManager {
 			}
 		}
 
+		// Advanced (multi-endpoint) webhooks (#910). Sanitize/validate the raw `webhooks`
+		// array unconditionally here; the reporting-license gate (strip when disabled,
+		// error when explicitly attempted while unlicensed) is applied further below
+		// alongside the other Pro-gated fields, matching the #848 pattern.
+
 		// Validate at least one component selected.
 		if ( isset( $validated['components'] ) ) {
 			$has_component = false;
@@ -1688,6 +1620,96 @@ class SettingsManager {
 				continue;
 			}
 			$clean[ $field ] = \sanitize_text_field( (string) $value );
+		}
+
+		return $clean;
+	}
+
+	/**
+	 *
+	 * Entries missing a `name` or `url` are dropped rather than erroring the whole
+	 * save, matching sanitize_storage_providers()'s lenient-per-entry approach. `url`
+	 * accepts HTTP. `id` is auto-generated for new entries (no `id` supplied).
+	 *
+	 * `secret` is encrypted at rest with the same site key used for storage provider
+	 * credentials, so a plaintext signing secret never lands in a DB export dump of
+	 * `wp_options` (#910 item 5) -- resubmitting an entry unchanged (its `secret`
+	 * already ciphertext) is detected via a successful decrypt and left as-is rather
+	 * than being encrypted a second time.
+	 *
+	 * @param mixed $raw Raw `webhooks` input (expected array<int,array<string,mixed>>).
+	 * @return array<int,array<string,mixed>> Sanitized webhook entries.
+	 */
+	private function sanitize_webhooks( $raw ): array {
+		if ( ! \is_array( $raw ) ) {
+			return [];
+		}
+
+		$valid_events = [ 'phase_transition', 'backup_success', 'backup_failure', 'all' ];
+		$security     = new \BackupRidge\Utils\Security();
+		$clean        = [];
+
+		foreach ( $raw as $entry ) {
+			if ( ! \is_array( $entry ) ) {
+				continue;
+			}
+
+			$name = isset( $entry['name'] ) ? \sanitize_text_field( (string) $entry['name'] ) : '';
+			$url  = isset( $entry['url'] ) ? \esc_url_raw( (string) $entry['url'], [ 'https' ] ) : '';
+			if ( '' === $name || '' === $url ) {
+				continue;
+			}
+
+			$id = isset( $entry['id'] ) ? \sanitize_text_field( (string) $entry['id'] ) : '';
+			if ( '' === $id ) {
+				$id = 'wh_' . \wp_generate_uuid4();
+			}
+
+			$events = [];
+			if ( isset( $entry['events'] ) && \is_array( $entry['events'] ) ) {
+				foreach ( $entry['events'] as $event ) {
+					$event = \sanitize_key( (string) $event );
+					if ( \in_array( $event, $valid_events, true ) && ! \in_array( $event, $events, true ) ) {
+						$events[] = $event;
+					}
+				}
+			}
+			if ( [] === $events ) {
+				$events = [ 'all' ];
+			}
+
+			$headers = [];
+			if ( isset( $entry['headers'] ) && \is_array( $entry['headers'] ) ) {
+				foreach ( $entry['headers'] as $header_name => $header_value ) {
+					$header_name = \sanitize_text_field( (string) $header_name );
+					if ( '' === $header_name || ! \is_scalar( $header_value ) ) {
+						continue;
+					}
+					$headers[ $header_name ] = \sanitize_text_field( (string) $header_value );
+				}
+			}
+
+			$template = null;
+			if ( isset( $entry['template'] ) && \is_string( $entry['template'] ) && '' !== \trim( $entry['template'] ) ) {
+				$template = $entry['template'];
+			}
+
+			$secret = '';
+			if ( isset( $entry['secret'] ) && \is_scalar( $entry['secret'] ) && '' !== (string) $entry['secret'] ) {
+				$raw_secret = (string) $entry['secret'];
+				$secret     = ( false !== $security->decrypt( $raw_secret ) ) ? $raw_secret : $security->encrypt( $raw_secret );
+			}
+
+			$clean[] = [
+				'id'       => $id,
+				'name'     => $name,
+				'url'      => $url,
+				'events'   => $events,
+				'enabled'  => ! empty( $entry['enabled'] ),
+				'template' => $template,
+				'headers'  => $headers,
+				'secret'   => $secret,
+			];
 		}
 
 		return $clean;

@@ -32,6 +32,33 @@ interface MultipartUploadInterface {
 	public function supports_chunked_upload(): bool;
 
 	/**
+	 * Minimum size in bytes for every part except the last, or 0 for no minimum.
+	 *
+	 * S3-compatible services (AWS S3, Cloudflare R2, Backblaze B2) reject smaller
+	 * parts at CompleteMultipartUpload with EntityTooSmall — after every byte has
+	 * already been uploaded (#959). ChunkedUploader raises the configured chunk size
+	 * to this floor before starting a multipart upload.
+	 *
+	 * @since 1.37.0
+	 *
+	 * @return int Minimum part size in bytes, or 0.
+	 */
+	public function min_part_bytes(): int;
+
+	/**
+	 * Required alignment in bytes for every part except the last, or 0 for none.
+	 *
+	 * OneDrive requires fragments in multiples of 320 KiB, Google Drive in multiples
+	 * of 256 KiB (#959). ChunkedUploader aligns the configured chunk size down to the
+	 * nearest multiple (never below one multiple) before starting a multipart upload.
+	 *
+	 * @since 1.37.0
+	 *
+	 * @return int Part size alignment in bytes, or 0.
+	 */
+	public function part_size_multiple_bytes(): int;
+
+	/**
 	 * Initiate a multipart upload session.
 	 *
 	 * @since 1.0.0

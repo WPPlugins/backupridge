@@ -206,6 +206,7 @@
     this.initCompressionLevelDisplay();
     this.updateNextRunDisplay();
     this.initAdvancedSchedules();
+    this.initWebhooksUI();
     this.initLicenseGatedToggles();
     this.initIncrementalScheduleWarning();
     // Snapshot form after populate so dirty check only triggers on real changes.
@@ -2992,6 +2993,11 @@
         feature: 'advanced_retention',
         contentIds: ['backupridge-retention-mode-group'],
         promptId: 'backupridge-retention-gfs-license-prompt'
+      },
+      {
+        feature: 'reporting',
+        contentIds: ['backupridge-webhooks-content'],
+        promptId: 'backupridge-webhooks-license-prompt'
       }
     ];
     groups.forEach(function(group) {
@@ -3497,6 +3503,435 @@
           alert(msg);
         }
         backupridgeAdmin.Settings.loadSchedules();
+      });
+  };
+
+  /**
+   *
+   * Initial data comes from window.backupridgeAdmin.globalSettings.webhooks
+   * (already present in the page's localized settings dump, same as every
+   * other saved setting -- see AdminPage::localize) rather than a separate
+   * AJAX list call; save/delete responses update the in-memory cache and
+   * re-render locally instead of re-fetching the whole list.
+   */
+  backupridgeAdmin.Settings.initWebhooksUI = function() {
+    var wrap = document.getElementById('backupridge-webhooks-wrap');
+    if (!wrap) {
+      return;
+    }
+    var globalSettings = (window.backupridgeAdmin && window.backupridgeAdmin.globalSettings) || {};
+    backupridgeAdmin.Settings._webhooksCache = Array.isArray(globalSettings.webhooks) ? globalSettings.webhooks.slice() : [];
+    backupridgeAdmin.Settings.renderWebhooksTable(backupridgeAdmin.Settings._webhooksCache);
+    backupridgeAdmin.Settings.initWebhookChips();
+
+    var addBtn = document.getElementById('backupridge-webhook-add-btn');
+    if (addBtn) {
+      addBtn.addEventListener('click', function() {
+        backupridgeAdmin.Settings.openWebhookForm(null);
+      });
+    }
+
+    var cancelBtn = document.getElementById('backupridge-webhook-entry-cancel-btn');
+    if (cancelBtn) {
+      cancelBtn.addEventListener('click', function() {
+        backupridgeAdmin.Settings.closeWebhookForm();
+      });
+    }
+
+    var saveBtn = document.getElementById('backupridge-webhook-entry-save-btn');
+    if (saveBtn) {
+      saveBtn.addEventListener('click', function() {
+        backupridgeAdmin.Settings.saveWebhookEntry();
+      });
+    }
+
+    var testBtn = document.getElementById('backupridge-webhook-entry-test-btn');
+    if (testBtn) {
+      testBtn.addEventListener('click', function() {
+        backupridgeAdmin.Settings.testWebhookEntry();
+      });
+    }
+
+    var addHeaderBtn = document.getElementById('backupridge-webhook-entry-add-header-btn');
+    if (addHeaderBtn) {
+      addHeaderBtn.addEventListener('click', function() {
+        backupridgeAdmin.Settings.addWebhookHeaderRow('', '');
+      });
+    }
+
+    var tbody = document.getElementById('backupridge-webhooks-tbody');
+    if (tbody) {
+      tbody.addEventListener('click', function(e) {
+        var editBtn = e.target.closest('.backupridge-webhook-edit');
+        if (editBtn) {
+          var id = editBtn.getAttribute('data-id');
+          var entry = backupridgeAdmin.Settings._webhooksCache.filter(function(w) { return w && w.id === id; })[0];
+          if (entry) backupridgeAdmin.Settings.openWebhookForm(entry);
+          return;
+        }
+        var deleteBtn = e.target.closest('.backupridge-webhook-delete');
+        if (deleteBtn) {
+          backupridgeAdmin.Settings.deleteWebhookEntry(deleteBtn.getAttribute('data-id'));
+        }
+      });
+    }
+  };
+
+  /**
+   * Render the webhooks list table from an in-memory array of entries.
+   *
+   * @param {Array} webhooks Webhook entries (id, name, url, events, enabled, has_secret).
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.renderWebhooksTable = function(webhooks) {
+    var tbody = document.getElementById('backupridge-webhooks-tbody');
+    if (!tbody) {
+      return;
+    }
+    if (!webhooks || webhooks.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5">' + escapeHtmlCell(settingsTr('webhooksEmpty', 'No webhooks configured.')) + '</td></tr>';
+      return;
+    }
+    var html = '';
+    webhooks.forEach(function(w) {
+      var id = w && w.id ? String(w.id) : '';
+      var name = w && w.name ? String(w.name) : '';
+      var url = w && w.url ? String(w.url) : '';
+      var truncatedUrl = url.length > 40 ? url.slice(0, 37) + '...' : url;
+      var events = (w && Array.isArray(w.events)) ? w.events.join(', ') : '';
+      var enabled = !!(w && w.enabled);
+      html += '<tr data-webhook-id="' + escapeHtmlCell(id) + '">';
+      html += '<td>' + escapeHtmlCell(name) + '</td>';
+      html += '<td title="' + escapeHtmlCell(url) + '">' + escapeHtmlCell(truncatedUrl) + '</td>';
+      html += '<td>' + escapeHtmlCell(events) + '</td>';
+      html += '<td>' + escapeHtmlCell(enabled ? settingsTr('webhookEnabledYes', 'Yes') : settingsTr('webhookEnabledNo', 'No')) + '</td>';
+      html += '<td>';
+      html += '<button type="button" class="backupridge-btn backupridge-btn--small backupridge-webhook-edit" data-id="' + escapeHtmlCell(id) + '">' + escapeHtmlCell(settingsTr('webhookActionEdit', 'Edit')) + '</button> ';
+      html += '<button type="button" class="backupridge-btn backupridge-btn--small backupridge-webhook-delete" data-id="' + escapeHtmlCell(id) + '">' + escapeHtmlCell(settingsTr('webhookActionDelete', 'Delete')) + '</button>';
+      html += '</td>';
+      html += '</tr>';
+    });
+    tbody.innerHTML = html;
+  };
+
+  /**
+   * Open the add/edit form panel. Passing null clears it for a new entry;
+   * passing an entry populates every field for editing (secret field is
+   * always left blank -- it never round-trips to the browser, see #913).
+   *
+   * @param {?Object} entry Webhook entry to edit, or null to add.
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.openWebhookForm = function(entry) {
+    var panel = document.getElementById('backupridge-webhook-entry-form-panel');
+    var title = document.getElementById('backupridge-webhook-entry-form-title');
+    var idField = document.getElementById('backupridge-webhook-entry-id');
+    var nameField = document.getElementById('backupridge-webhook-entry-name');
+    var urlField = document.getElementById('backupridge-webhook-entry-url');
+    var enabledField = document.getElementById('backupridge-webhook-entry-enabled');
+    var templateField = document.getElementById('backupridge-webhook-entry-template');
+    var secretField = document.getElementById('backupridge-webhook-entry-secret');
+    var secretHelp = document.getElementById('backupridge-webhook-entry-secret-help');
+    var resultEl = document.getElementById('backupridge-webhook-entry-test-result');
+    if (!panel) return;
+
+    idField.value = entry && entry.id ? entry.id : '';
+    nameField.value = entry && entry.name ? entry.name : '';
+    urlField.value = entry && entry.url ? entry.url : '';
+    enabledField.checked = entry ? !!entry.enabled : true;
+    templateField.value = (entry && entry.template) ? entry.template : '';
+    secretField.value = '';
+    if (secretHelp) secretHelp.style.display = (entry && entry.has_secret) ? '' : 'none';
+    if (resultEl) { resultEl.textContent = ''; resultEl.className = ''; }
+
+    var events = (entry && Array.isArray(entry.events)) ? entry.events : [];
+    document.querySelectorAll('.backupridge-webhook-entry-event').forEach(function(cb) {
+      cb.checked = events.indexOf(cb.value) !== -1;
+    });
+
+    backupridgeAdmin.Settings.renderWebhookHeaderRows((entry && entry.headers) ? entry.headers : {});
+
+    if (title) {
+      title.textContent = entry ? settingsTr('webhookEditTitle', 'Edit Webhook') : settingsTr('webhookAddTitle', 'Add Webhook');
+    }
+    panel.style.display = '';
+    nameField.focus();
+  };
+
+  /**
+   * Hide and reset the add/edit form panel.
+   *
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.closeWebhookForm = function() {
+    var panel = document.getElementById('backupridge-webhook-entry-form-panel');
+    if (panel) panel.style.display = 'none';
+  };
+
+  /**
+   * Render the custom-headers key/value repeater rows.
+   *
+   * @param {Object} headers Map of header name to value.
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.renderWebhookHeaderRows = function(headers) {
+    var rows = document.getElementById('backupridge-webhook-entry-headers-rows');
+    if (!rows) return;
+    rows.innerHTML = '';
+    Object.keys(headers || {}).forEach(function(name) {
+      backupridgeAdmin.Settings.addWebhookHeaderRow(name, headers[name]);
+    });
+  };
+
+  /**
+   * Append one header name/value row with a remove button.
+   *
+   * @param {string} name  Header name.
+   * @param {string} value Header value.
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.addWebhookHeaderRow = function(name, value) {
+    var rows = document.getElementById('backupridge-webhook-entry-headers-rows');
+    if (!rows) return;
+    var row = document.createElement('div');
+    row.className = 'backupridge-webhook-header-row backupridge-mt-sm';
+    var nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'backupridge-input backupridge-webhook-header-name';
+    nameInput.placeholder = settingsTr('webhookHeaderNamePlaceholder', 'Header name');
+    nameInput.value = name || '';
+    var valueInput = document.createElement('input');
+    valueInput.type = 'text';
+    valueInput.className = 'backupridge-input backupridge-webhook-header-value';
+    valueInput.placeholder = settingsTr('webhookHeaderValuePlaceholder', 'Header value');
+    valueInput.value = value || '';
+    var removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'backupridge-btn backupridge-btn--small';
+    removeBtn.textContent = settingsTr('webhookHeaderRemove', 'Remove');
+    removeBtn.addEventListener('click', function() {
+      row.remove();
+    });
+    row.appendChild(nameInput);
+    row.appendChild(valueInput);
+    row.appendChild(removeBtn);
+    rows.appendChild(row);
+  };
+
+  /**
+   * Read the header repeater rows back into a plain object.
+   *
+   * @return {Object}
+   */
+  backupridgeAdmin.Settings.collectWebhookHeaders = function() {
+    var headers = {};
+    document.querySelectorAll('#backupridge-webhook-entry-headers-rows .backupridge-webhook-header-row').forEach(function(row) {
+      var nameEl = row.querySelector('.backupridge-webhook-header-name');
+      var valueEl = row.querySelector('.backupridge-webhook-header-value');
+      var name = nameEl ? nameEl.value.trim() : '';
+      if (name) {
+        headers[name] = valueEl ? valueEl.value : '';
+      }
+    });
+    return headers;
+  };
+
+  /**
+   * Insert-at-cursor variable chips for the custom payload template textarea,
+   * reusing the exact click/selectionStart/selectionEnd interaction built for
+   * the Pro filename template chips (initFilenameTemplateUI, #913).
+   *
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.initWebhookChips = function() {
+    var chipsEl = document.getElementById('backupridge-webhook-entry-chips');
+    var input = document.getElementById('backupridge-webhook-entry-template');
+    if (!chipsEl || !input || !window.backupridgeAdmin) return;
+    var variables = Array.isArray(backupridgeAdmin.webhookTemplateVariables) ? backupridgeAdmin.webhookTemplateVariables : [];
+    variables.forEach(function(name) {
+      var chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'backupridge-filename-chip';
+      chip.textContent = '{' + name + '}';
+      chip.dataset.placeholder = name;
+      chip.addEventListener('click', function() {
+        var token = '{' + name + '}';
+        var start = input.selectionStart;
+        var end = input.selectionEnd;
+        var val = input.value;
+        input.value = val.slice(0, start) + token + val.slice(end);
+        input.selectionStart = input.selectionEnd = start + token.length;
+        input.focus();
+      });
+      chipsEl.appendChild(chip);
+    });
+  };
+
+  /**
+   * Collect the current form field values into a plain object for save/test requests.
+   *
+   * @return {Object}
+   */
+  backupridgeAdmin.Settings.collectWebhookFormData = function() {
+    var events = [];
+    document.querySelectorAll('.backupridge-webhook-entry-event:checked').forEach(function(cb) {
+      events.push(cb.value);
+    });
+    return {
+      id: document.getElementById('backupridge-webhook-entry-id').value,
+      name: document.getElementById('backupridge-webhook-entry-name').value.trim(),
+      url: document.getElementById('backupridge-webhook-entry-url').value.trim(),
+      events: events,
+      enabled: document.getElementById('backupridge-webhook-entry-enabled').checked,
+      template: document.getElementById('backupridge-webhook-entry-template').value,
+      secret: document.getElementById('backupridge-webhook-entry-secret').value,
+      headers: backupridgeAdmin.Settings.collectWebhookHeaders()
+    };
+  };
+
+  /**
+   * Save (add or edit) the entry currently in the form.
+   *
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.saveWebhookEntry = function() {
+    if (!window.backupridgeAdmin || !window.backupridgeAdmin.ajaxUrl || !window.backupridgeAdmin.nonce) return;
+    var data = backupridgeAdmin.Settings.collectWebhookFormData();
+    if (!data.name || !data.url) {
+      if (backupridgeAdmin.Toast) {
+        backupridgeAdmin.Toast.show('error', settingsTr('webhookNameUrlRequired', 'Name and a valid HTTPS URL are required.'));
+      }
+      return;
+    }
+    var saveBtn = document.getElementById('backupridge-webhook-entry-save-btn');
+    if (saveBtn) saveBtn.disabled = true;
+
+    var body = new URLSearchParams({
+      action: 'backupridge_save_webhook',
+      security: window.backupridgeAdmin.nonce,
+      id: data.id,
+      name: data.name,
+      url: data.url,
+      enabled: data.enabled ? '1' : '',
+      template: data.template,
+      secret: data.secret,
+      headers: JSON.stringify(data.headers)
+    });
+    data.events.forEach(function(ev) { body.append('events[]', ev); });
+
+    fetchWithTimeout(window.backupridgeAdmin.ajaxUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body }, BACKUPRIDGE_SETTINGS_FETCH_TIMEOUT_MS)
+      .then(function(r) { return r.json(); })
+      .then(function(response) {
+        if (saveBtn) saveBtn.disabled = false;
+        if (response && response.success && response.data && response.data.webhook) {
+          var cache = backupridgeAdmin.Settings._webhooksCache;
+          var idx = -1;
+          for (var i = 0; i < cache.length; i++) {
+            if (cache[i] && cache[i].id === response.data.webhook.id) { idx = i; break; }
+          }
+          if (idx === -1) {
+            cache.push(response.data.webhook);
+          } else {
+            cache[idx] = response.data.webhook;
+          }
+          backupridgeAdmin.Settings.renderWebhooksTable(cache);
+          backupridgeAdmin.Settings.closeWebhookForm();
+          if (backupridgeAdmin.Toast) {
+            backupridgeAdmin.Toast.show('success', response.data.message || settingsTr('webhookSaved', 'Webhook saved.'));
+          }
+        } else if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('error', (response && response.data && response.data.message) || settingsTr('webhookSaveFailed', 'Failed to save webhook.'));
+        }
+      })
+      .catch(function() {
+        if (saveBtn) saveBtn.disabled = false;
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('error', settingsTr('connectionProblemShort', 'Connection problem. Please try again.'));
+        }
+      });
+  };
+
+  /**
+   * Delete a webhook entry by id, after a confirmation prompt.
+   *
+   * @param {string} id Webhook id.
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.deleteWebhookEntry = function(id) {
+    if (!id || !window.backupridgeAdmin || !window.backupridgeAdmin.ajaxUrl || !window.backupridgeAdmin.nonce) return;
+    if (!window.confirm(settingsTr('webhookDeleteConfirm', 'Delete this webhook?'))) return;
+
+    var body = new URLSearchParams({ action: 'backupridge_delete_webhook', security: window.backupridgeAdmin.nonce, id: id });
+    fetchWithTimeout(window.backupridgeAdmin.ajaxUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body }, BACKUPRIDGE_SETTINGS_FETCH_TIMEOUT_MS)
+      .then(function(r) { return r.json(); })
+      .then(function(response) {
+        if (response && response.success) {
+          backupridgeAdmin.Settings._webhooksCache = backupridgeAdmin.Settings._webhooksCache.filter(function(w) { return w && w.id !== id; });
+          backupridgeAdmin.Settings.renderWebhooksTable(backupridgeAdmin.Settings._webhooksCache);
+          if (backupridgeAdmin.Toast) {
+            backupridgeAdmin.Toast.show('success', response.data && response.data.message || settingsTr('webhookDeleted', 'Webhook deleted.'));
+          }
+        } else if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('error', (response && response.data && response.data.message) || settingsTr('webhookDeleteFailed', 'Failed to delete webhook.'));
+        }
+      })
+      .catch(function() {
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('error', settingsTr('connectionProblemShort', 'Connection problem. Please try again.'));
+        }
+      });
+  };
+
+  /**
+   * Send a synchronous test POST using the form's current (unsaved) values,
+   * showing success/failure inline next to the button (#913 spec).
+   *
+   * @return {void}
+   */
+  backupridgeAdmin.Settings.testWebhookEntry = function() {
+    if (!window.backupridgeAdmin || !window.backupridgeAdmin.ajaxUrl || !window.backupridgeAdmin.nonce) return;
+    var data = backupridgeAdmin.Settings.collectWebhookFormData();
+    var resultEl = document.getElementById('backupridge-webhook-entry-test-result');
+    var testBtn = document.getElementById('backupridge-webhook-entry-test-btn');
+    if (!data.url) {
+      if (resultEl) {
+        resultEl.textContent = settingsTr('webhookUrlRequired', 'Enter a URL first.');
+        resultEl.className = 'backupridge-form-group__help backupridge-form-group__help--error';
+      }
+      return;
+    }
+    if (testBtn) testBtn.disabled = true;
+    if (resultEl) { resultEl.textContent = settingsTr('testingEllipsis', 'Testing…'); resultEl.className = 'backupridge-form-group__help'; }
+
+    var body = new URLSearchParams({
+      action: 'backupridge_test_webhook_advanced',
+      security: window.backupridgeAdmin.nonce,
+      id: data.id,
+      url: data.url,
+      template: data.template,
+      secret: data.secret,
+      headers: JSON.stringify(data.headers)
+    });
+
+    fetchWithTimeout(window.backupridgeAdmin.ajaxUrl, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body }, BACKUPRIDGE_SETTINGS_FETCH_TIMEOUT_MS)
+      .then(function(r) { return r.json(); })
+      .then(function(response) {
+        if (testBtn) testBtn.disabled = false;
+        if (!resultEl) return;
+        if (response && response.success) {
+          resultEl.textContent = (response.data && response.data.message) || settingsTr('testWebhookSent', 'Test webhook sent.');
+          resultEl.className = 'backupridge-form-group__help';
+        } else {
+          resultEl.textContent = (response && response.data && response.data.message) || settingsTr('testWebhookFailed', 'Test webhook failed.');
+          resultEl.className = 'backupridge-form-group__help backupridge-form-group__help--error';
+        }
+      })
+      .catch(function() {
+        if (testBtn) testBtn.disabled = false;
+        if (resultEl) {
+          resultEl.textContent = settingsTr('connectionProblemShort', 'Connection problem. Please try again.');
+          resultEl.className = 'backupridge-form-group__help backupridge-form-group__help--error';
+        }
       });
   };
 

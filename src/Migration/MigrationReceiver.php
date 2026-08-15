@@ -349,6 +349,11 @@ class MigrationReceiver {
 
 		\delete_option( self::JOB_OPTION_PREFIX . $migration_id );
 
+		// Deliberately does not burn the migration key (see MigrationKeyManager):
+		// cancel is the source aborting/retrying, and the key still identifies
+		// the same authorized operator within its TTL. Burning here would force
+		// a fresh handshake key on every retry, which is not the observed
+		// support pattern; the key still expires on its own via the TTL.
 		return [ 'status' => 'cancelled', 'migration_id' => $migration_id ];
 	}
 

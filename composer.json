@@ -3,7 +3,7 @@
     "description": "Reliable WordPress backup plugin with resumable backups and remote storage",
     "type": "wordpress-plugin",
     "license": "GPL-2.0-or-later",
-    "version": "1.36.2",
+    "version": "1.37.0",
     "require": {
         "php": "^8.0",
         "dragonmantank/cron-expression": "^3.3"
@@ -14,7 +14,9 @@
         "wp-coding-standards/wpcs": "^3.0",
         "phpcompatibility/phpcompatibility-wp": "^2.1",
         "phpstan/phpstan": "^1.10",
-        "doctrine/instantiator": "^1.5.0"
+        "doctrine/instantiator": "^1.5.0",
+        "szepeviktor/phpstan-wordpress": "^1.3.5",
+        "php-stubs/wordpress-stubs": "^6.6"
     },
     "autoload": {
         "psr-4": {
@@ -45,7 +47,7 @@
         "lint": "vendor/bin/phpcs",
         "lint:reviewer": "phpcs --standard=phpcs-reviewer.xml --ignore-annotations -p",
         "lint:compat": "phpcs --standard=phpcs-compat.xml -p",
-        "analyze": "vendor/bin/phpstan analyze --level=6 --memory-limit=512M src/"
+        "analyze": "vendor/bin/phpstan analyze --level=6 --memory-limit=2G src/"
     },
     "config": {
         "allow-plugins": {

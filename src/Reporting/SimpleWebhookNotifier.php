@@ -48,7 +48,7 @@ class SimpleWebhookNotifier {
 		if ( empty( $settings['webhook_enabled'] ) ) {
 			return;
 		}
-		$url = $settings['webhook_url'] ?? '';
+		$url = (string) ( $settings['webhook_url'] ?? '' );
 		if ( '' === $url || ! \wp_http_validate_url( $url ) ) {
 			return;
 		}

@@ -26,6 +26,11 @@ final class OptionsRowExclusion {
 		'backupridge_status_%',
 		'backupridge_job_%',
 		'backupridge_restore_status_%',
+		// Transients store both the value (`_transient_...`) and its expiry
+		// (`_transient_timeout_...`) as separate options rows; the leading `%`
+		// after `_transient_` catches both.
+		'_transient_%backupridge_dl_%',
+		'_transient_%backupridge_loopback_challenge',
 	];
 
 	/**
@@ -36,6 +41,9 @@ final class OptionsRowExclusion {
 	private const EXACT_NAMES = [
 		'backupridge_encryption_key',
 		'backupridge_archive_encryption_key',
+		'backupridge_migration_key',
+		'backupridge_migration_key_expires',
+		'backupridge_cron_trigger_key',
 	];
 
 	/**

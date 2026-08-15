@@ -2067,6 +2067,18 @@ select.backupridge-input {
   margin-top: var(--backupridge-space-sm);
 }
 
+/* Advanced webhooks custom-headers repeater (#913). */
+.backupridge-webhook-header-row {
+  display: flex;
+  gap: var(--backupridge-space-xs);
+  align-items: center;
+}
+
+.backupridge-webhook-header-row .backupridge-input {
+  width: auto;
+  flex: 1 1 0;
+}
+
 .backupridge-form-group__preview-label {
   font-size: var(--backupridge-font-small);
   color: var(--backupridge-text-secondary);

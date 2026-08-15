@@ -48,13 +48,45 @@ class StorageAjaxHandler extends AjaxHandler {
 	 * Handle test_storage AJAX request.
 	 *
 	 * @return void
+	 * @throws \WPDieException If nonce validation fails.
 	 */
 	public function handle_test_storage(): void {
 		\backupridge_verify_ajax_request();
 
-		$provider_id   = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
-		$provider_type = \sanitize_text_field( \wp_unslash( $_POST['provider_type'] ?? '' ) );
+		// $_POST reads stay here, in the nonce-guarded scope, rather than in run_test_storage()
+		// -- matching BackupListAjaxHandler::handle_get_download_file_list()'s split -- so a
+		// stock-WordPress-rules reviewer scan (which doesn't know backupridge_verify_ajax_request()
+		// covers a separate method) doesn't see an unverified-nonce superglobal access.
+		$provider_id     = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
+		$provider_type   = \sanitize_text_field( \wp_unslash( $_POST['provider_type'] ?? '' ) );
+		$config_json_raw = \sanitize_text_field( \wp_unslash( $_POST['config_json'] ?? '' ) );
 
+		try {
+			$this->run_test_storage( $provider_id, $provider_type, $config_json_raw );
+		} catch ( \WPDieException $e ) {
+			// wp_die() (via send_error()/send_success() below) is simulated as a thrown
+			// exception in the test suite; it must propagate, not be treated as a bug.
+			throw $e;
+		} catch ( \Throwable $e ) {
+			\backupridge_debug_log( 'BUR-DEBUG handle_test_storage: unexpected ' . get_class( $e ) . ': ' . $e->getMessage() );
+			$this->send_error( \__( 'An unexpected error occurred while testing the connection.', 'backupridge' ), 500 );
+		}
+	}
+
+	/**
+	 * Body of handle_test_storage(), split out so the whole thing -- including the pre-test
+	 * config decrypt/merge step -- can be wrapped in a single top-level try/catch (#970). Without
+	 * this, a genuine bug or fatal anywhere in here surfaced as a raw HTTP 500 with no JSON body
+	 * ("Internal server error" in the UI) instead of the plugin's own clean error message.
+	 *
+	 * @since 1.36.3
+	 *
+	 * @param string $provider_id      Sanitized provider_id (may be empty).
+	 * @param string $provider_type    Sanitized provider_type (may be empty).
+	 * @param string $config_json_raw  Sanitized raw config_json (may be empty).
+	 * @return void
+	 */
+	private function run_test_storage( string $provider_id, string $provider_type, string $config_json_raw ): void {
 		if ( empty( $provider_id ) && empty( $provider_type ) ) {
 			$this->send_error( \__( 'Missing provider_id or provider_type parameter.', 'backupridge' ), 400 );
 			return;
@@ -71,7 +103,6 @@ class StorageAjaxHandler extends AjaxHandler {
 				return;
 			}
 
-			$config_json_raw = \sanitize_text_field( \wp_unslash( $_POST['config_json'] ?? '' ) );
 			if ( '' !== $config_json_raw ) {
 				$security        = new Security();
 				$existing_config = $provider_config['config'] ?? [];
@@ -116,9 +147,11 @@ class StorageAjaxHandler extends AjaxHandler {
 
 		$manager = $this->create_storage_manager();
 
-		$result = $manager->test_provider_connection( $provider_config );
+		$result = $manager->test_provider_connection( $provider_config, $provider_id );
 
-		if ( ! empty( $provider_id ) ) {
+		// A locked result means a concurrent test is already running for this provider_id (#970)
+		// -- nothing was actually tested, so never mark the provider unavailable off it.
+		if ( ! empty( $provider_id ) && empty( $result['locked'] ) ) {
 			$manager->mark_provider_status( $provider_id, $result['success'] ? 'available' : 'unavailable' );
 		}
 
@@ -130,7 +163,7 @@ class StorageAjaxHandler extends AjaxHandler {
 				]
 			);
 		} else {
-			$this->send_error( $result['message'], 422 );
+			$this->send_error( $result['message'], ! empty( $result['locked'] ) ? 409 : 422 );
 		}
 	}
 
@@ -213,11 +246,11 @@ class StorageAjaxHandler extends AjaxHandler {
 		$storage_manager      = new StorageManager( $uploader, $security );
 		$skip_connection_test = (bool) apply_filters( 'backupridge_skip_storage_connection_test', false );
 		if ( ! $skip_connection_test ) {
-			$test_result = $storage_manager->test_provider_connection( $config_for_test );
+			$test_result = $storage_manager->test_provider_connection( $config_for_test, $is_update ? $provider_id_param : '' );
 			if ( ! $test_result['success'] ) {
 				$this->send_error(
 					\__( 'Connection test failed. Fix the issue before saving.', 'backupridge' ) . ' ' . $test_result['message'],
-					422
+					! empty( $test_result['locked'] ) ? 409 : 422
 				);
 				return;
 			}

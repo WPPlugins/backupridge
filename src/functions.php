@@ -390,8 +390,10 @@ function backupridge_get_backups_dir(): string {
  * Backups, logs, and temp files live under a web-accessible uploads path. This drops
  * deny rules (Apache .htaccess + IIS web.config) and an index.php so the directory and
  * its contents cannot be fetched or listed directly. Idempotent and best-effort: existing
- * files are left in place, except a stale listing-only .htaccess on a deny directory is
- * upgraded to deny-all.
+ * files are left in place, except a stale .htaccess on a deny directory that lacks the
+ * Apache 2.4 `Require all denied` rule (listing-only, or legacy 2.2-only `Deny from all`,
+ * which Apache 2.4 without mod_access_compat silently ignores — #935) is upgraded to the
+ * dual-syntax deny rules.
  *
  * Never pass $deny = true for a directory that contains a deliberately servable child
  * (e.g. the base above the token-gated downloads/ directory): on Apache 2.4 a parent
@@ -446,7 +448,7 @@ function backupridge_harden_directory( string $dir, bool $deny = true ): void {
 	if ( ! $needs_write && $deny ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading a local .htaccess to decide whether to upgrade it; not a remote URL.
 		$existing    = (string) file_get_contents( $htaccess );
-		$needs_write = false === strpos( $existing, 'Require all denied' ) && false === strpos( $existing, 'Deny from all' );
+		$needs_write = false === strpos( $existing, 'Require all denied' );
 	}
 	if ( $needs_write ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Static .htaccess deny/listing rule; WP_Filesystem not guaranteed during early load/activation.
@@ -475,13 +477,15 @@ function backupridge_harden_data_dirs(): void {
 		\backupridge_harden_directory( $listing_dir, false );
 	}
 
-	// Deny-all: sensitive leaf dirs (archives, temp working files, logs, lock files).
+	// Deny-all: sensitive leaf dirs (archives, temp working files, logs, lock files,
+	// restore-upload staging — see ChunkedUploadHandler, #935).
 	$deny_dirs = array_filter(
 		[
 			\backupridge_get_backups_dir(),
 			'' !== $local ? $local . '/tmp' : '',
 			'' !== $local ? $local . '/logs' : '',
 			'' !== $local ? $local . '/locks' : '',
+			'' !== $local ? $local . '/uploads' : '',
 		]
 	);
 	foreach ( $deny_dirs as $deny_dir ) {
