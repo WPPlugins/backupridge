@@ -951,7 +951,15 @@ class StorageManager {
 			@unlink( $temp_file );
 
 			if ( ! $uploaded ) {
-				$message = \__( 'Connection succeeded but file upload test failed.', 'backupridge' );
+				$message      = \__( 'Connection succeeded but file upload test failed.', 'backupridge' );
+				$error_detail = $provider->get_last_multipart_error();
+				if ( '' !== $error_detail ) {
+					$message .= ' ' . \sprintf(
+						/* translators: %s: provider-reported error detail */
+						\__( 'Provider error: %s', 'backupridge' ),
+						$error_detail
+					);
+				}
 				if ( 'gdrive' === ( $config['type'] ?? '' ) ) {
 					$message .= ' ' . \__(
 						'For Google Drive, enable the Google Drive API for the same Google Cloud project as your OAuth client (APIs & Services → Library → Google Drive API → Enable), then wait a few minutes and test again.',

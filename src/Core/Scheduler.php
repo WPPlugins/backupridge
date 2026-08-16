@@ -934,16 +934,17 @@ class Scheduler {
 		$min_interval = (int) ( $settings['resume_interval_min'] ?? 60 );
 		$current      = (int) ( $job['resume_interval'] ?? $min_interval );
 
-		// Default ceiling sample: the budget the killed slice actually had. Used as-is
-		// whenever there is no room to shrink further; a real, if unrefined, upper bound.
+		// The ceiling sample is always the budget the killed slice actually had --
+		// the only thing observed. The post-shrink next-attempt interval computed below
+		// is a forward-looking scheduling decision, not an observation: a 152s slice
+		// killed near its end does not mean the host kills at 91s (#1026).
 		$ceiling_sample = (float) $current;
 		$shrunk         = null;
 
 		if ( $current > $min_interval ) {
 			$candidate = max( $min_interval, (int) floor( $current * self::KILL_INTERVAL_SHRINK_FACTOR ) );
 			if ( $candidate < $current ) {
-				$shrunk         = $candidate;
-				$ceiling_sample = (float) $shrunk;
+				$shrunk = $candidate;
 			}
 		}
 

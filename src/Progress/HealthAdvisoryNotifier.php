@@ -69,6 +69,7 @@ class HealthAdvisoryNotifier {
 	 */
 	public static function register(): void {
 		\add_action( 'backupridge_health_advisory_triggered', [ self::class, 'handle' ], 10, 2 );
+		\add_action( 'backupridge_backup_finalized', [ self::class, 'maybe_auto_resolve' ], 10, 1 );
 	}
 
 	/**
@@ -144,5 +145,58 @@ class HealthAdvisoryNotifier {
 			'job_id'  => (string) ( $notice['job_id'] ?? '' ),
 			'message' => (string) $notice['message'],
 		];
+	}
+
+	/**
+	 * Clear the displayed notice, but only when it belongs to the given job
+	 * (#1028 direction 4). Job-scoped rather than unconditional so a job that
+	 * finishes clean cannot clear a *different*, still-relevant job's warning
+	 * out from under it -- e.g. two schedules overlapping, one degrading while
+	 * the other completes without incident.
+	 *
+	 * @since 1.37.2
+	 *
+	 * @param string $job_id Job ID to clear the notice for.
+	 * @return void
+	 */
+	public static function clear_for_job( string $job_id ): void {
+		if ( '' === $job_id ) {
+			return;
+		}
+		$notice = self::get_notice();
+		if ( null !== $notice && $notice['job_id'] === $job_id ) {
+			\delete_transient( self::NOTICE_TRANSIENT );
+		}
+	}
+
+	/**
+	 * Auto-resolve the degradation-tier notice once its own job finishes without
+	 * the condition that triggered it still being observed (#1028 direction 4):
+	 * the same principle SettingsDriftAdvisor's signature-clearing already
+	 * applied to its own dedup state, extended here to the user-visible notice
+	 * itself. A finished job is, by definition, no longer degrading or running
+	 * long -- StatusManager's last recorded verdict for it (persisted per
+	 * status update, not just at finalize) is the freshest evidence available.
+	 *
+	 * @since 1.37.2
+	 *
+	 * @param array<string, mixed> $job Finalized job array (as passed by BackupEngine).
+	 * @return void
+	 */
+	public static function maybe_auto_resolve( array $job ): void {
+		$job_id = (string) ( $job['id'] ?? '' );
+		if ( '' === $job_id ) {
+			return;
+		}
+		// Distinguish "no status record at all" (unknown -- leave the notice alone)
+		// from "a status record that explicitly shows no degradation" (resolved):
+		// absence of evidence is not evidence of resolution.
+		$status = \get_option( 'backupridge_status_' . $job_id, null );
+		if ( ! \is_array( $status ) ) {
+			return;
+		}
+		if ( empty( $status['degradation_detected'] ) ) {
+			self::clear_for_job( $job_id );
+		}
 	}
 }

@@ -1100,6 +1100,11 @@
       applyRecommendedBtn.addEventListener('click', this.handleApplyRecommendedSettings.bind(this));
     }
 
+    const resetHostProfileBtn = document.getElementById('backupridge-reset-host-profile-btn');
+    if (resetHostProfileBtn) {
+      resetHostProfileBtn.addEventListener('click', this.handleResetHostProfile.bind(this));
+    }
+
     document.querySelectorAll('.backupridge-info-box__dismiss').forEach(function(btn) {
       btn.addEventListener('click', function() {
         var box = btn.closest('.backupridge-info-box--dismissable');
@@ -2747,6 +2752,44 @@
         }
         if (explanationEl) explanationEl.innerHTML = '';
         if (resultsEl) resultsEl.style.display = 'block';
+      }
+    });
+  };
+
+  /**
+   * "Reset measured host profile" button (#1027): clears every
+   * HostPerformanceProfile learned measurement so the next backups re-learn
+   * this host from scratch -- the recovery affordance for an operator who
+   * suspects the profile was pinned to a misleading value by an anomalous
+   * episode. Confirms first (mirrors the delete-schedule/delete-webhook
+   * confirm pattern) since this discards real measurement history; reloads
+   * on success so the host-profile table and the archive-max-size disclosure
+   * (both server-rendered) reflect the cleared state.
+   */
+  backupridgeAdmin.Settings.handleResetHostProfile = function() {
+    if (!window.confirm(settingsTr('resetHostProfileConfirm', 'Reset the measured host profile? The next backups will re-learn this host from scratch.'))) {
+      return;
+    }
+    const btn = document.getElementById('backupridge-reset-host-profile-btn');
+    if (!btn) return;
+
+    btn.disabled = true;
+    const originalText = btn.textContent;
+    btn.textContent = settingsTr('resetHostProfileWorking', 'Resetting…');
+
+    backupridgeAdmin.Core.ajax('backupridge_reset_host_profile', {}, function(response) {
+      if (response.success) {
+        if (backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('success', (response.data && response.data.message) || settingsTr('resetHostProfileSuccess', 'Measured host profile reset.'));
+        }
+        window.location.reload();
+        return;
+      }
+      btn.disabled = false;
+      btn.textContent = originalText;
+      const msg = (response.data && response.data.message) ? response.data.message : settingsTr('resetHostProfileFailed', 'Could not reset the measured host profile.');
+      if (backupridgeAdmin.Toast) {
+        backupridgeAdmin.Toast.show('error', msg);
       }
     });
   };

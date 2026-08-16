@@ -1,20 +1,21 @@
 <?php
 /**
- * Tells the user when saved performance settings disagree with measured host
- * evidence, not just what Auto-detect would recommend (#639).
+ * Discloses the "degradation" tier's job-specific safety-cap narrowing
+ * (#1028's NotificationTier::DEGRADATION): when a just-finished job's own
+ * measured close throughput forced the effective archive part size below the
+ * saved setting (#664/#668), this is a concrete "this happened this run",
+ * not a general recommendation -- it stays on the health-advisory pipeline
+ * (`backupridge_health_advisory_triggered`) so HealthAdvisoryNotifier's admin
+ * notice, "Apply recommended settings" button, and rate-limited email all
+ * keep working for it.
  *
- * HostCapabilityDetector::detect_io_constrained_drift() already knows how to diff a
- * saved configuration against measured archive throughput; this class is the trigger
- * point and the delivery. It reacts to `backupridge_backup_finalized` -- the point at
- * which the engine already has the user's attention -- and, when the saved settings
- * are looser than the measurement supports, fires the existing health-advisory
- * pipeline (`backupridge_health_advisory_triggered`) so HealthAdvisoryNotifier's
- * admin notice, "Apply recommended settings" button, and rate-limited email all work
- * unchanged.
- *
- * Also folds in the just-finalized job's own effective_limits.archive_max_size_mb
- * (#664/#668): a job-specific measured value the preset-baseline drift check above
- * deliberately does not cover -- see archive_max_size_drift_from_job().
+ * Until #1028, this class also carried two *recommendation*-class checks
+ * (HostCapabilityDetector::detect_io_constrained_drift() and a throughput-derived
+ * archive_max_size_mb suggestion) through the same pipeline -- "this could be
+ * better" dressed as "this broke". Both moved to PerformanceSuggestions, which
+ * delivers them through the new suggestion tier instead (notice-info, never
+ * emailed, batched, long snooze). This class now only ever fires for the
+ * evidenced, job-specific narrowing.
  *
  * @package BackupRidge
  * @since 1.0.0
@@ -24,7 +25,6 @@ namespace BackupRidge\Progress;
 
 use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Utils\ArchiveOperationEstimator;
-use BackupRidge\Utils\HostCapabilityDetector;
 use BackupRidge\Utils\HostPerformanceProfile;
 
 defined( 'ABSPATH' ) || exit;
@@ -61,9 +61,10 @@ class SettingsDriftAdvisor {
 	}
 
 	/**
-	 * Compare the saved settings against measured IO evidence and, when they
-	 * disagree in the direction that matters (saved is looser than measured), fire
-	 * the existing health-advisory pipeline naming the specific knobs and evidence.
+	 * Compare the just-finalized job's own effective_limits against the saved
+	 * setting and, when the safety cap genuinely narrowed it (a concrete "this
+	 * happened this run"), fire the existing health-advisory pipeline naming the
+	 * specific knob and evidence.
 	 *
 	 * @since 1.0.0
 	 *
@@ -72,23 +73,18 @@ class SettingsDriftAdvisor {
 	 */
 	public static function on_backup_finalized( array $job ): void {
 		$settings = ( new SettingsManager() )->get_all();
+		$job_id   = (string) ( $job['id'] ?? '' );
 
-		// Job-specific evidence (a concrete "this happened this run") takes priority
-		// over the general recommendation below when both would name
-		// archive_max_size_mb: only compute -- and let its HostPerformanceProfile
-		// persistence run -- the general recommendation when the job-specific check
-		// found nothing, so the two can never race to persist different values for
-		// the same knob (#739).
-		$archive_max_size_drift = self::archive_max_size_drift_from_job( $job, $settings );
-		$drift                  = HostCapabilityDetector::detect_io_constrained_drift( $settings )
-			+ $archive_max_size_drift
-			+ ( empty( $archive_max_size_drift ) ? self::archive_max_size_recommendation( $settings ) : [] );
+		$drift = self::archive_max_size_drift_from_job( $job, $settings );
 
 		if ( empty( $drift ) ) {
 			// Nothing looser than the evidence supports right now -- clear any stored
 			// signature so a future recurrence (even one identical to an old one)
-			// notifies again rather than being mistaken for "already told them".
+			// notifies again rather than being mistaken for "already told them", and
+			// auto-resolve a still-visible notice this same job's own evidence no
+			// longer supports (#1028 direction 4).
 			\delete_option( self::LAST_SIGNATURE_OPTION );
+			HealthAdvisoryNotifier::clear_for_job( $job_id );
 			return;
 		}
 
@@ -98,8 +94,7 @@ class SettingsDriftAdvisor {
 		}
 		\update_option( self::LAST_SIGNATURE_OPTION, $signature, false );
 
-		$job_id  = (string) ( $job['id'] ?? '' );
-		$message = self::build_message( $drift, HostCapabilityDetector::get_measured_io_mbps() );
+		$message = self::build_message( $drift, ArchiveOperationEstimator::get_close_seconds_per_mb() );
 
 		\do_action( 'backupridge_health_advisory_triggered', $job_id, $message );
 	}
@@ -118,21 +113,21 @@ class SettingsDriftAdvisor {
 	 * but the actual value this specific job's measured close throughput supported,
 	 * already recorded in its manifest.
 	 *
-	 * Also deliberately separate from archive_max_size_recommendation() below (#739):
-	 * that method surfaces a throughput-derived *recommendation* independent of
-	 * whether any job actually ran narrower -- this one only fires when the
-	 * configured size genuinely caused a problem this run (the sanctioned
-	 * "serious issue" auto-shrink, #739's policy). PART_SIZE_MEASURED_BOUND_REASONS
-	 * is 'safety_cap' only since #739 removed the throughput objective from the
-	 * binding path -- a job's own effective_limits can no longer disagree with its
-	 * configured size for any other reason.
+	 * PART_SIZE_MEASURED_BOUND_REASONS is 'safety_cap' only since #739 removed the
+	 * throughput objective from the binding path -- a job's own effective_limits
+	 * can no longer disagree with its configured size for any other reason.
+	 * PerformanceSuggestions::archive_max_size_recommendation() is the separate,
+	 * general-recommendation counterpart to this job-specific check (#1028): it
+	 * fires whenever measured evidence indicates a materially better size exists,
+	 * independent of whether any job actually ran narrower.
 	 *
-	 * Persists the value to HostPerformanceProfile so
-	 * HostCapabilityDetector::suggest_settings() -- and therefore "Apply recommended
-	 * settings" -- can offer it without needing a fresh probe to rediscover it. Never
-	 * writes to backupridge_settings itself (#668's auto-apply policy: part count
-	 * changes the shape of the artifact, so persisting the setting stays the user's
-	 * call even while the job ran at the better effective value).
+	 * Persists the value (and which CLOSE_FIT_BASIS_* evidence produced it, #1027)
+	 * to HostPerformanceProfile so HostCapabilityDetector::suggest_settings() --
+	 * and therefore "Apply recommended settings" -- can offer it without needing a
+	 * fresh probe to rediscover it. Never writes to backupridge_settings itself
+	 * (#668's auto-apply policy: part count changes the shape of the artifact, so
+	 * persisting the setting stays the user's call even while the job ran at the
+	 * better effective value).
 	 *
 	 * @since 1.0.0
 	 *
@@ -152,7 +147,8 @@ class SettingsDriftAdvisor {
 			return [];
 		}
 
-		HostPerformanceProfile::record_effective_archive_max_size_mb( $effective );
+		$basis = (string) ( $limits['close_fit_basis'] ?? '' );
+		HostPerformanceProfile::record_effective_archive_max_size_mb( $effective, $basis );
 
 		$saved = (int) ( $settings['archive_max_size_mb'] ?? $configured );
 		if ( $saved <= $effective ) {
@@ -165,64 +161,6 @@ class SettingsDriftAdvisor {
 			'archive_max_size_mb' => [
 				'current'   => $saved,
 				'suggested' => $effective,
-			],
-		];
-	}
-
-	/**
-	 * Surface a part-size *recommendation* sourced directly from
-	 * ArchiveOperationEstimator's throughput derivation, independent of whether
-	 * this (or any) job's own configured size was ever actually narrowed (#739).
-	 *
-	 * Distinct from archive_max_size_drift_from_job() above: that method only fires
-	 * when the safety cap genuinely forced this job below its configured size (a
-	 * problem that happened). This one fires whenever measured evidence indicates a
-	 * *materially* better size exists -- smaller on a slow host, or larger on a
-	 * fast host once real per-part overhead is measured (the #689 P* case) -- even
-	 * on a job that completed at its configured size without incident. Delivered
-	 * through the same advisory pipeline and never auto-applied (#668's rule);
-	 * ArchiveOperationEstimator::recommended_part_size_bytes() already applies the
-	 * #714 materiality gate so an imperceptible saving is not surfaced as "drift".
-	 *
-	 * When both this and archive_max_size_drift_from_job() would fire for the same
-	 * job, the caller's array union keeps the job-specific evidence (a concrete
-	 * "this happened") over the general recommendation.
-	 *
-	 * @since 1.0.0
-	 *
-	 * @param array<string, mixed> $settings SettingsManager::get_all() shape.
-	 * @return array<string, array{current: mixed, suggested: mixed}> Zero or one entry keyed 'archive_max_size_mb'.
-	 */
-	private static function archive_max_size_recommendation( array $settings ): array {
-		$configured_mb = (int) ( $settings['archive_max_size_mb'] ?? 0 );
-		if ( $configured_mb <= 0 ) {
-			return [];
-		}
-
-		$recommended_bytes = ArchiveOperationEstimator::recommended_part_size_bytes( $configured_mb * 1024 * 1024 );
-		if ( null === $recommended_bytes ) {
-			return [];
-		}
-
-		$recommended_mb = (int) round( $recommended_bytes / ( 1024 * 1024 ) );
-		if ( $recommended_mb === $configured_mb || $recommended_mb <= 0 ) {
-			return [];
-		}
-
-		if ( $recommended_mb < $configured_mb ) {
-			// HostCapabilityDetector::suggest_settings() only ever narrows
-			// archive_max_size_mb via min() against this persisted value (#664) --
-			// persisting a *larger* recommendation here would be silently discarded
-			// there, so only the narrowing direction is worth recording for
-			// "Apply recommended settings" to pick up. The widening direction still
-			// reaches the operator through the advisory message text below.
-			HostPerformanceProfile::record_effective_archive_max_size_mb( $recommended_mb );
-		}
-
-		return [
-			'archive_max_size_mb' => [
-				'current'   => $configured_mb,
-				'suggested' => $recommended_mb,
 			],
 		];
 	}
@@ -242,27 +180,27 @@ class SettingsDriftAdvisor {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<string, array{current: mixed, suggested: mixed}> $drift            Drifted knobs from detect_io_constrained_drift().
-	 * @param float|null                                             $measured_io_mbps Measured sustained throughput in MB/s, if known.
+	 * @param array<string, array{current: mixed, suggested: mixed}> $drift                Drifted knobs from archive_max_size_drift_from_job().
+	 * @param float|null                                             $close_seconds_per_mb Measured archive-part close throughput in seconds per MB, if known.
 	 * @return string Advisory message.
 	 */
-	private static function build_message( array $drift, ?float $measured_io_mbps ): string {
+	private static function build_message( array $drift, ?float $close_seconds_per_mb ): string {
 		$knob_descriptions = [];
 		foreach ( $drift as $knob => $values ) {
 			$knob_descriptions[] = sprintf(
 				/* translators: %1$s: setting name as shown on the Settings page, %2$s: currently saved value, %3$s: recommended value. */
 				__( '%1$s from %2$s to %3$s', 'backupridge' ),
-				self::knob_label( $knob ),
-				self::format_knob_value( $knob, $values['current'] ),
-				self::format_knob_value( $knob, $values['suggested'] )
+				SettingsKnobFormatter::label( $knob ),
+				SettingsKnobFormatter::format_value( $knob, $values['current'] ),
+				SettingsKnobFormatter::format_value( $knob, $values['suggested'] )
 			);
 		}
 
-		$intro = null !== $measured_io_mbps
+		$intro = null !== $close_seconds_per_mb
 			? sprintf(
-				/* translators: %s: measured sustained disk write throughput in MB/s. */
-				__( 'Backup performance check: during recent backups, this server wrote backup data at about %s MB/s.', 'backupridge' ),
-				number_format_i18n( $measured_io_mbps, 2 )
+				/* translators: %s: measured archive-part close throughput in seconds per MB. */
+				__( 'Backup performance check: during recent backups, closing an archive part on this server took about %s seconds per MB.', 'backupridge' ),
+				number_format_i18n( $close_seconds_per_mb, 2 )
 			)
 			: __( 'Backup performance check: recent backups show this server writes backup data more slowly than your saved settings expect.', 'backupridge' );
 
@@ -286,70 +224,5 @@ class SettingsDriftAdvisor {
 		);
 
 		return $intro . ' ' . $risk . ' ' . $decision . ' ' . $knob_list;
-	}
-
-	/**
-	 * Map a drifted option key to the field label the Settings page shows for it, so
-	 * the advisory names things the reader can actually find in the UI (#957). Falls
-	 * back to the raw key for a knob the map does not know (a new drift source must
-	 * add its label here).
-	 *
-	 * @since 1.0.0
-	 *
-	 * @param string $knob Option key as reported by the drift sources.
-	 * @return string Human-readable label.
-	 */
-	private static function knob_label( string $knob ): string {
-		$labels = [
-			'db_chunk_size'        => __( 'Rows per chunk', 'backupridge' ),
-			'db_insert_buffer_kb'  => __( 'INSERT buffer size', 'backupridge' ),
-			'file_batch_size'      => __( 'File batch size', 'backupridge' ),
-			'upload_chunk_size_mb' => __( 'Upload chunk size', 'backupridge' ),
-			'backup_intensity'     => __( 'Backup intensity', 'backupridge' ),
-			'archive_max_size_mb'  => __( 'Maximum archive size', 'backupridge' ),
-		];
-
-		return $labels[ $knob ] ?? $knob;
-	}
-
-	/**
-	 * Format a drifted knob's value for display: numbers get locale formatting and
-	 * the unit the Settings page shows next to the field; backup_intensity values map
-	 * to their Settings-page option labels (#957).
-	 *
-	 * @since 1.0.0
-	 *
-	 * @param string $knob  Option key as reported by the drift sources.
-	 * @param mixed  $value Saved or suggested value.
-	 * @return string Human-readable value.
-	 */
-	private static function format_knob_value( string $knob, $value ): string {
-		if ( 'backup_intensity' === $knob ) {
-			$intensity_labels = [
-				'unrestricted' => __( 'Unrestricted', 'backupridge' ),
-				'light'        => __( 'Light pacing', 'backupridge' ),
-				'moderate'     => __( 'Moderate pacing', 'backupridge' ),
-				'aggressive'   => __( 'Aggressive pacing', 'backupridge' ),
-			];
-			return $intensity_labels[ (string) $value ] ?? (string) $value;
-		}
-
-		$formatted = is_numeric( $value ) ? number_format_i18n( (float) $value ) : (string) $value;
-
-		$units = [
-			'db_insert_buffer_kb'  => __( 'KB', 'backupridge' ),
-			'upload_chunk_size_mb' => __( 'MB', 'backupridge' ),
-			'archive_max_size_mb'  => __( 'MB', 'backupridge' ),
-		];
-		if ( isset( $units[ $knob ] ) ) {
-			return sprintf(
-				/* translators: %1$s: formatted number, %2$s: unit (KB/MB). */
-				__( '%1$s %2$s', 'backupridge' ),
-				$formatted,
-				$units[ $knob ]
-			);
-		}
-
-		return $formatted;
 	}
 }

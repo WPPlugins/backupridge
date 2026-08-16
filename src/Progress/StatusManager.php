@@ -131,6 +131,29 @@ class StatusManager {
 	private const DEFAULT_HEALTH_ADVISORY_MAX_PHASE_PROGRESS_PERCENT = 90.0;
 
 	/**
+	 * Site-wide (not per-job) option holding the fingerprint of the last health
+	 * advisory logged at WARNING and when it was logged (#1007). The dedup above
+	 * (health_advisory_logged, HEALTH_ADVISORY_RELOG_INTERVAL_SECONDS) lives in
+	 * per-job status and is deliberately reset every run -- correct for a transient
+	 * condition, but on a host that is chronically at its limits it means every run
+	 * logs the identical WARNING from scratch. This gives the advisory memory across
+	 * runs: mirrors SettingsDriftAdvisor::LAST_SIGNATURE_OPTION's shape for the same
+	 * reason (a job id is unique per run and cannot dedupe across them on its own).
+	 *
+	 * @var string
+	 */
+	private const HEALTH_ADVISORY_CROSS_RUN_OPTION = 'backupridge_health_advisory_cross_run';
+
+	/**
+	 * Default cooldown before an unchanged health-advisory fingerprint (#1007) may
+	 * re-escalate from INFO back to WARNING. Filterable via
+	 * `backupridge_health_advisory_cross_run_cooldown_seconds`.
+	 *
+	 * @var int
+	 */
+	private const DEFAULT_HEALTH_ADVISORY_CROSS_RUN_COOLDOWN_SECONDS = 7 * DAY_IN_SECONDS;
+
+	/**
 	 * Maximum number of archive-close samples retained for degradation detection
 	 * (#608). Mirrors THROUGHPUT_HISTORY_MAX_SAMPLES.
 	 *
@@ -1420,9 +1443,107 @@ class StatusManager {
 			$this->status['health_advisory_logged']         = true;
 			$this->status['health_advisory_last_logged_at'] = \time();
 			$this->status['health_advisory_last_eta_seconds'] = $eta_seconds;
-			$this->log_manager->log( $this->job_id, 'warning', $message );
-			\do_action( 'backupridge_health_advisory_triggered', $this->job_id, $message, $this->status );
+
+			// A muted instance is a parallel upload worker (#272) computing a partial,
+			// single-destination view -- it must not write to the shared job log or the
+			// cross-run fingerprint below; the coordinator owns job-level health (#1006).
+			if ( ! $this->status_writes_muted ) {
+				$fingerprint = self::build_health_advisory_fingerprint( $phase, $degraded, ! empty( $this->status['part_size_at_floor'] ) );
+				if ( self::health_advisory_fingerprint_escalates( $fingerprint ) ) {
+					self::record_health_advisory_fingerprint( $fingerprint );
+					$this->log_manager->log( $this->job_id, 'warning', $message );
+				} else {
+					$this->log_manager->log( $this->job_id, 'info', self::health_advisory_repeat_message( $degraded ) );
+				}
+				\do_action( 'backupridge_health_advisory_triggered', $this->job_id, $message, $this->status );
+			}
 		}
+	}
+
+	/**
+	 * Build the cross-run dedup fingerprint for a health-advisory condition (#1007):
+	 * phase + which signal tripped it (decay takes priority over a slow-but-steady ETA,
+	 * matching build_health_advisory_message()'s own precedence) + whether the archive
+	 * part size is already at its measured floor, the detail that tells the operator
+	 * whether anything could still change. Two fires with the same fingerprint describe
+	 * the same underlying condition even when the exact numbers (ETA, rate) differ.
+	 *
+	 * @param string $phase    Phase the verdict was computed in.
+	 * @param bool   $degraded Whether sustained throughput degradation was detected.
+	 * @param bool   $at_floor Whether the archive part size is already at its measured floor.
+	 * @return string Fingerprint, e.g. "files/decay/at-floor".
+	 */
+	private static function build_health_advisory_fingerprint( string $phase, bool $degraded, bool $at_floor ): string {
+		$condition = $degraded ? 'decay' : 'eta';
+		return $phase . '/' . $condition . '/' . ( $at_floor ? 'at-floor' : 'no-floor' );
+	}
+
+	/**
+	 * Whether a health-advisory fingerprint should log at WARNING (and be recorded as
+	 * the new cross-run baseline) rather than INFO (#1007): true the first time any
+	 * fingerprint has been recorded, true again once
+	 * DEFAULT_HEALTH_ADVISORY_CROSS_RUN_COOLDOWN_SECONDS has elapsed since the stored
+	 * one was, and true whenever the fingerprint itself has changed -- a different
+	 * phase/cause, or the part size newly hitting its floor, is worth a WARNING
+	 * immediately rather than being held to a cooldown that exists only to quiet an
+	 * *unchanged* condition repeating run after run.
+	 *
+	 * @param string $fingerprint Fingerprint from build_health_advisory_fingerprint().
+	 * @return bool True when this occurrence should escalate to WARNING.
+	 */
+	private static function health_advisory_fingerprint_escalates( string $fingerprint ): bool {
+		$stored = \get_option( self::HEALTH_ADVISORY_CROSS_RUN_OPTION, [] );
+		if ( ! is_array( $stored ) || ( $stored['fingerprint'] ?? null ) !== $fingerprint ) {
+			return true;
+		}
+
+		$cooldown_seconds = (int) \apply_filters(
+			'backupridge_health_advisory_cross_run_cooldown_seconds',
+			self::DEFAULT_HEALTH_ADVISORY_CROSS_RUN_COOLDOWN_SECONDS
+		);
+
+		return ( \time() - (int) ( $stored['last_logged_at'] ?? 0 ) ) >= $cooldown_seconds;
+	}
+
+	/**
+	 * Persist the fingerprint just escalated to WARNING as the new cross-run baseline
+	 * (#1007), so the next run hitting the same, unchanged condition is held to the
+	 * cooldown instead of re-firing a WARNING immediately.
+	 *
+	 * @param string $fingerprint Fingerprint from build_health_advisory_fingerprint().
+	 * @return void
+	 */
+	private static function record_health_advisory_fingerprint( string $fingerprint ): void {
+		\update_option(
+			self::HEALTH_ADVISORY_CROSS_RUN_OPTION,
+			[
+				'fingerprint'    => $fingerprint,
+				'last_logged_at' => \time(),
+			],
+			false
+		);
+	}
+
+	/**
+	 * Short plain-language log line for a repeat occurrence of an unchanged
+	 * health-advisory fingerprint within the cross-run cooldown (#1007) -- the full
+	 * diagnosis was already logged (and surfaced via the admin notice / email) the
+	 * first time; repeating it verbatim on every run of a chronically slow host is
+	 * exactly the heartbeat this issue exists to quiet.
+	 *
+	 * @param bool $degraded Whether sustained throughput degradation was detected.
+	 * @return string Short INFO-level message.
+	 */
+	private static function health_advisory_repeat_message( bool $degraded ): string {
+		$condition = $degraded
+			? __( 'this host is still limited by its measured speed', 'backupridge' )
+			: __( 'the projected duration is still unusually long', 'backupridge' );
+
+		return sprintf(
+			/* translators: %s: short description of the unchanged condition. */
+			__( 'Backup health notice: %s (previously reported; unchanged since then).', 'backupridge' ),
+			$condition
+		);
 	}
 
 	/**

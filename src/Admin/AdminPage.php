@@ -33,12 +33,15 @@ class AdminPage {
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_settings_drift_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_parallel_uploads_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_error_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_performance_suggestions_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_disable_performance_suggestions_notice' ], 1 );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_update_backup_warning' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_storage_unavailable_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_health_advisory_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_settings_drift_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_parallel_uploads_suggestion_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_performance_suggestions_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_review_request_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
 
@@ -254,11 +257,29 @@ class AdminPage {
 		$profile  = \BackupRidge\Utils\HostPerformanceProfile::get_summary();
 		$measured = '';
 		if ( ! empty( $profile['kill_window_fresh'] ) && null !== ( $profile['kill_window_seconds'] ?? null ) ) {
-			$measured = \sprintf(
-				/* translators: %d: measured kill window in seconds. */
-				\__( 'Measured kill window on this host: ~%ds, based on real backup runs.', 'backupridge' ),
-				(int) \round( (float) $profile['kill_window_seconds'] )
-			);
+			$sample_count = (int) ( $profile['kill_window_sample_count'] ?? 0 );
+			// Evidence weight (#1027/#1008 item 3): so an operator can distinguish a
+			// ceiling well-established across hundreds of clean runs from one pinned
+			// by a couple of anomalous nights, instead of the figure alone reading as
+			// the host's settled character either way.
+			$measured = $sample_count > 0
+				? \sprintf(
+					/* translators: 1: measured kill window in seconds, 2: number of kill observations, 3: date of the most recent one. */
+					\_n(
+						'Measured kill window on this host: ~%1$ds, based on %2$d kill observation, last on %3$s.',
+						'Measured kill window on this host: ~%1$ds, based on %2$d kill observations, last on %3$s.',
+						$sample_count,
+						'backupridge'
+					),
+					(int) \round( (float) $profile['kill_window_seconds'] ),
+					$sample_count,
+					(string) ( $profile['kill_window_updated'] ?? '' )
+				)
+				: \sprintf(
+					/* translators: %d: measured kill window in seconds. */
+					\__( 'Measured kill window on this host: ~%ds, based on real backup runs.', 'backupridge' ),
+					(int) \round( (float) $profile['kill_window_seconds'] )
+				);
 		}
 
 		$dismiss_url = \wp_nonce_url(
@@ -609,6 +630,130 @@ class AdminPage {
 	}
 
 	/**
+	 * Show the batched "suggestion" tier notice (#1028): every current
+	 * optimization recommendation \BackupRidge\Progress\PerformanceSuggestions
+	 * has on record, in one notice-info card -- deliberately never
+	 * notice-warning and never emailed, so it cannot be mistaken for the
+	 * degradation-tier health advisory. Evidence-driven only: nothing is shown
+	 * once PerformanceSuggestions::get_current() has nothing left to suggest
+	 * (the same auto-resolve principle the health-advisory pipeline uses).
+	 *
+	 * @since 1.37.2
+	 *
+	 * @return void
+	 */
+	public function maybe_show_performance_suggestions_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge-settings' ) ) {
+			return;
+		}
+		if ( \get_user_meta( \get_current_user_id(), 'backupridge_performance_suggestions_notice_disabled', true ) ) {
+			return;
+		}
+		$dismissed_at = (int) \get_user_meta( \get_current_user_id(), 'backupridge_performance_suggestions_notice_dismissed_at', true );
+		if ( $dismissed_at > 0 && ( \time() - $dismissed_at ) < ( 30 * \DAY_IN_SECONDS ) ) {
+			return;
+		}
+
+		$current = \BackupRidge\Progress\PerformanceSuggestions::get_current();
+		if ( null === $current ) {
+			return;
+		}
+		$lines = \BackupRidge\Progress\PerformanceSuggestions::describe( $current['suggestions'] );
+		if ( empty( $lines ) ) {
+			return;
+		}
+
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_performance_suggestions', '1', \admin_url( 'admin.php?page=backupridge-settings' ) ),
+			'backupridge_dismiss_performance_suggestions'
+		);
+		$disable_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_disable_performance_suggestions', '1', \admin_url( 'admin.php?page=backupridge-settings' ) ),
+			'backupridge_disable_performance_suggestions'
+		);
+		?>
+		<div class="notice notice-info backupridge-performance-suggestions-notice">
+			<p><strong><?php \esc_html_e( 'Performance suggestion', 'backupridge' ); ?></strong></p>
+			<p>
+				<?php \esc_html_e( 'Nothing is wrong -- your backups are working. Measured evidence from recent backups suggests these settings could be tuned for this host:', 'backupridge' ); ?>
+			</p>
+			<ul class="backupridge-performance-suggestions-notice__list">
+				<?php foreach ( $lines as $line ) : ?>
+				<li><?php echo \esc_html( $line ); ?></li>
+				<?php endforeach; ?>
+			</ul>
+			<p>
+				<button type="button" class="button button-primary backupridge-apply-recommended-settings-notice-btn">
+					<?php \esc_html_e( 'Apply all', 'backupridge' ); ?>
+				</button>
+				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
+					<?php \esc_html_e( 'Dismiss for 30 days', 'backupridge' ); ?>
+				</a>
+				<a href="<?php echo \esc_url( $disable_url ); ?>" class="button button-link">
+					<?php \esc_html_e( "Don't suggest this again", 'backupridge' ); ?>
+				</a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Persist dismissal of the performance-suggestions notice (snooze 30 days,
+	 * #1028's "long snooze" suggestion-tier contract -- longer than the
+	 * parallel-uploads notice's one week since a suggestion is lower urgency
+	 * than that one-off nudge).
+	 *
+	 * @since 1.37.2
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_performance_suggestions_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_performance_suggestions'] ) || '1' !== $_GET['backupridge_dismiss_performance_suggestions'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_performance_suggestions' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		\update_user_meta( \get_current_user_id(), 'backupridge_performance_suggestions_notice_dismissed_at', \time() );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-settings' ) );
+		exit;
+	}
+
+	/**
+	 * Persist a permanent opt-out of the performance-suggestions notice (#1028's
+	 * "don't suggest this again"), distinct from the 30-day snooze above.
+	 *
+	 * @since 1.37.2
+	 *
+	 * @return void
+	 */
+	public function handle_disable_performance_suggestions_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_disable_performance_suggestions'] ) || '1' !== $_GET['backupridge_disable_performance_suggestions'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_disable_performance_suggestions' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		\update_user_meta( \get_current_user_id(), 'backupridge_performance_suggestions_notice_disabled', '1' );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-settings' ) );
+		exit;
+	}
+
+	/**
 	 * Show a warning on update screens when no backup has completed within the threshold.
 	 *
 	 * @since 1.0.0
@@ -799,7 +944,7 @@ class AdminPage {
 			'backupridge-admin',
 			BACKUPRIDGE_PLUGIN_URL . 'assets/css/admin' . $css_suffix,
 			[],
-			BACKUPRIDGE_VERSION
+			\backupridge_asset_version()
 		);
 
 		// Pre-update snapshot interception (#781, part of epic #778): only on the three
@@ -839,7 +984,7 @@ class AdminPage {
 			'backupridge-core',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-core.min.js' : 'assets/js/src/backupridge-core.js' ),
 			[ 'jquery' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 
@@ -849,7 +994,7 @@ class AdminPage {
 				'backupridge-mock-data',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-mock-data.min.js' : 'assets/js/src/backupridge-mock-data.js' ),
 				[ 'backupridge-core' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 		}
@@ -859,7 +1004,7 @@ class AdminPage {
 			'backupridge-toast',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-toast.min.js' : 'assets/js/src/backupridge-toast.js' ),
 			[ 'backupridge-core' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 
@@ -868,7 +1013,7 @@ class AdminPage {
 			'backupridge-notices',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-notices.min.js' : 'assets/js/src/backupridge-notices.js' ),
 			[ 'backupridge-core' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 
@@ -877,7 +1022,7 @@ class AdminPage {
 			'backupridge-modal',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-modal.min.js' : 'assets/js/src/backupridge-modal.js' ),
 			[ 'backupridge-core' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 
@@ -887,7 +1032,7 @@ class AdminPage {
 				'backupridge-forms',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-forms.min.js' : 'assets/js/src/backupridge-forms.js' ),
 				[ 'backupridge-core' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 		}
@@ -898,7 +1043,7 @@ class AdminPage {
 				'backupridge-progress',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-progress.min.js' : 'assets/js/src/backupridge-progress.js' ),
 				[ 'backupridge-core' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 		}
@@ -910,21 +1055,21 @@ class AdminPage {
 				'backupridge-dashboard',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-dashboard.min.js' : 'assets/js/src/backupridge-dashboard.js' ),
 				[ 'backupridge-core', 'backupridge-progress', 'backupridge-toast', 'backupridge-modal' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 			\wp_enqueue_script(
 				'backupridge-upload',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-upload.min.js' : 'assets/js/src/backupridge-upload.js' ),
 				[ 'plupload-all', 'backupridge-dashboard', 'backupridge-core' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 			\wp_enqueue_script(
 				'backupridge-restore-points',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-restore-points.min.js' : 'assets/js/src/backupridge-restore-points.js' ),
 				[ 'backupridge-core' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 		}
@@ -934,7 +1079,7 @@ class AdminPage {
 				'backupridge-settings',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-settings.min.js' : 'assets/js/src/backupridge-settings.js' ),
 				[ 'backupridge-core', 'backupridge-forms', 'backupridge-modal', 'backupridge-toast' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 		}
@@ -944,7 +1089,7 @@ class AdminPage {
 				'backupridge-storage',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-storage.min.js' : 'assets/js/src/backupridge-storage.js' ),
 				[ 'backupridge-core', 'backupridge-modal', 'backupridge-toast' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 
@@ -968,7 +1113,7 @@ class AdminPage {
 				'backupridge-logs',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-logs.min.js' : 'assets/js/src/backupridge-logs.js' ),
 				[ 'backupridge-core', 'backupridge-toast' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 		}
@@ -978,7 +1123,7 @@ class AdminPage {
 				'backupridge-migration',
 				BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-migration.min.js' : 'assets/js/src/backupridge-migration.js' ),
 				[ 'backupridge-core', 'backupridge-toast' ],
-				BACKUPRIDGE_VERSION,
+				\backupridge_asset_version(),
 				true
 			);
 		}
@@ -989,7 +1134,7 @@ class AdminPage {
 			'backupridge-admin',
 			BACKUPRIDGE_PLUGIN_URL . 'assets/js/admin.js',
 			[ 'backupridge-core' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 		$backupridge_pro_page = 'backupridge-gopro';
@@ -1092,14 +1237,14 @@ class AdminPage {
 			'backupridge-core',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-core.min.js' : 'assets/js/src/backupridge-core.js' ),
 			[ 'jquery' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 		\wp_enqueue_script(
 			'backupridge-pre-update',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-pre-update.min.js' : 'assets/js/src/backupridge-pre-update.js' ),
 			[ 'backupridge-core' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 
@@ -1179,21 +1324,21 @@ class AdminPage {
 			'backupridge-core',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-core.min.js' : 'assets/js/src/backupridge-core.js' ),
 			[ 'jquery' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 		\wp_enqueue_script(
 			'backupridge-modal',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-modal.min.js' : 'assets/js/src/backupridge-modal.js' ),
 			[ 'backupridge-core' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 		\wp_enqueue_script(
 			'backupridge-uninstall-confirm',
 			BACKUPRIDGE_PLUGIN_URL . ( $use_minified ? 'assets/js/dist/backupridge-uninstall-confirm.min.js' : 'assets/js/src/backupridge-uninstall-confirm.js' ),
 			[ 'backupridge-core', 'backupridge-modal' ],
-			BACKUPRIDGE_VERSION,
+			\backupridge_asset_version(),
 			true
 		);
 
@@ -1578,6 +1723,196 @@ class AdminPage {
 	 */
 	public function render_settings(): void {
 		require_once BACKUPRIDGE_PLUGIN_DIR . 'templates/admin/settings.php';
+	}
+
+	/**
+	 * Render the "Maximum archive size" field's runtime-cap disclosure (#1027):
+	 * a user who sets this field to (say) 100 MB and finds much smaller parts in
+	 * recent job logs has no in-UI path to learn that a runtime safety cap can
+	 * and will override the value. When a fresh HostPerformanceProfile
+	 * measurement shows recent backups ran narrower than the saved setting,
+	 * this names the effective size, which evidence bound it (#989's basis
+	 * phrases, shared via ArchiveOperationEstimator::close_fit_basis_phrase()
+	 * so this and the job-log line can never describe the same fact
+	 * differently), and the evidence's weight (measured close throughput,
+	 * observation count, last-observed date, #1008 item 3). Nothing renders
+	 * once the saved setting has already caught up, or before any measurement
+	 * exists.
+	 *
+	 * @since 1.37.2
+	 *
+	 * @return void
+	 */
+	public static function render_archive_max_size_disclosure(): void {
+		$effective = \BackupRidge\Utils\HostPerformanceProfile::get_fresh_effective_archive_max_size_mb();
+		if ( null === $effective ) {
+			return;
+		}
+		$settings   = ( new SettingsManager() )->get_all();
+		$configured = (int) ( $settings['archive_max_size_mb'] ?? 0 );
+		if ( $configured <= 0 || $effective >= $configured ) {
+			return;
+		}
+
+		$close_rate   = \BackupRidge\Utils\HostPerformanceProfile::get_close_seconds_per_mb();
+		$sample_count = \BackupRidge\Utils\HostPerformanceProfile::get_close_seconds_per_mb_sample_count();
+		$last_date    = \BackupRidge\Utils\HostPerformanceProfile::get_summary()['close_seconds_per_mb_updated'] ?? null;
+		if ( null === $close_rate || $sample_count <= 0 || null === $last_date ) {
+			// No evidence to cite yet -- the effective value alone (with no "why") would
+			// raise more questions than it answers.
+			return;
+		}
+
+		$basis        = \BackupRidge\Utils\HostPerformanceProfile::get_fresh_effective_archive_max_size_mb_basis()
+			?? \BackupRidge\Utils\ArchiveOperationEstimator::CLOSE_FIT_BASIS_PACING_SLICE;
+		$basis_phrase = \BackupRidge\Utils\ArchiveOperationEstimator::close_fit_basis_phrase( $basis );
+
+		$message = \sprintf(
+			/* translators: 1: effective part size in MB, 2: reason phrase naming the evidence basis, 3: measured close throughput in seconds per MB, 4: number of observations, 5: date of the most recent one. */
+			\_n(
+				'Recent backups ran at ~%1$d MB parts, capped because %2$s (measured close throughput %3$.2f s/MB, %4$d observation, last on %5$s).',
+				'Recent backups ran at ~%1$d MB parts, capped because %2$s (measured close throughput %3$.2f s/MB, %4$d observations, last on %5$s).',
+				$sample_count,
+				'backupridge'
+			),
+			$effective,
+			$basis_phrase,
+			$close_rate,
+			$sample_count,
+			$last_date
+		);
+		?>
+		<p class="backupridge-form-group__help backupridge-archive-max-size-disclosure">
+			<?php echo \esc_html( $message ); ?>
+			<a href="<?php echo \esc_url( \admin_url( 'admin.php?page=backupridge-logs' ) ); ?>"><?php \esc_html_e( 'Details', 'backupridge' ); ?></a>
+		</p>
+		<?php
+	}
+
+	/**
+	 * Render the host-profile panel (#1027): every HostPerformanceProfile
+	 * learned scalar with its value, observation count, last-updated date, and
+	 * staleness, plus a "Reset measured host profile" button -- the recovery
+	 * affordance an operator who suspects the profile was polluted by an
+	 * anomalous episode (e.g. #1008's field case) did not have short of
+	 * waiting out the 45-day staleness horizon.
+	 *
+	 * @since 1.37.2
+	 *
+	 * @return void
+	 */
+	public static function render_host_profile_panel(): void {
+		$profile = \BackupRidge\Utils\HostPerformanceProfile::get_summary();
+
+		$seconds_value = static function ( $seconds ) {
+			return null === $seconds ? null : \sprintf(
+				/* translators: %d: seconds. */
+				\__( '%d seconds', 'backupridge' ),
+				(int) \round( (float) $seconds )
+			);
+		};
+
+		$rows = [
+			[
+				'label'   => \__( 'Kill window', 'backupridge' ),
+				'value'   => $seconds_value( $profile['kill_window_seconds'] ),
+				'count'   => (int) $profile['kill_window_sample_count'],
+				'updated' => $profile['kill_window_updated'],
+				'fresh'   => (bool) $profile['kill_window_fresh'],
+			],
+			[
+				'label'   => \__( 'Tolerated window', 'backupridge' ),
+				'value'   => $seconds_value( $profile['tolerated_window_seconds'] ),
+				'count'   => (int) $profile['tolerated_window_sample_count'],
+				'updated' => $profile['tolerated_window_updated'],
+				'fresh'   => (bool) $profile['tolerated_window_fresh'],
+			],
+			[
+				'label'   => \__( 'Archive close throughput', 'backupridge' ),
+				'value'   => null === $profile['close_seconds_per_mb'] ? null : \sprintf(
+					/* translators: %.2f: seconds per MB. */
+					\__( '%.2f s/MB', 'backupridge' ),
+					(float) $profile['close_seconds_per_mb']
+				),
+				'count'   => (int) $profile['close_seconds_per_mb_sample_count'],
+				'updated' => $profile['close_seconds_per_mb_updated'],
+				'fresh'   => null !== $profile['close_seconds_per_mb'],
+			],
+			[
+				'label'   => \__( 'File archiving rate', 'backupridge' ),
+				'value'   => null === $profile['files_per_minute'] ? null : \sprintf(
+					/* translators: %s: files per minute. */
+					\__( '%s files/min', 'backupridge' ),
+					\number_format_i18n( $profile['files_per_minute'], 1 )
+				),
+				'count'   => (int) $profile['files_per_minute_sample_count'],
+				'updated' => $profile['files_per_minute_updated'],
+				'fresh'   => null !== $profile['files_per_minute'],
+			],
+			[
+				'label'   => \__( 'Slice survival rate', 'backupridge' ),
+				'value'   => null === $profile['slice_survival_rate'] ? null : \sprintf( '%s%%', \number_format_i18n( $profile['slice_survival_rate'] * 100, 0 ) ),
+				'count'   => (int) $profile['slice_survival_rate_sample_count'],
+				'updated' => $profile['slice_survival_rate_updated'],
+				'fresh'   => null !== $profile['slice_survival_rate'],
+			],
+			[
+				'label'   => \__( 'Loopback (self-request)', 'backupridge' ),
+				'value'   => $profile['loopback_status'],
+				'count'   => null,
+				'updated' => $profile['loopback_status_updated'],
+				'fresh'   => (bool) $profile['loopback_known_good'],
+			],
+			[
+				'label'   => \__( 'Effective archive part size', 'backupridge' ),
+				'value'   => null === $profile['effective_archive_max_size_mb'] ? null : \sprintf(
+					/* translators: %d: megabytes. */
+					\__( '%d MB', 'backupridge' ),
+					(int) $profile['effective_archive_max_size_mb']
+				),
+				'count'   => (int) $profile['effective_archive_max_size_mb_sample_count'],
+				'updated' => $profile['effective_archive_max_size_mb_updated'],
+				'fresh'   => null !== $profile['effective_archive_max_size_mb'],
+			],
+		];
+		?>
+		<table class="widefat backupridge-host-profile-table">
+			<thead>
+				<tr>
+					<th scope="col"><?php \esc_html_e( 'Measurement', 'backupridge' ); ?></th>
+					<th scope="col"><?php \esc_html_e( 'Value', 'backupridge' ); ?></th>
+					<th scope="col"><?php \esc_html_e( 'Observations', 'backupridge' ); ?></th>
+					<th scope="col"><?php \esc_html_e( 'Last updated', 'backupridge' ); ?></th>
+					<th scope="col"><?php \esc_html_e( 'Status', 'backupridge' ); ?></th>
+				</tr>
+			</thead>
+			<tbody>
+				<?php foreach ( $rows as $row ) : ?>
+				<tr>
+					<td><?php echo \esc_html( $row['label'] ); ?></td>
+					<td><?php echo \esc_html( $row['value'] ?? \__( 'Not yet measured', 'backupridge' ) ); ?></td>
+					<td><?php echo \esc_html( null !== $row['count'] && $row['count'] > 0 ? \number_format_i18n( $row['count'] ) : '—' ); ?></td>
+					<td><?php echo \esc_html( $row['updated'] ?? \__( 'Never', 'backupridge' ) ); ?></td>
+					<td>
+						<?php if ( null === $row['value'] ) : ?>
+							<?php \esc_html_e( 'None', 'backupridge' ); ?>
+						<?php elseif ( $row['fresh'] ) : ?>
+							<?php \esc_html_e( 'Fresh', 'backupridge' ); ?>
+						<?php else : ?>
+							<?php \esc_html_e( 'Stale', 'backupridge' ); ?>
+						<?php endif; ?>
+					</td>
+				</tr>
+				<?php endforeach; ?>
+			</tbody>
+		</table>
+		<button type="button" id="backupridge-reset-host-profile-btn" class="backupridge-btn backupridge-btn--secondary">
+			<?php \esc_html_e( 'Reset measured host profile', 'backupridge' ); ?>
+		</button>
+		<p class="backupridge-form-group__help">
+			<?php \esc_html_e( 'Clears every measurement above so the next backups re-learn this host from scratch. Use this if a temporary problem (a one-off overload, a hosting change) has pinned these values to something no longer accurate.', 'backupridge' ); ?>
+		</p>
+		<?php
 	}
 
 	/**
@@ -2024,6 +2359,11 @@ class AdminPage {
 			'applyRecommendedApplied'             => \__( 'Recommended settings applied and saved.', 'backupridge' ),
 			'applyRecommendedSuccess'             => \__( 'Recommended settings applied.', 'backupridge' ),
 			'applyRecommendedFailed'              => \__( 'Could not apply recommended settings.', 'backupridge' ),
+
+			'resetHostProfileConfirm'             => \__( 'Reset the measured host profile? The next backups will re-learn this host from scratch.', 'backupridge' ),
+			'resetHostProfileWorking'             => \__( 'Resetting…', 'backupridge' ),
+			'resetHostProfileSuccess'             => \__( 'Measured host profile reset.', 'backupridge' ),
+			'resetHostProfileFailed'              => \__( 'Could not reset the measured host profile.', 'backupridge' ),
 
 			'byteUnitB'                           => \__( 'B', 'backupridge' ),
 			'byteUnitKb'                          => \__( 'KB', 'backupridge' ),

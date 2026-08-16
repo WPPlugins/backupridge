@@ -492,6 +492,28 @@ class ArchiveOperationEstimator {
 	}
 
 	/**
+	 * Human-readable phrase naming a CLOSE_FIT_BASIS_* mechanism, shared by every
+	 * surface that discloses which evidence bound a part-size cap (#989): the
+	 * job-log line (FileBackup) and the Settings-page "capped by ..." disclosure
+	 * (#1027) must describe the same mechanism identically rather than drifting
+	 * into two different wordings for one fact.
+	 *
+	 * @since 1.37.2
+	 *
+	 * @param string $basis One of the CLOSE_FIT_BASIS_* constants (unrecognised values fall back to the pacing-slice phrase).
+	 * @return string Human-readable phrase.
+	 */
+	public static function close_fit_basis_phrase( string $basis ): string {
+		$phrases = [
+			self::CLOSE_FIT_BASIS_KILL_WINDOW      => __( 'a close at the configured size would not fit before this host has been observed to kill a slice', 'backupridge' ),
+			self::CLOSE_FIT_BASIS_TOLERATED_WINDOW => __( 'a close at the configured size would not fit within the longest slice this host has been observed to complete', 'backupridge' ),
+			self::CLOSE_FIT_BASIS_PACING_SLICE     => __( 'a single close at the configured size would not fit this slice\'s time budget', 'backupridge' ),
+		];
+
+		return $phrases[ $basis ] ?? $phrases[ self::CLOSE_FIT_BASIS_PACING_SLICE ];
+	}
+
+	/**
 	 * Shared derivation behind close_fit_tolerance_seconds() and
 	 * close_fit_tolerance_basis(), so the two can never disagree about which
 	 * candidate actually won for the same inputs.

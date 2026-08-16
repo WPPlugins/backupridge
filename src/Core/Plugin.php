@@ -208,6 +208,7 @@ class Plugin {
 		\add_option( 'backupridge_activated_at', \time(), '', false );
 
 		\BackupRidge\Core\BackupStatsTracker::register();
+		\BackupRidge\Core\FailureNotifier::register();
 
 		// Load translations on init priority 0 (WP 6.7+) so no __() calls run too early.
 		\add_action( 'init', [ $this, 'load_textdomain' ], 0 );
@@ -414,9 +415,15 @@ class Plugin {
 		// Backup health advisor (#522): admin notice + email for the ETA/degradation warning.
 		\BackupRidge\Progress\HealthAdvisoryNotifier::register();
 
-		// Settings-drift advisor (#639): same pipeline, triggered when saved settings
-		// disagree with measured host evidence rather than an ETA/degradation warning.
+		// Settings-drift advisor (#639): same pipeline, triggered when a job's own
+		// effective_limits show the safety cap genuinely narrowed it below the saved
+		// setting -- the "degradation" tier's job-specific disclosure (#1028).
 		\BackupRidge\Progress\SettingsDriftAdvisor::register();
+
+		// Performance suggestions (#1028): the "suggestion" tier -- optimization advice
+		// that used to ride the health-advisory pipeline above, now delivered through
+		// its own never-emailed, batched surface instead.
+		\BackupRidge\Progress\PerformanceSuggestions::register();
 
 		\BackupRidge\Migration\MigrationRestoreRunner::register();
 

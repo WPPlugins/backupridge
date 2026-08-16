@@ -550,6 +550,7 @@ defined( 'ABSPATH' ) || exit;
 						<p class="backupridge-form-group__help">
 							<?php esc_html_e( 'Archives larger than this will be split into multiple parts. Minimum: 25 MB.', 'backupridge' ); ?>
 						</p>
+						<?php \BackupRidge\Admin\AdminPage::render_archive_max_size_disclosure(); ?>
 					</div>
 
 					<div class="backupridge-form-group">
@@ -805,6 +806,15 @@ defined( 'ABSPATH' ) || exit;
 							<div id="backupridge-host-detection-explanation" class="backupridge-host-detection-explanation"></div>
 							<div id="backupridge-host-detection-output"></div>
 						</div>
+					</div>
+					<div class="backupridge-form-group">
+						<label class="backupridge-form-group__label">
+							<?php esc_html_e( 'Host profile:', 'backupridge' ); ?>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'What BackupRidge has learned about this host from real backup runs, and how much evidence backs each measurement.', 'backupridge' ); ?>
+						</p>
+						<?php \BackupRidge\Admin\AdminPage::render_host_profile_panel(); ?>
 					</div>
 					<div class="backupridge-form-group">
 						<label for="backupridge-performance-preset" class="backupridge-form-group__label">

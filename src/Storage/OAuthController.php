@@ -393,7 +393,7 @@ class OAuthController {
 				}
 				return 'https://www.dropbox.com/oauth2/authorize?' . \http_build_query( $params );
 			case 'onedrive':
-				$scope = 'https://graph.microsoft.com/Files.ReadWrite offline_access';
+				$scope = 'https://graph.microsoft.com/Files.ReadWrite.AppFolder offline_access';
 				return \backupridge_get_onedrive_oauth_authorize_url() . '?' . \http_build_query(
 					[
 						'client_id'     => $use_id,

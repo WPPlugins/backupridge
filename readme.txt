@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.37.0
+Stable tag: 1.38.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -287,6 +287,18 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.38.0 =
+**Runtime archive-size caps are now disclosed in Settings, plus reliability fixes for backup-health advisories, failure notifications, and cloud storage.**
+
+* Feature: Settings now discloses when a runtime safety cap has narrowed "Maximum archive size" -- showing the effective size, evidence basis, and measured throughput -- with a new host-profile panel to review or reset the learned measurements.
+* Feature: Optimization suggestions (I/O-constrained baseline drift, throughput-derived archive sizing) now appear in a separate, non-emailed suggestion tier with a snooze/opt-out, instead of arriving as "Backup Health Warning" emails.
+* Fix: Dropbox connection-test failures now show the actual error detail instead of a generic "check your permissions" hint.
+* Fix: The backup-health decay warning no longer repeats itself for every parallel upload worker or every single backup run on a host that's chronically at its performance limits.
+* Fix: Backups killed by the host watchdog or a fatal PHP error (e.g. out of memory) now send the configured failure-notification email and clean up temp files, same as any other failure.
+* Fix: The learned "kill window" that paces backup slices can now recover upward after a sustained run of tolerated, higher-load backups, instead of staying pinned low by a single anomalous episode.
+* Fix: Admin JS/CSS assets are now versioned per license tier, fixing Pro storage-provider modals that could render empty after a Free-to-Pro upgrade due to a cached Free-tier asset.
+* Changed: (Premium) OneDrive OAuth now requests a narrower folder-only scope instead of account-wide access. Existing OneDrive connections need to disconnect and reconnect to re-consent.
+
 = 1.37.0 =
 **Advanced multi-endpoint webhooks (Premium), and reliability fixes for parallel uploads, cloud storage, and update checks.**
 
@@ -299,19 +311,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: Restore-upload directories are now hardened against direct web access on Apache 2.4 hosts.
 * Fix: The migration key is now burned after a completed restore, and live secrets are excluded from database dumps taken during migration.
 
-= 1.36.2 =
-**Bug fix: plugin update check.**
-
-* Fix: (Premium) The Pro update check could store WordPress's plugin-update data in an unexpected format once a newer BackupRidge version was available, which caused site errors and hid other plugins' pending updates. The update data now keeps the structure WordPress expects, and any affected data is repaired automatically on the next update check.
-
-= 1.36.1 =
-**Bug fixes: Quick Connect cloud storage, incremental backup verification, and settings UI.**
-
-* Fix: Quick Connect (Google Drive, Dropbox, OneDrive) no longer fails to connect on Pro installs that haven't set a custom OAuth relay URL -- affected every shipped Pro build.
-* Feature: Restoring from a local backup now catches a corrupted archive part that passes size checks but no longer matches the backup's file-identity manifest.
-* Fix: (Premium) Backup verification now catches an incremental/differential backup whose baseline archive has degraded since it was created, instead of only reporting "verified" on the differential's own parts.
-* Fix: (Premium) Incremental backups now force-rebaseline every enabled component together when any one of them is due, preventing a stale baseline pointer that could cause a later restore to silently skip data.
-* Fix: Settings screens now show upgrade-to-Business/Agency messaging instead of a misleading "license inactive" warning when a valid Personal-tier license opens a higher-tier-only feature.
-* Fix: The Cancel button on the settings Reset-to-Defaults confirmation modal now closes the dialog without resetting form values.
-
-For the complete version history (including 1.36.0 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.36.2 and earlier), see the plugin's SVN changelog.

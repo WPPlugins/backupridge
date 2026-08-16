@@ -649,6 +649,24 @@ function backupridge_get_upgrade_url( string $surface, ?string $plan = null ): s
 }
 
 /**
+ * Get the tier-aware cache-busting version string for plugin assets.
+ *
+ * sharing the same plugin slug and file paths, so a bare-version ver lets a
+ * assets indefinitely (#1015). Baking the tier into the ver query arg makes
+ * the two builds cache-distinct; within one tier, same version ⇒ same bytes.
+ *
+ * Use this for every plugin asset enqueue instead of BACKUPRIDGE_VERSION.
+ *
+ * @since 1.37.1
+ *
+ * @return string Version string with tier suffix, e.g. '1.37.1-pro'.
+ */
+function backupridge_asset_version(): string {
+	$build = 'free';
+	return BACKUPRIDGE_VERSION . '-' . $build;
+}
+
+/**
  * Whether any non-local storage destination is configured.
  *
  * Used to gate the offsite-protection dashboard card (#311): the card's copy

@@ -160,6 +160,19 @@ class BackupEngine {
 	private $mailer;
 
 	/**
+	 * Transient key prefix (suffixed with the job ID) guarding against a failure
+	 * notification being sent twice for the same job: the engine's own catch block
+	 * calls {@see self::send_failure_notification()} directly, and
+	 * {@see \BackupRidge\Core\FailureNotifier} calls it again from the
+	 * `backupridge_backup_status_changed` listener that fires synchronously inside
+	 * the same `transition_status()` call (#1025).
+	 *
+	 * @since 1.37.1
+	 * @var string
+	 */
+	public const FAILURE_NOTIFIED_TRANSIENT_PREFIX = 'backupridge_failure_notified_';
+
+	/**
 	 * Constructor
 	 *
 	 * @since 1.0.0
@@ -221,7 +234,7 @@ class BackupEngine {
 	 *
 	 * @return string Backup directory path.
 	 */
-	private function get_backup_dir(): string {
+	private static function get_backup_dir(): string {
 		if ( \function_exists( 'backupridge_get_default_local_backup_path' ) ) {
 			$path = \backupridge_get_default_local_backup_path();
 			if ( '' !== $path ) {
@@ -249,14 +262,14 @@ class BackupEngine {
 	 * @param array<string, mixed> $job Job data array.
 	 * @return string Temp directory path.
 	 */
-	private function get_temp_dir( array $job ): string {
+	private static function get_temp_dir( array $job ): string {
 		if ( ! empty( $job['temp_dir'] ) ) {
 			return (string) $job['temp_dir'];
 		}
-		$base_name = $this->get_backup_name( $job );
+		$base_name = self::get_backup_name( $job );
 		$suffix    = \preg_replace( '/[^a-z0-9]/i', '', \substr( (string) $job['id'], -6 ) );
 		$dir_name  = $base_name . '_' . $suffix;
-		return $this->get_backup_dir() . '/tmp/' . $dir_name;
+		return self::get_backup_dir() . '/tmp/' . $dir_name;
 	}
 
 	/**
@@ -267,7 +280,7 @@ class BackupEngine {
 	 * @return string Path to wp-content/backupridge/backups (or configured base + /backups).
 	 */
 	private function get_backups_dir(): string {
-		return \function_exists( 'backupridge_get_backups_dir' ) ? \backupridge_get_backups_dir() : ( $this->get_backup_dir() . '/backups' );
+		return \function_exists( 'backupridge_get_backups_dir' ) ? \backupridge_get_backups_dir() : ( self::get_backup_dir() . '/backups' );
 	}
 
 	/**
@@ -278,7 +291,7 @@ class BackupEngine {
 	 * @param array<string, mixed> $job Job data.
 	 * @return string Backup name stem or job id.
 	 */
-	private function get_backup_name( array $job ): string {
+	private static function get_backup_name( array $job ): string {
 		return ! empty( $job['backup_name'] ) ? (string) $job['backup_name'] : (string) $job['id'];
 	}
 
@@ -307,7 +320,7 @@ class BackupEngine {
 		\do_action( 'backupridge_sweep_orphaned_temp_dirs' );
 
 		// Create temp directory.
-		$temp_dir = $this->get_temp_dir( $job );
+		$temp_dir = self::get_temp_dir( $job );
 		if ( ! is_dir( $temp_dir ) ) {
 			if ( function_exists( 'wp_mkdir_p' ) ) {
 				$created = wp_mkdir_p( $temp_dir );
@@ -346,7 +359,7 @@ class BackupEngine {
 		// Completed archives are moved to backupridge/backups in phase_archive.
 		// ZIP is the only archive format the plugin produces (#729).
 		$settings     = $job['settings_snapshot'] ?? \get_option( 'backupridge_settings', [] );
-		$base_name    = $this->get_backup_name( $job );
+		$base_name    = self::get_backup_name( $job );
 		$archive_path = $temp_dir . '/' . $base_name . '.zip';
 		$max_size_mb  = (int) ( $settings['archive_max_size_mb'] ?? 100 );
 
@@ -857,7 +870,7 @@ class BackupEngine {
 					'archive_count'             => count( $job['archives'] ?? [] ),
 					'archive_total_bytes'       => (int) ( $job['archive_total_bytes'] ?? 0 ),
 				],
-				$this->describe_upload_failures( $job ),
+				self::describe_upload_failures( $job ),
 				$this->count_upload_destinations( $job )
 			);
 
@@ -947,14 +960,14 @@ class BackupEngine {
 			\BackupRidge\Core\Scheduler::clear_all_resume_events( $job_id );
 			$job_after = $this->task_manager->get_job( $job_id );
 			if ( is_array( $job_after ) && ! empty( $job_after ) ) {
-				$this->send_failure_notification( $job_after );
+				self::send_failure_notification( $job_after, $this->mailer );
 				// A failed job has no further use for its partially-built archive/DB dump —
 				// there is no resumption to preserve it for. Without this, the tmp dir is only
 				// ever swept by the 30-day purge_old_failed_jobs() cron, so a repeatedly
 				// failing site silently accumulates multi-hundred-MB debris under
 				// wp-content/uploads/backupridge/tmp/ until then (#534).
 				try {
-					$this->cleanup_temp_files( $job_after );
+					self::cleanup_temp_files( $job_after, $this->status );
 				} catch ( \Throwable $cleanup_error ) {
 					\do_action( 'backupridge_temp_cleanup_error', $cleanup_error->getMessage() );
 				}
@@ -1148,7 +1161,7 @@ class BackupEngine {
 		// on disk for up to a month (#605).
 		$job_for_cleanup = \is_array( $current ) && ! empty( $current ) ? $current : $job;
 		try {
-			$this->cleanup_temp_files( $job_for_cleanup );
+			self::cleanup_temp_files( $job_for_cleanup, $this->status );
 		} catch ( \Throwable $cleanup_error ) {
 			\do_action( 'backupridge_temp_cleanup_error', $cleanup_error->getMessage() );
 		}
@@ -1168,8 +1181,8 @@ class BackupEngine {
 			return; // Shouldn't reach here (phase skipping), but defensive.
 		}
 
-		$temp_dir    = $this->get_temp_dir( $job );
-		$base_name   = $this->get_backup_name( $job );
+		$temp_dir    = self::get_temp_dir( $job );
+		$base_name   = self::get_backup_name( $job );
 		$output_file = $temp_dir . '/' . $base_name . '_database.sql';
 
 		// The export itself has no partial-progress checkpoint, so a request that
@@ -1259,7 +1272,7 @@ class BackupEngine {
 				\backupridge_harden_directory( $backups_dir, true );
 			}
 
-			$stem       = ! empty( $job['backup_name_stem'] ) ? (string) $job['backup_name_stem'] : $this->get_backup_name( $job );
+			$stem       = ! empty( $job['backup_name_stem'] ) ? (string) $job['backup_name_stem'] : self::get_backup_name( $job );
 			$template   = new FilenameTemplate();
 			$part_count = count( $archives );
 			$moved      = [];
@@ -1455,7 +1468,7 @@ class BackupEngine {
 	 * @param array<string, mixed> $job Job data.
 	 * @return array<string, string> Failure messages keyed by destination label.
 	 */
-	private function describe_upload_failures( array $job ): array {
+	private static function describe_upload_failures( array $job ): array {
 		$failures = \is_array( $job['upload_failures'] ?? null ) ? $job['upload_failures'] : [];
 		if ( empty( $failures ) ) {
 			return [];
@@ -1838,7 +1851,7 @@ class BackupEngine {
 
 		// Clean up temp files — archives have been copied to backups/ by phase_archive.
 		$this->status->log( $job['id'], 'info', 'Finalize phase: Cleaning up temporary files' );
-		$this->cleanup_temp_files( $job );
+		self::cleanup_temp_files( $job, $this->status );
 
 		// Honour the "Delete local after upload" setting (#627). This runs here, not at the end
 		// of phase_upload, because the manifest checksums and the backupridge_backup_finalized
@@ -1910,8 +1923,8 @@ class BackupEngine {
 	private function create_manifest( array $job ): array {
 		$db_file = '';
 		if ( ! empty( $job['backup_components']['database'] ) ) {
-			$base_name = $this->get_backup_name( $job );
-			$db_file   = $this->get_temp_dir( $job ) . '/' . $base_name . '_database.sql';
+			$base_name = self::get_backup_name( $job );
+			$db_file   = self::get_temp_dir( $job ) . '/' . $base_name . '_database.sql';
 		}
 
 		$checksums = $this->calculate_checksums( $job );
@@ -2094,7 +2107,7 @@ class BackupEngine {
 					__( '[%s] Backup Complete', 'backupridge' ),
 					function_exists( 'get_bloginfo' ) ? get_bloginfo( 'name' ) : ''
 				);
-			$body = $this->format_notification_body( $job, $has_warnings ? 'complete_with_warnings' : 'success' );
+			$body = self::format_notification_body( $job, $has_warnings ? 'complete_with_warnings' : 'success' );
 			if ( null !== $this->mailer ) {
 				( $this->mailer )( $email, $subject, $body );
 			} else {
@@ -2112,12 +2125,29 @@ class BackupEngine {
 	/**
 	 * Send failure notification (email and/or webhook per settings).
 	 *
+	 * Public and static so {@see \BackupRidge\Core\FailureNotifier} can invoke the exact
+	 * same logic for failures declared outside this engine's own process (watchdog
+	 * retry-exhaustion, ShutdownHandler OOM/fatal) via the `backupridge_backup_status_changed`
+	 * hook, instead of every failure path re-deriving its own notification behavior (#1025).
+	 * Guarded per job so the engine's own catch block (which calls this directly, in
+	 * addition to the listener firing from the same `transition_status()` call) cannot
+	 * send the same failure notification twice.
+	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<string, mixed> $job Job data (with settings_snapshot).
+	 * @param array<string, mixed> $job    Job data (with settings_snapshot).
+	 * @param callable|null        $mailer Optional mailer override for testing: (string $to, string $subject, string $body): void.
 	 * @return void
 	 */
-	private function send_failure_notification( array $job ): void {
+	public static function send_failure_notification( array $job, ?callable $mailer = null ): void {
+		$job_id = (string) ( $job['id'] ?? '' );
+		if ( '' !== $job_id ) {
+			if ( false !== \get_transient( self::FAILURE_NOTIFIED_TRANSIENT_PREFIX . $job_id ) ) {
+				return;
+			}
+			\set_transient( self::FAILURE_NOTIFIED_TRANSIENT_PREFIX . $job_id, '1', 10 * \MINUTE_IN_SECONDS );
+		}
+
 		$settings = $job['settings_snapshot'] ?? [];
 		if ( ! empty( $settings['email_on_failure'] ) ) {
 			$email   = ! empty( $settings['notification_email'] ) ? $settings['notification_email'] : get_option( 'admin_email' );
@@ -2126,9 +2156,9 @@ class BackupEngine {
 				__( '[%s] Backup Failed', 'backupridge' ),
 				function_exists( 'get_bloginfo' ) ? get_bloginfo( 'name' ) : ''
 			);
-			$body = $this->format_notification_body( $job, 'failed' );
-			if ( null !== $this->mailer ) {
-				( $this->mailer )( $email, $subject, $body );
+			$body = self::format_notification_body( $job, 'failed' );
+			if ( null !== $mailer ) {
+				$mailer( $email, $subject, $body );
 			} elseif ( function_exists( 'wp_mail' ) ) {
 				wp_mail( $email, $subject, $body );
 			}
@@ -2182,7 +2212,7 @@ class BackupEngine {
 	 * @param string               $status 'success' or 'failed'.
 	 * @return string Email body.
 	 */
-	private function format_notification_body( array $job, string $status ): string {
+	private static function format_notification_body( array $job, string $status ): string {
 		$duration = ( $job['updated_at'] ?? time() ) - ( $job['created_at'] ?? time() );
 		$size     = 0;
 		foreach ( $job['archives'] ?? [] as $path ) {
@@ -2200,7 +2230,7 @@ class BackupEngine {
 
 		// Labelled rather than raw provider ids (#597) so the recipient can tell which
 		// destination missed out without cross-referencing Settings.
-		$upload_failures = $this->describe_upload_failures( $job );
+		$upload_failures = self::describe_upload_failures( $job );
 		if ( ! empty( $upload_failures ) ) {
 			$body .= "\n" . __( 'Upload Failures:', 'backupridge' ) . "\n";
 			foreach ( $upload_failures as $destination => $message ) {
@@ -2219,18 +2249,29 @@ class BackupEngine {
 	 * action with the path and the byte count left behind, so leftover GB can be attributed
 	 * to a cause instead of being discovered by hand months later (#605).
 	 *
+	 * Public and static so {@see \BackupRidge\Core\FailureNotifier} can run the exact same
+	 * cleanup for failures declared outside this engine's own process (watchdog
+	 * retry-exhaustion, ShutdownHandler OOM/fatal), which previously left the temp dir
+	 * behind for the 30-day purge to eventually sweep (#1025). Safe to call more than
+	 * once for the same job: once the temp dir is gone, later calls are a no-op.
+	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<string, mixed> $job Job data.
+	 * @param array<string, mixed> $job    Job data.
+	 * @param StatusManager|null   $status Optional status manager to log an incomplete-cleanup
+	 *                                     warning against the job. When null (no status manager
+	 *                                     available, e.g. from the watchdog/shutdown paths), the
+	 *                                     `backupridge_debug_log()` call and the
+	 *                                     `backupridge_temp_cleanup_incomplete` action still fire.
 	 * @return void
 	 */
-	private function cleanup_temp_files( array $job ): void {
-		$temp_dir = $this->get_temp_dir( $job );
+	public static function cleanup_temp_files( array $job, ?StatusManager $status = null ): void {
+		$temp_dir = self::get_temp_dir( $job );
 		if ( ! is_dir( $temp_dir ) ) {
 			return;
 		}
 
-		$residue = $this->recursive_delete( $temp_dir );
+		$residue = self::recursive_delete( $temp_dir );
 		if ( $residue['failed'] < 1 ) {
 			return;
 		}
@@ -2245,8 +2286,8 @@ class BackupEngine {
 		);
 
 		$job_id = (string) ( $job['id'] ?? '' );
-		if ( '' !== $job_id ) {
-			$this->status->log( $job_id, 'warning', $message );
+		if ( '' !== $job_id && null !== $status ) {
+			$status->log( $job_id, 'warning', $message );
 		}
 		if ( \function_exists( 'backupridge_debug_log' ) ) {
 			\backupridge_debug_log( $message );
@@ -2263,7 +2304,7 @@ class BackupEngine {
 	 * @param string $dir Directory path.
 	 * @return array{failed: int, bytes: int} Count of entries left behind and their total size in bytes.
 	 */
-	private function recursive_delete( string $dir ): array {
+	private static function recursive_delete( string $dir ): array {
 		$residue = [
 			'failed' => 0,
 			'bytes'  => 0,
@@ -2283,7 +2324,7 @@ class BackupEngine {
 		foreach ( $files as $file ) {
 			$file = rtrim( $file, '/' );
 			if ( is_dir( $file ) ) {
-				$child              = $this->recursive_delete( $file );
+				$child              = self::recursive_delete( $file );
 				$residue['failed'] += $child['failed'];
 				$residue['bytes']  += $child['bytes'];
 				continue;

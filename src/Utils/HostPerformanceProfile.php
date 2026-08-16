@@ -8,10 +8,14 @@
  *
  * The execution-window half is two metrics, not one, and the distinction is the
  * point (#726): the *kill window* is an upper bound fed only by observed kills and
- * can only move down, while the *tolerated window* is a lower bound fed only by
- * slices that ran near their full budget and handed off, and can only move up.
- * Recording an observation against the wrong one is the bug #726 fixed, so each has
- * a single producer method that enforces its direction.
+ * a single kill can only move it down, while the *tolerated window* is a lower
+ * bound fed only by slices that ran near their full budget and handed off, and can
+ * only move up. Recording an observation against the wrong one is the bug #726
+ * fixed, so each has a single producer method that enforces its direction. The kill
+ * window's only path back up is counter-evidence recovery (#1008): a *sustained
+ * streak* of tolerated samples materially above it, bounded and blended the same
+ * slow way as everything else here -- never a single observation, which stays the
+ * tolerated window's exclusive province.
  *
  * Same architectural pattern as ArchiveOperationEstimator: WordPress options,
  * EMA-blended (60% existing / 40% new sample), autoload disabled. Unlike that
@@ -174,6 +178,30 @@ class HostPerformanceProfile {
 	private const EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY = 'backupridge_host_effective_archive_max_size_mb_updated';
 
 	/**
+	 * Option key for which ArchiveOperationEstimator::CLOSE_FIT_BASIS_* evidence
+	 * source produced the most recent effective_archive_max_size_mb narrowing
+	 * (#1027): the job-log disclosure (#989) already names this mechanism at the
+	 * time it happens; this persists it alongside the value so a later render
+	 * (the Settings-page disclosure) can name it too without re-deriving a guess
+	 * from the current (possibly since-changed) slice budget.
+	 *
+	 * @var string
+	 */
+	private const EFFECTIVE_ARCHIVE_MAX_SIZE_MB_BASIS_OPTION_KEY = 'backupridge_host_effective_archive_max_size_mb_basis';
+
+	/**
+	 * Option key prefix for a metric's observation count (#1027/#1008 item 3):
+	 * how many samples have ever been blended into it, so a display can
+	 * distinguish a ceiling learned from one anomalous night from one backed by
+	 * hundreds of clean runs. Suffixed with the metric's own value option key.
+	 * Counts only ever go up -- even the kill window's down-only ratchet and the
+	 * tolerated window's up-only floor both still represent one more observation.
+	 *
+	 * @var string
+	 */
+	private const SAMPLE_COUNT_OPTION_KEY_SUFFIX = '_sample_count';
+
+	/**
 	 * Weight given to the existing (previously blended) value when a new sample
 	 * arrives. Matches ArchiveOperationEstimator::record_duration() so a single
 	 * outlier run does not destabilize the estimate.
@@ -246,6 +274,34 @@ class HostPerformanceProfile {
 	private const MAX_TOLERATED_WINDOW_SECONDS = 900.0;
 
 	/**
+	 * Option key for the counter-evidence recovery streak: the number of consecutive
+	 * tolerated-window samples recorded materially above the current kill window,
+	 * uninterrupted by a kill observation (#1008).
+	 *
+	 * @var string
+	 */
+	private const KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY = 'backupridge_host_kill_window_recovery_streak';
+
+	/**
+	 * How far above the stored kill window a tolerated sample must be to count as
+	 * counter-evidence rather than noise (#1008). A slice that merely ties the
+	 * pinned window says nothing new; one that clears it by a wide, repeated margin
+	 * is the signal a genuinely stricter-than-learned host is not what is happening.
+	 *
+	 * @var float
+	 */
+	private const RECOVERY_MARGIN_MULTIPLIER = 1.5;
+
+	/**
+	 * Consecutive materially-above-window tolerated samples required before the kill
+	 * window is allowed to recover a step (#1008). Mirrors "sustained" in the issue:
+	 * one lucky slice must not erase a real ceiling, only a run of them.
+	 *
+	 * @var int
+	 */
+	private const RECOVERY_STREAK_THRESHOLD = 5;
+
+	/**
 	 * Record a slice the host was observed to *tolerate*: it ran for most of its
 	 * budget and still reached a voluntary hand-off (#726).
 	 *
@@ -264,6 +320,10 @@ class HostPerformanceProfile {
 	 * announces itself through the ceiling producers, which outrank this everywhere it
 	 * is consumed.
 	 *
+	 * Every sample here also feeds maybe_recover_kill_window() (#1008): a sustained
+	 * streak of samples materially above the *kill* window -- not merely above this
+	 * floor -- is the one path that lets a pinned kill window recover.
+	 *
 	 * @since 1.34.0
 	 *
 	 * @param float $seconds Seconds the tolerated slice ran for before handing off.
@@ -276,9 +336,56 @@ class HostPerformanceProfile {
 		$existing = self::read( self::TOLERATED_WINDOW_OPTION_KEY );
 		if ( null !== $existing && $seconds <= $existing ) {
 			\update_option( self::TOLERATED_WINDOW_UPDATED_OPTION_KEY, \time(), false );
+			self::increment_sample_count( self::TOLERATED_WINDOW_OPTION_KEY );
+		} else {
+			self::blend( self::TOLERATED_WINDOW_OPTION_KEY, self::TOLERATED_WINDOW_UPDATED_OPTION_KEY, $seconds );
+		}
+
+		self::maybe_recover_kill_window( $seconds );
+	}
+
+	/**
+	 * Counter-evidence recovery for a kill window pinned below what the host
+	 * currently tolerates (#1008).
+	 *
+	 * The ceiling producer, record_kill_window_ceiling_sample(), only ever moves the
+	 * window down, by design -- a single kill is unambiguous proof of a ceiling. Left
+	 * alone that is a one-way ratchet: a short anomalous episode (a self-induced
+	 * overload night, a since-fixed fabricated sample) can pin the window well below
+	 * what the host actually allows, with no organic way back up short of 45 days
+	 * with zero kills. Every voluntary hand-off recorded afterwards -- however far
+	 * above the pinned window -- previously had no path to say anything about it.
+	 *
+	 * Mirrors the down producer's caution rather than its mechanism: a single lucky
+	 * slice must not erase a real ceiling, so only a *sustained* streak of hand-offs
+	 * *materially* above the current window (RECOVERY_MARGIN_MULTIPLIER) counts, and
+	 * any valid kill observation resets the streak -- even one that does not itself
+	 * lower the stored ceiling, since it is still proof the host does kill. Once the
+	 * streak reaches RECOVERY_STREAK_THRESHOLD the window is blended (not replaced)
+	 * toward the tolerated sample via the same 60/40 weighting as every other metric
+	 * here, and the streak resets so the next recovery step needs its own run.
+	 *
+	 * @since 1.37.1
+	 *
+	 * @param float $seconds Seconds the tolerated slice ran for before handing off.
+	 * @return void
+	 */
+	private static function maybe_recover_kill_window( float $seconds ): void {
+		$existing = self::read( self::KILL_WINDOW_OPTION_KEY );
+		if ( null === $existing || $seconds < $existing * self::RECOVERY_MARGIN_MULTIPLIER ) {
+			\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
 			return;
 		}
-		self::blend( self::TOLERATED_WINDOW_OPTION_KEY, self::TOLERATED_WINDOW_UPDATED_OPTION_KEY, $seconds );
+
+		$streak = (int) \get_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0 ) + 1;
+
+		if ( $streak < self::RECOVERY_STREAK_THRESHOLD ) {
+			\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, $streak, false );
+			return;
+		}
+
+		\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
+		self::blend( self::KILL_WINDOW_OPTION_KEY, self::KILL_WINDOW_UPDATED_OPTION_KEY, min( $seconds, self::MAX_KILL_WINDOW_CEILING_SECONDS ) );
 	}
 
 	/**
@@ -293,7 +400,7 @@ class HostPerformanceProfile {
 	 * value down. An observation at or above what is already stored is dropped rather
 	 * than blended, which is what keeps it a ceiling. Recovering a window that is pinned
 	 * too low is the other half of the split and belongs to
-	 * record_tolerated_window_sample() (#726).
+	 * record_tolerated_window_sample() -> maybe_recover_kill_window() (#726, #1008).
 	 *
 	 * Blended rather than assigned, so one unlucky slice cannot slam the window down
 	 * in a single step; repeated kills converge on the observed bound. Observations
@@ -308,7 +415,14 @@ class HostPerformanceProfile {
 		if ( $seconds <= 0.0 || $seconds > self::MAX_KILL_WINDOW_CEILING_SECONDS ) {
 			return;
 		}
-		$seconds  = max( self::MIN_KILL_WINDOW_CEILING_SECONDS, $seconds );
+		$seconds = max( self::MIN_KILL_WINDOW_CEILING_SECONDS, $seconds );
+
+		// Any valid kill observation breaks a counter-evidence recovery streak in
+		// progress (#1008), whether or not it lowers the stored ceiling further: it is
+		// still proof the host kills, which is exactly what recovery must stay
+		// cautious about.
+		\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
+
 		$existing = self::read( self::KILL_WINDOW_OPTION_KEY );
 		if ( null !== $existing && $seconds >= $existing ) {
 			// Carries no new upper bound. Deliberately does not refresh the freshness
@@ -408,15 +522,25 @@ class HostPerformanceProfile {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param int $mb Effective archive_max_size_mb in MB.
+	 * @param int    $mb    Effective archive_max_size_mb in MB.
+	 * @param string $basis Optional. Which ArchiveOperationEstimator::CLOSE_FIT_BASIS_*
+	 *                      evidence source produced this narrowing (#1027), so a later
+	 *                      display can name the mechanism without re-deriving it.
+	 *                      Empty string leaves the previously recorded basis (if any)
+	 *                      untouched -- callers that never learned a basis do not
+	 *                      overwrite one an earlier call already established.
 	 * @return void
 	 */
-	public static function record_effective_archive_max_size_mb( int $mb ): void {
+	public static function record_effective_archive_max_size_mb( int $mb, string $basis = '' ): void {
 		if ( $mb <= 0 ) {
 			return;
 		}
 		\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY, $mb, false );
 		\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY, \time(), false );
+		if ( '' !== $basis ) {
+			\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_BASIS_OPTION_KEY, $basis, false );
+		}
+		self::increment_sample_count( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY );
 	}
 
 	/**
@@ -525,6 +649,87 @@ class HostPerformanceProfile {
 	}
 
 	/**
+	 * Get how many kill observations have ever been blended into the learned
+	 * kill window (#1027/#1008 item 3).
+	 *
+	 * @since 1.37.2
+	 * @return int Observation count (0 if never recorded).
+	 */
+	public static function get_kill_window_sample_count(): int {
+		return self::sample_count( self::KILL_WINDOW_OPTION_KEY );
+	}
+
+	/**
+	 * Get how many tolerated-slice observations have ever been recorded for the
+	 * learned tolerated window (#1027/#1008 item 3).
+	 *
+	 * @since 1.37.2
+	 * @return int Observation count (0 if never recorded).
+	 */
+	public static function get_tolerated_window_sample_count(): int {
+		return self::sample_count( self::TOLERATED_WINDOW_OPTION_KEY );
+	}
+
+	/**
+	 * Get how many close-throughput observations have ever been blended into
+	 * the learned seconds-per-MB rate (#1027/#1008 item 3).
+	 *
+	 * @since 1.37.2
+	 * @return int Observation count (0 if never recorded).
+	 */
+	public static function get_close_seconds_per_mb_sample_count(): int {
+		return self::sample_count( self::CLOSE_SECONDS_PER_MB_OPTION_KEY );
+	}
+
+	/**
+	 * Get how many voluntary-hand-off/kill observations have ever been recorded
+	 * for the learned slice survival rate (#1027, host-profile panel).
+	 *
+	 * @since 1.37.2
+	 * @return int Observation count (0 if never recorded).
+	 */
+	public static function get_slice_survival_rate_sample_count(): int {
+		return self::sample_count( self::SURVIVAL_RATE_OPTION_KEY );
+	}
+
+	/**
+	 * Get how many files-per-minute observations have ever been blended into
+	 * the learned archiving rate (#1027, host-profile panel).
+	 *
+	 * @since 1.37.2
+	 * @return int Observation count (0 if never recorded).
+	 */
+	public static function get_files_per_minute_sample_count(): int {
+		return self::sample_count( self::FILES_PER_MINUTE_OPTION_KEY );
+	}
+
+	/**
+	 * Get how many times a job's own effective_limits has narrowed
+	 * archive_max_size_mb below the saved setting (#1027, host-profile panel).
+	 *
+	 * @since 1.37.2
+	 * @return int Observation count (0 if never recorded).
+	 */
+	public static function get_effective_archive_max_size_mb_sample_count(): int {
+		return self::sample_count( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY );
+	}
+
+	/**
+	 * Get which ArchiveOperationEstimator::CLOSE_FIT_BASIS_* evidence source
+	 * produced the freshest effective_archive_max_size_mb narrowing (#1027).
+	 *
+	 * @since 1.37.2
+	 * @return string|null Basis constant, or null when absent/stale/never recorded.
+	 */
+	public static function get_fresh_effective_archive_max_size_mb_basis(): ?string {
+		if ( ! self::is_fresh( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY ) ) {
+			return null;
+		}
+		$value = \get_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_BASIS_OPTION_KEY, null );
+		return \is_string( $value ) && '' !== $value ? $value : null;
+	}
+
+	/**
 	 * Get the last observed loopback probe status, regardless of staleness.
 	 *
 	 * @since 1.33.0
@@ -562,26 +767,75 @@ class HostPerformanceProfile {
 			'kill_window_seconds'                   => self::get_kill_window_seconds(),
 			'kill_window_fresh'                     => self::is_fresh( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
 			'kill_window_updated'                    => self::updated_at_iso( self::KILL_WINDOW_UPDATED_OPTION_KEY ),
+			'kill_window_sample_count'               => self::get_kill_window_sample_count(),
 			'tolerated_window_seconds'               => self::get_tolerated_window_seconds(),
 			'tolerated_window_fresh'                 => self::is_fresh( self::TOLERATED_WINDOW_UPDATED_OPTION_KEY ),
 			'tolerated_window_updated'               => self::updated_at_iso( self::TOLERATED_WINDOW_UPDATED_OPTION_KEY ),
+			'tolerated_window_sample_count'          => self::get_tolerated_window_sample_count(),
 			'slice_survival_rate'                    => self::get_slice_survival_rate(),
 			'slice_survival_rate_updated'            => self::updated_at_iso( self::SURVIVAL_RATE_UPDATED_OPTION_KEY ),
+			'slice_survival_rate_sample_count'        => self::get_slice_survival_rate_sample_count(),
 			'files_per_minute'                       => self::get_files_per_minute(),
 			'files_per_minute_updated'               => self::updated_at_iso( self::FILES_PER_MINUTE_UPDATED_OPTION_KEY ),
+			'files_per_minute_sample_count'          => self::get_files_per_minute_sample_count(),
 			'close_seconds_per_mb'                   => self::get_close_seconds_per_mb(),
 			'close_seconds_per_mb_updated'           => self::updated_at_iso( self::CLOSE_SECONDS_PER_MB_UPDATED_OPTION_KEY ),
+			'close_seconds_per_mb_sample_count'      => self::get_close_seconds_per_mb_sample_count(),
 			'loopback_status'                        => self::get_loopback_status(),
 			'loopback_known_good'                    => self::is_loopback_known_good(),
 			'loopback_status_updated'                => self::updated_at_iso( self::LOOPBACK_STATUS_UPDATED_OPTION_KEY ),
 			'effective_archive_max_size_mb'          => self::get_fresh_effective_archive_max_size_mb(),
 			'effective_archive_max_size_mb_updated'  => self::updated_at_iso( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY ),
+			'effective_archive_max_size_mb_sample_count' => self::get_effective_archive_max_size_mb_sample_count(),
+			'effective_archive_max_size_mb_basis'    => self::get_fresh_effective_archive_max_size_mb_basis(),
 		];
 	}
 
 	/**
-	 * Blend a new sample into a learned metric via a 60/40 weighted average and
-	 * stamp the last-updated timestamp.
+	 * Clear every learned host-profile option so the next runs re-learn from
+	 * scratch (#1027): the recovery affordance for an operator who knows the
+	 * profile was polluted by an anomalous episode (e.g. #1008's field case)
+	 * and does not want to wait out the 45-day staleness horizon.
+	 *
+	 * Deliberately clears everything rather than offering per-metric resets:
+	 * the metrics are cross-derived (close_fit_tolerance_seconds() reads both
+	 * window bounds together, suggest_settings() reads several at once), so a
+	 * partial reset would leave the profile in a combination no probe would
+	 * ever produce on its own.
+	 *
+	 * @since 1.37.2
+	 * @return void
+	 */
+	public static function reset_profile(): void {
+		$option_keys = [
+			self::KILL_WINDOW_OPTION_KEY,
+			self::KILL_WINDOW_UPDATED_OPTION_KEY,
+			self::TOLERATED_WINDOW_OPTION_KEY,
+			self::TOLERATED_WINDOW_UPDATED_OPTION_KEY,
+			self::LAST_KILL_KEY_OPTION_KEY,
+			self::SURVIVAL_RATE_OPTION_KEY,
+			self::SURVIVAL_RATE_UPDATED_OPTION_KEY,
+			self::FILES_PER_MINUTE_OPTION_KEY,
+			self::FILES_PER_MINUTE_UPDATED_OPTION_KEY,
+			self::CLOSE_SECONDS_PER_MB_OPTION_KEY,
+			self::CLOSE_SECONDS_PER_MB_UPDATED_OPTION_KEY,
+			self::LOOPBACK_STATUS_OPTION_KEY,
+			self::LOOPBACK_STATUS_UPDATED_OPTION_KEY,
+			self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY,
+			self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY,
+			self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_BASIS_OPTION_KEY,
+			self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY,
+		];
+		foreach ( $option_keys as $key ) {
+			\delete_option( $key );
+			\delete_option( $key . self::SAMPLE_COUNT_OPTION_KEY_SUFFIX );
+		}
+	}
+
+	/**
+	 * Blend a new sample into a learned metric via a 60/40 weighted average,
+	 * stamp the last-updated timestamp, and increment its observation count
+	 * (#1027/#1008 item 3).
 	 *
 	 * @param string $value_key   Option key holding the blended value.
 	 * @param string $updated_key Option key holding the last-updated timestamp.
@@ -593,6 +847,29 @@ class HostPerformanceProfile {
 		$updated  = ( null !== $existing ) ? ( $existing * self::EXISTING_WEIGHT + $sample * self::NEW_WEIGHT ) : $sample;
 		\update_option( $value_key, $updated, false );
 		\update_option( $updated_key, \time(), false );
+		self::increment_sample_count( $value_key );
+	}
+
+	/**
+	 * Increment the observation count tracked alongside a metric's value option
+	 * key (#1027/#1008 item 3).
+	 *
+	 * @param string $value_key Option key holding the metric's blended value.
+	 * @return void
+	 */
+	private static function increment_sample_count( string $value_key ): void {
+		$count_key = $value_key . self::SAMPLE_COUNT_OPTION_KEY_SUFFIX;
+		\update_option( $count_key, (int) \get_option( $count_key, 0 ) + 1, false );
+	}
+
+	/**
+	 * Read a metric's observation count.
+	 *
+	 * @param string $value_key Option key holding the metric's blended value.
+	 * @return int Number of samples ever blended into this metric.
+	 */
+	private static function sample_count( string $value_key ): int {
+		return (int) \get_option( $value_key . self::SAMPLE_COUNT_OPTION_KEY_SUFFIX, 0 );
 	}
 
 	/**

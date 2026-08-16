@@ -46,6 +46,7 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_save_onboarding_step', [ $this, 'handle_save_onboarding_step' ] );
 		\add_action( 'wp_ajax_backupridge_detect_host', [ $this, 'handle_detect_host' ] );
 		\add_action( 'wp_ajax_backupridge_apply_recommended_settings', [ $this, 'handle_apply_recommended_settings' ] );
+		\add_action( 'wp_ajax_backupridge_reset_host_profile', [ $this, 'handle_reset_host_profile' ] );
 		\add_action( 'wp_ajax_backupridge_loopback_test', [ $this, 'handle_loopback_test' ] );
 		\add_action( 'wp_ajax_nopriv_backupridge_loopback_test', [ $this, 'handle_loopback_test' ] );
 	}
@@ -795,6 +796,30 @@ class SettingsAjaxHandler extends AjaxHandler {
 				],
 				$extras
 			)
+		);
+	}
+
+	/**
+	 * Handle reset_host_profile AJAX request (#1027): the recovery affordance
+	 * for an operator who suspects HostPerformanceProfile was pinned to a
+	 * misleading value by an anomalous episode and does not want to wait out
+	 * the 45-day staleness horizon. Clears every learned measurement so the
+	 * next backups re-learn this host from scratch; never touches saved
+	 * settings themselves.
+	 *
+	 * @since 1.37.2
+	 *
+	 * @return void
+	 */
+	public function handle_reset_host_profile(): void {
+		\backupridge_verify_ajax_request();
+
+		\BackupRidge\Utils\HostPerformanceProfile::reset_profile();
+
+		$this->send_success(
+			[
+				'message' => \__( 'Measured host profile reset. The next backups will re-learn it.', 'backupridge' ),
+			]
 		);
 	}
 

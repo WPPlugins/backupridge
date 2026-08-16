@@ -410,21 +410,21 @@ class FileBackup {
 				);
 			}
 			if ( $max_size_bytes < $max_size_mb * 1024 * 1024 ) {
-				$effective_limits['archive_max_size_mb'] = [
-					'configured' => $max_size_mb,
-					'effective'  => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
-					'bound_by'   => $part_size_bound_by ?? ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
-				];
 				// Name the actual mechanism (#989): the close-fit question is no longer
 				// always judged against this slice's own pacing budget -- it can be
 				// judged against a learned tolerance instead, which is evidence the
 				// operator should see, not just "this slice's time budget" again.
-				$close_fit_basis = ArchiveOperationEstimator::close_fit_tolerance_basis( $this->resumption->get_slice_budget_seconds() );
-				$basis_phrase    = [
-					ArchiveOperationEstimator::CLOSE_FIT_BASIS_KILL_WINDOW      => __( 'a close at the configured size would not fit before this host has been observed to kill a slice', 'backupridge' ),
-					ArchiveOperationEstimator::CLOSE_FIT_BASIS_TOLERATED_WINDOW => __( 'a close at the configured size would not fit within the longest slice this host has been observed to complete', 'backupridge' ),
-					ArchiveOperationEstimator::CLOSE_FIT_BASIS_PACING_SLICE     => __( 'a single close at the configured size would not fit this slice\'s time budget', 'backupridge' ),
-				][ $close_fit_basis ] ?? __( 'a single close at the configured size would not fit this slice\'s time budget', 'backupridge' );
+				// Persisted onto effective_limits too (#1027) so a later render (the
+				// Settings-page disclosure) can name it without re-deriving a guess
+				// from a since-changed slice budget.
+				$close_fit_basis                         = ArchiveOperationEstimator::close_fit_tolerance_basis( $this->resumption->get_slice_budget_seconds() );
+				$effective_limits['archive_max_size_mb'] = [
+					'configured'      => $max_size_mb,
+					'effective'       => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
+					'bound_by'        => $part_size_bound_by ?? ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
+					'close_fit_basis' => $close_fit_basis,
+				];
+				$basis_phrase = ArchiveOperationEstimator::close_fit_basis_phrase( $close_fit_basis );
 				$this->status->log(
 					$job_id,
 					'info',
