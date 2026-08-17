@@ -310,6 +310,30 @@ class StorageManager {
 
 		$destinations = $job['remote_destinations'] ?? [];
 
+		// Cumulative upload-phase byte/part model (#1064): every destination that will
+		// actually attempt an upload re-uploads the full archive set, so the phase total is
+		// the archive set's size times how many destinations can actually contribute bytes.
+		// Pre-scanned here (rather than reduced during the loop below as each skipped
+		// destination is reached) so the total is independent of iteration order --
+		// destinations skipped before any upload is attempted (not found / disabled) are
+		// simply never counted, wherever they fall in the list.
+		$archive_paths       = (array) ( $job['archives'] ?? [] );
+		$archive_total_bytes = $this->total_archive_size( $archive_paths );
+		$archive_part_count  = count( $archive_paths );
+
+		$attemptable_destination_count = 0;
+		foreach ( $destinations as $destination_id ) {
+			$destination_config = $providers[ $destination_id ] ?? null;
+			if ( null === $destination_config && 'local' === $destination_id ) {
+				$destination_config = [ 'enabled' => true ];
+			}
+			if ( null !== $destination_config && ( $destination_config['enabled'] ?? true ) ) {
+				++$attemptable_destination_count;
+			}
+		}
+		$phase_bytes_total = $archive_total_bytes * $attemptable_destination_count;
+		$phase_parts_total = $archive_part_count * $attemptable_destination_count;
+
 		if ( \function_exists( 'backupridge_debug_log' ) ) {
 			\backupridge_debug_log(
 				\sprintf(
@@ -539,9 +563,47 @@ class StorageManager {
 								);
 							}
 
+							// Baseline for the phase-wide byte/part model (#1064): re-derived fresh
+							// from the persisted completed-parts checkpoint on every archive rather
+							// than accumulated in a running counter, so it is correct whether this is
+							// a first attempt, a retry of a failed part, or a fresh resumption
+							// segment -- no separate add/subtract bookkeeping to keep in sync with
+							// those paths.
+							$progress_baseline = $this->committed_upload_progress( $archive_paths, $destinations, $upload_state );
+
+							// Name the part that is *about* to upload, not just the ones that already
+							// landed (#1068): before this, current_item stayed blank for the entire
+							// upload phase -- set_phase('upload') clears it and nothing else in the
+							// upload path ever set it, so a multi-part upload that spent a long time on
+							// one large part showed no in-phase position at all. Index is phase-wide
+							// (cumulative across every destination), matching the Uploaded row.
+							\do_action(
+								'backupridge_upload_archive_started',
+								$provider_id,
+								basename( $archive_path ),
+								$progress_baseline['parts'] + 1,
+								$phase_parts_total,
+								[
+									'provider_label' => $provider->get_display_name(),
+									'provider_type'  => (string) ( $config['type'] ?? '' ),
+								]
+							);
+
 							$archive_started = \microtime( true );
 							try {
-								$this->uploader->upload( $job['id'], $archive_path, $remote, $provider, $abort_check, $provider_id, $state_scope );
+								$this->uploader->upload(
+									$job['id'],
+									$archive_path,
+									$remote,
+									$provider,
+									$abort_check,
+									$provider_id,
+									$state_scope,
+									$progress_baseline['bytes'],
+									$phase_bytes_total,
+									$progress_baseline['parts'],
+									$phase_parts_total
+								);
 							} catch ( ResumptionRequiredException | BackupAbortedException $e ) {
 								// Slice hand-off and abort are control flow, not part failures:
 								// they must unwind so the caller can reschedule or stop.
@@ -1079,6 +1141,14 @@ class StorageManager {
 					(string) ( $config['remote_path'] ?? $remote_path_default ),
 					$remote_path_default
 				),
+				// 'name'/'type' were previously dropped here, so every provider instance built
+				// by this factory silently fell back to get_display_name()'s last resort (the
+				// PHP class name) in admin-facing messages that ask for the destination's label
+				// -- retention job-log lines (#424) and now the upload-phase current_item
+				// (#1068). $config carries the user-set name at the top level, not inside the
+				// nested provider-config that $decrypted comes from.
+				'name'        => (string) ( $config['name'] ?? '' ),
+				'type'        => $type,
 			]
 		);
 
@@ -2876,6 +2946,46 @@ class StorageManager {
 			$total += $this->archive_size( (string) $archive_path );
 		}
 		return $total;
+	}
+
+	/**
+	 * Bytes and parts already committed across every destination for this job, derived
+	 * from each destination's persisted completed-parts checkpoint (#1064).
+	 *
+	 * This is the "already done" baseline the upload phase's cumulative progress model is
+	 * built from. Deriving it fresh from the same completed_* checkpoint entries
+	 * upload_all() already uses to decide what to skip -- rather than accumulating it in a
+	 * separate running counter alongside that logic -- makes it correct by construction
+	 * for a first attempt, a retry of a failed part, and a fresh resumption segment alike,
+	 * with no add/subtract bookkeeping that could drift out of sync with the checkpoint.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, string>   $archive_paths Archive part file paths (same set for every destination).
+	 * @param array<int, string>   $destinations  Destination provider IDs.
+	 * @param array<string, mixed> $upload_state  Current upload_state option contents.
+	 * @return array{bytes: int, parts: int}
+	 */
+	private function committed_upload_progress( array $archive_paths, array $destinations, array $upload_state ): array {
+		$sizes = [];
+		foreach ( $archive_paths as $archive_path ) {
+			$sizes[ $archive_path ] = $this->archive_size( (string) $archive_path );
+		}
+
+		$bytes = 0;
+		$parts = 0;
+		foreach ( $destinations as $provider_id ) {
+			$completed = (array) ( $upload_state[ 'completed_' . $provider_id ] ?? [] );
+			foreach ( $completed as $archive_path ) {
+				$bytes += $sizes[ $archive_path ] ?? 0;
+				++$parts;
+			}
+		}
+
+		return [
+			'bytes' => $bytes,
+			'parts' => $parts,
+		];
 	}
 
 	/**

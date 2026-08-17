@@ -89,7 +89,9 @@ class DatabaseBackup {
 				$this->status->log( $job_id, 'info', 'Using mysqldump for database export' );
 				$result = $this->mysqldump->export( $output_file );
 				if ( $result ) {
-					$this->status->complete_phase( 'db' );
+					// Phase completion is owned exclusively by BackupEngine's phase loop
+					// (#1065) -- calling complete_phase() here as well double-counted 'db'
+					// in completed_phases, inflating the overall-progress weight sum.
 					$this->reset_wpdb_connection_after_export();
 					return $output_file;
 				}
@@ -105,7 +107,7 @@ class DatabaseBackup {
 		}
 
 		$path = $this->php_export->export( $job_id, $output_file, $abort_check );
-		$this->status->complete_phase( 'db' );
+		// Phase completion is owned exclusively by BackupEngine's phase loop (#1065).
 		$this->reset_wpdb_connection_after_export();
 		return $path;
 	}

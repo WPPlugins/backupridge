@@ -1649,6 +1649,28 @@ class BackupEngine {
 			}
 		);
 
+		// Status-panel current-item position (#1068). Fired right before a part starts, so
+		// current_item names where the upload actually is for as long as that part takes --
+		// not just after it lands, which is what backupridge_upload_archive_completed below
+		// is for. Index/total are phase-wide (cumulative across every destination), matching
+		// the Uploaded row driven by update_upload_progress() (#1064).
+		\add_action(
+			'backupridge_upload_archive_started',
+			static function ( string $provider_id, string $archive_name, int $index, int $total, array $meta = [] ) use ( $status ): void {
+				$status->set_current_item(
+					sprintf(
+						/* translators: 1: part number, 2: total parts, 3: destination label */
+						__( 'Part %1$d/%2$d -> %3$s', 'backupridge' ),
+						$index,
+						$total,
+						(string) ( $meta['provider_label'] ?? $provider_id )
+					)
+				);
+			},
+			10,
+			5
+		);
+
 		// Per-part and per-destination progress (#607). Before this, 65 archive parts and
 		// 2.74 GB could go to a destination without a single one being named, so a log
 		// reader could not tell how far a failed upload had got — the exact question #598

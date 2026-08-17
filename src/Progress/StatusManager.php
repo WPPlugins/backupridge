@@ -444,6 +444,24 @@ class StatusManager {
 		if ( isset( $existing['bytes_total'] ) ) {
 			$this->status['bytes_total'] = (int) $existing['bytes_total'];
 		}
+		// Preserve the upload-phase cumulative byte/part model (#1064) the same way. Without
+		// this, a resumption segment starts with upload_bytes_done reset to 0 in memory
+		// until StorageManager's first update_upload_progress() call of the new segment
+		// arrives -- and update_health_metrics() would read that transient 0 against the
+		// *preserved* last_sample_bytes_processed baseline from before the resumption,
+		// recording a false zero-throughput sample and corrupting the rolling ETA (#1066).
+		if ( isset( $existing['upload_bytes_done'] ) ) {
+			$this->status['upload_bytes_done'] = (int) $existing['upload_bytes_done'];
+		}
+		if ( isset( $existing['upload_bytes_total'] ) ) {
+			$this->status['upload_bytes_total'] = (int) $existing['upload_bytes_total'];
+		}
+		if ( isset( $existing['upload_parts_done'] ) ) {
+			$this->status['upload_parts_done'] = (int) $existing['upload_parts_done'];
+		}
+		if ( isset( $existing['upload_parts_total'] ) ) {
+			$this->status['upload_parts_total'] = (int) $existing['upload_parts_total'];
+		}
 		// Preserve start_time so elapsed_time and bytes_per_second reflect total since job start, not just current segment.
 		if ( isset( $existing['start_time'] ) && (int) $existing['start_time'] > 0 ) {
 			$this->status['start_time'] = (int) $existing['start_time'];
@@ -618,7 +636,12 @@ class StatusManager {
 		if ( ! isset( $this->status['completed_phases'] ) ) {
 			$this->status['completed_phases'] = [];
 		}
-		$this->status['completed_phases'][] = $phase;
+		// Idempotent (#1065): BackupEngine's phase loop is the only intended caller, but a
+		// phase handler calling this too (as DatabaseBackup::export() used to for 'db')
+		// must not double-count the phase's weight in calculate_overall_progress().
+		if ( ! \in_array( $phase, $this->status['completed_phases'], true ) ) {
+			$this->status['completed_phases'][] = $phase;
+		}
 		$this->status['phase_progress']     = 100.0;
 		if ( 'files' === $phase ) {
 			$this->preserve_file_phase_session_totals();
@@ -670,6 +693,46 @@ class StatusManager {
 		$this->status['items_processed'] = $processed;
 		$this->status['items_total']     = $total;
 		$this->status['phase_progress']  = $total > 0 ? ( $processed / $total ) * 100 : 0;
+		$this->persist();
+	}
+
+	/**
+	 * Update cumulative upload-phase progress (#1064).
+	 *
+	 * A dedicated sibling of update_phase_progress(), which is scoped to whatever the
+	 * caller passes as processed/total -- ChunkedUploader used to set that to the
+	 * *current archive part's* byte offset/size, so the whole-phase phase_progress
+	 * sawtoothed 0->100 once per part instead of advancing across the phase, and
+	 * items_processed/items_total (the Files row's counters) were stomped with byte
+	 * offsets in the process. Here, $bytes_done/$bytes_total are the caller's cumulative
+	 * view across every part and every destination in the upload phase (StorageManager
+	 * computes the baseline from each destination's persisted completed-parts checkpoint,
+	 * which is idempotent across retries and resumption segments), so phase_progress
+	 * advances monotonically for the phase as a whole. items_processed/items_total are
+	 * left untouched -- the Files/Data row already falls back to session_items_total
+	 * during this phase (#740) and does not need a byte-offset substitute.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param int $bytes_done  Bytes committed so far across every part and destination in the upload phase.
+	 * @param int $bytes_total Total bytes the upload phase will transfer across every part and destination.
+	 * @param int $parts_done  Archive parts fully committed so far across every destination.
+	 * @param int $parts_total Total archive parts the upload phase will transfer across every destination.
+	 * @return void
+	 */
+	public function update_upload_progress( int $bytes_done, int $bytes_total, int $parts_done, int $parts_total ): void {
+		$this->status['upload_bytes_done']  = $bytes_done;
+		$this->status['upload_bytes_total'] = $bytes_total;
+		$this->status['upload_parts_done']  = $parts_done;
+		$this->status['upload_parts_total'] = $parts_total;
+
+		$computed = $bytes_total > 0 ? min( 100.0, ( $bytes_done / $bytes_total ) * 100.0 ) : 0.0;
+		// Never let phase_progress regress: callers are expected to report a monotonically
+		// non-decreasing view, but this is cheap insurance against a stale/out-of-order
+		// call (e.g. a retried part re-reporting a lower in-flight offset) visibly walking
+		// the bar backwards.
+		$existing                       = (float) ( $this->status['phase_progress'] ?? 0.0 );
+		$this->status['phase_progress'] = max( $existing, $computed );
 		$this->persist();
 	}
 
@@ -1184,7 +1247,10 @@ class StatusManager {
 			return (float) ( $this->status['progress'] ?? 0 );
 		}
 
-		$completed = $this->status['completed_phases'] ?? [];
+		// array_unique defends against status options persisted before #1065 (a duplicate
+		// 'db' entry written by an older version of DatabaseBackup::export()) so an
+		// upgrade does not keep rendering an inflated total from stale data.
+		$completed = \array_unique( (array) ( $this->status['completed_phases'] ?? [] ) );
 		$current   = $this->status['phase'] ?? 'init';
 		$phase_pct = $this->status['phase_progress'] ?? 0.0;
 
@@ -1214,13 +1280,39 @@ class StatusManager {
 		if ( $elapsed < self::ETA_MIN_ELAPSED_SECONDS ) {
 			return null;
 		}
+
+		$phase = (string) ( $this->status['phase'] ?? '' );
+
+		// The upload phase's byte counters (bytes_processed/bytes_total) belong to
+		// (#1066) -- bytes_total - bytes_processed is 0 for the whole phase, which used
+		// to render as the false "Almost done" (remaining_time = 0, not null). Use the
+		// upload-phase rolling ETA instead: update_health_metrics() now samples
+		// upload_bytes_done/upload_bytes_total (#1064) into the same rolling-throughput
+		// projection every other phase uses, correctly returning null (evidence guards
+		// pending, renders "Calculating...") rather than a false zero.
+		if ( 'upload' === $phase ) {
+			$rolling = $this->status['rolling_eta_seconds'] ?? null;
+			if ( null === $rolling ) {
+				return null;
+			}
+			return min( (int) round( $rolling ), self::ETA_MAX_REMAINING_SECONDS );
+		}
+
 		$smoothed = (float) ( $this->status['bytes_per_second_smoothed'] ?? 0 );
 		$bps      = $smoothed > 0 ? $smoothed : ( (float) ( $this->status['bytes_per_second'] ?? 0 ) );
 		if ( $bps <= 0 ) {
 			return null;
 		}
-		$remaining         = ( $this->status['bytes_total'] ?? 0 ) - ( $this->status['bytes_processed'] ?? 0 );
-		$remaining_seconds = (int) ceil( $remaining / $bps );
+		$remaining = ( $this->status['bytes_total'] ?? 0 ) - ( $this->status['bytes_processed'] ?? 0 );
+		// Zero (or negative) bytes remaining outside the finalize phase means the byte
+		// model simply hasn't started reflecting this phase yet, not that the job is
+		// genuinely about to finish -- reporting 0 here is what used to render "Almost
+		// done" for phases that were nowhere near done (#1066). Only finalize is allowed
+		// to be genuinely at zero remaining.
+		if ( $remaining <= 0 && 'finalize' !== $phase ) {
+			return null;
+		}
+		$remaining_seconds = (int) ceil( max( 0, $remaining ) / $bps );
 		if ( $remaining_seconds > self::ETA_MAX_REMAINING_SECONDS ) {
 			$remaining_seconds = self::ETA_MAX_REMAINING_SECONDS;
 		}
@@ -1322,7 +1414,14 @@ class StatusManager {
 		$now              = \time();
 		$last_sample_time = (int) ( $this->status['last_sample_time'] ?? 0 );
 		$items_processed  = (int) ( $this->status['items_processed'] ?? 0 );
-		$bytes_processed  = (int) ( $this->status['bytes_processed'] ?? 0 );
+		// The upload phase reports its own cumulative byte model via
+		// update_upload_progress() (#1064/#1066) rather than bytes_processed, which is the
+		// keep this phase's throughput_history at a permanent zero delta, and with it
+		// rolling_eta_seconds and remaining_time (see below).
+		$is_upload_phase  = 'upload' === ( $this->status['phase'] ?? '' );
+		$bytes_processed  = $is_upload_phase
+			? (int) ( $this->status['upload_bytes_done'] ?? 0 )
+			: (int) ( $this->status['bytes_processed'] ?? 0 );
 		$items_total      = (int) ( $this->status['items_total'] ?? 0 );
 
 		if ( $last_sample_time > 0 && ( $now - $last_sample_time ) >= self::THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS ) {
@@ -1383,7 +1482,10 @@ class StatusManager {
 			self::THROUGHPUT_ROLLING_WINDOW
 		);
 
-		$remaining_bytes                     = max( 0, (int) ( $this->status['bytes_total'] ?? 0 ) - $bytes_processed );
+		$bytes_total_for_phase                = $is_upload_phase
+			? (int) ( $this->status['upload_bytes_total'] ?? 0 )
+			: (int) ( $this->status['bytes_total'] ?? 0 );
+		$remaining_bytes                     = max( 0, $bytes_total_for_phase - $bytes_processed );
 		$eta_seconds                         = ( $has_eta_evidence && $rolling['bytes_per_minute'] > 0 )
 			? ThroughputProjector::project_eta_seconds( (float) $remaining_bytes, $rolling['bytes_per_minute'] )
 			: null;
@@ -1637,14 +1739,18 @@ class StatusManager {
 	 */
 	private function persist( bool $force = false ): void {
 		// Always recalculate derived fields in memory so get_status() is accurate.
-		$this->status['progress']             = $this->calculate_overall_progress();
+		$this->status['progress']     = $this->calculate_overall_progress();
+		$this->status['elapsed_time'] = \time() - ( $this->status['start_time'] ?? \time() );
+		$this->status['last_updated'] = \time();
+		// Must run before estimate_completion_time() (#1066): the upload phase's ETA is
+		// rolling_eta_seconds, which this call computes. Computing it after would read a
+		// value one persist() cycle stale -- correct within ~1s in practice (persist() is
+		// throttled to once/second and called continuously during upload) but needlessly so.
+		$this->update_health_metrics();
 		$this->status['remaining_time']       = $this->estimate_completion_time();
 		$this->status['estimated_completion'] = $this->status['remaining_time']
 			? \time() + $this->status['remaining_time']
 			: null;
-		$this->status['elapsed_time']         = \time() - ( $this->status['start_time'] ?? \time() );
-		$this->status['last_updated']         = \time();
-		$this->update_health_metrics();
 
 		// A muted instance (a parallel upload worker, #272) keeps its status in memory but never
 		// writes it: the job status option belongs to the process coordinating the job.
@@ -1689,6 +1795,10 @@ class StatusManager {
 			'elapsed_time'             => 0,
 			'remaining_time'           => null,
 			'estimated_completion'     => null,
+			'upload_bytes_done'          => 0,
+			'upload_bytes_total'         => 0,
+			'upload_parts_done'          => 0,
+			'upload_parts_total'         => 0,
 			'throughput_history'         => [],
 			'archive_close_history'      => [],
 			'upload_part_history'        => [],

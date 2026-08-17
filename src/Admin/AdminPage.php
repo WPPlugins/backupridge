@@ -2159,6 +2159,9 @@ class AdminPage {
 			'progress_eta_based_on_speed'     => \__( 'Based on current speed; may vary.', 'backupridge' ),
 			'progress_eta_will_appear'        => \__( 'ETA will appear once enough data is available.', 'backupridge' ),
 			'progress_speed_avg_title'      => \__( 'Average speed since backup started.', 'backupridge' ),
+			'progress_speed_upload_title'   => \__( 'Current upload speed.', 'backupridge' ),
+			/* translators: 1: parts uploaded, 2: total parts, 3: data uploaded, 4: total data */
+			'progress_uploaded_format'      => \__( '%1$d / %2$d parts · %3$s / %4$s', 'backupridge' ),
 			'progress_resumptions_frequent' => \__( 'Frequent resumptions are normal for large backups.', 'backupridge' ),
 			'announcer_backup_complete'     => \__( 'Backup complete.', 'backupridge' ),
 			/* translators: 1: phase label, 2: percentage */

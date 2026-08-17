@@ -474,8 +474,12 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 						<span class="backupridge-status-detail__value" id="backupridge-status-processed">0 / 0</span>
 					</div>
 					<div class="backupridge-status-detail">
-						<strong title="<?php esc_attr_e( 'Total data across all components', 'backupridge' ); ?>"><?php esc_html_e( 'Data (total):', 'backupridge' ); ?></strong>
+						<strong title="<?php esc_attr_e( 'Total data archived across all components', 'backupridge' ); ?>"><?php esc_html_e( 'Data (archived):', 'backupridge' ); ?></strong>
 						<span class="backupridge-status-detail__value" id="backupridge-status-data">0 B / 0 B</span>
+					</div>
+					<div class="backupridge-status-detail" id="backupridge-status-uploaded-row" style="display: none;">
+						<strong title="<?php esc_attr_e( 'Archive parts and data sent to remote destinations so far this phase', 'backupridge' ); ?>"><?php esc_html_e( 'Uploaded:', 'backupridge' ); ?></strong>
+						<span class="backupridge-status-detail__value" id="backupridge-status-uploaded">—</span>
 					</div>
 				</div>
 				<div class="backupridge-status-details__right">

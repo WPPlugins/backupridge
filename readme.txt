@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.38.1
+Stable tag: 1.39.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -287,6 +287,14 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.39.0 =
+**More truthful progress during the upload phase, plus a display fix for storage-provider names.**
+
+* Feature: The Dashboard now shows which part is uploading to which destination during the upload phase, plus an "Uploaded" progress row.
+* Fix: Progress, estimated time remaining, and speed shown during the upload phase now track real upload progress instead of jumping around or showing "Almost done" too early.
+* Fix: The overall progress bar no longer shows 100% until a backup has actually finished.
+* Fix: Log messages that reference a storage provider now show its proper name instead of an internal class name.
+
 = 1.38.1 =
 **Reliability fixes for scheduling, retention cleanup, and backup pacing.**
 
@@ -306,16 +314,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: Admin JS/CSS assets are now versioned per license tier, fixing Pro storage-provider modals that could render empty after a Free-to-Pro upgrade due to a cached Free-tier asset.
 * Changed: (Premium) OneDrive OAuth now requests a narrower folder-only scope instead of account-wide access. Existing OneDrive connections need to disconnect and reconnect to re-consent.
 
-= 1.37.0 =
-**Advanced multi-endpoint webhooks (Premium), and reliability fixes for parallel uploads, cloud storage, and update checks.**
-
-* Feature: (Premium) Advanced webhooks -- send job events to multiple endpoints at once, each with its own JSON/text payload template, custom headers, and optional HMAC-SHA256 request signing, managed from a new Settings screen (list/add/edit/delete/test-send). A new "phase transition" event fires as a backup moves through init/db/files/archive/upload/finalize, and delivery now retries with backoff on a failed send instead of giving up after one attempt.
-* Fix: A parallel upload destination whose worker process dies now falls back to finishing the upload in-process instead of failing the whole destination.
-* Fix: Google Drive and OneDrive now upload into BackupRidge's named folder instead of the account root.
-* Fix: (Premium) The Pro update checker no longer leaves a stale WordPress.org free-plugin entry in the update transient, which could hide the correct Pro update -- and a site whose license is genuinely expired or was never activated can still fall back to the Free build instead of being stuck on Pro indefinitely.
-* Fix: OAuth storage connections (Google Drive, Dropbox, OneDrive) are now verified server-side before saving, and concurrent connection tests from the same browser tab are locked to prevent a race.
-* Changed: The archive part-size safety cap now budgets against the host's learned processing tolerance instead of a stale pacing estimate, avoiding unnecessarily small parts on hosts that can handle more.
-* Fix: Restore-upload directories are now hardened against direct web access on Apache 2.4 hosts.
-* Fix: The migration key is now burned after a completed restore, and live secrets are excluded from database dumps taken during migration.
-
-For the complete version history (including 1.36.2 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.37.0 and earlier), see the plugin's SVN changelog.

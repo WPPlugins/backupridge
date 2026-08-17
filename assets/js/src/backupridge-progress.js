@@ -123,6 +123,21 @@
     return idx;
   }
 
+  /** While the job is running, 100% must be reached only via terminal status (F17b guard) */
+  var MAX_RUNNING_PERCENTAGE = 99;
+
+  /**
+   * Clamp a displayed percentage so a running job can never show a full bar.
+   * _applyBackupCompleteUI() (backupridge-dashboard.js) is the sole legitimate
+   * writer of 100%, firing only on terminal status.
+   */
+  function clampRunningPercentage(status, pct) {
+    if (status.status === 'running') {
+      return Math.min(pct, MAX_RUNNING_PERCENTAGE);
+    }
+    return pct;
+  }
+
   /**
    * Update progress bar from status object
    */
@@ -139,6 +154,7 @@
 
     if (progressFill && status.overall_progress !== undefined) {
       var percentage = Math.round(status.overall_progress);
+      percentage = clampRunningPercentage(status, percentage);
       percentage = Math.max(percentage, _maxOverallProgress);
       _maxOverallProgress = percentage;
 
@@ -163,6 +179,7 @@
       var curPhase = (effectiveIndex >= PHASES.length) ? 'complete' : PHASES[effectiveIndex];
       var phaseLabel = phaseLabelFor(curPhase);
       var pct = typeof status.overall_progress === 'number' ? Math.round(status.overall_progress) : 0;
+      pct = clampRunningPercentage(status, pct);
       backupridgeAdmin.Dashboard.showRunningStatus(phaseLabel, pct);
     }
   };
@@ -296,13 +313,38 @@
       }
     }
 
+    // Uploaded (phase-scoped row, #1068): only shown during the upload phase, once the
+    // server has reported at least one cumulative upload_bytes_total/parts_total sample
+    // (#1064). Files/Data above are files-phase totals that read as "everything done"
+    // for the whole upload phase otherwise -- this is the one row with a true in-phase
+    // position.
+    var uploadedRow = document.getElementById('backupridge-status-uploaded-row');
+    var uploadedEl = document.getElementById('backupridge-status-uploaded');
+    if (uploadedRow && uploadedEl) {
+      var uploadedPhase = (effectiveIndex >= PHASES.length) ? 'complete' : PHASES[effectiveIndex];
+      if (uploadedPhase === 'upload' && status.upload_parts_total) {
+        uploadedRow.style.display = '';
+        var uploadedTmpl = pi18n('progress_uploaded_format', '%1$d / %2$d parts \u00b7 %3$s / %4$s');
+        uploadedEl.textContent = String(uploadedTmpl)
+          .replace('%1$d', this.formatNumber(status.upload_parts_done || 0))
+          .replace('%2$d', this.formatNumber(status.upload_parts_total))
+          .replace('%3$s', this.formatBytes(status.upload_bytes_done || 0))
+          .replace('%4$s', this.formatBytes(status.upload_bytes_total || 0));
+      } else {
+        uploadedRow.style.display = 'none';
+      }
+    }
+
     // Speed (F13: tooltip)
     var speedEl = document.getElementById('backupridge-status-speed');
     if (speedEl) {
       if (status.bytes_per_second !== undefined) {
         var speedFmt = pi18n('progress_speed_format', '%s/s');
         speedEl.textContent = String(speedFmt).replace('%s', this.formatBytes(status.bytes_per_second));
-        speedEl.setAttribute('title', pi18n('progress_speed_avg_title', 'Average speed since backup started.'));
+        var speedTitle = (status.current_phase === 'upload')
+          ? pi18n('progress_speed_upload_title', 'Current upload speed.')
+          : pi18n('progress_speed_avg_title', 'Average speed since backup started.');
+        speedEl.setAttribute('title', speedTitle);
       } else {
         speedEl.removeAttribute('title');
       }
@@ -376,7 +418,7 @@
     var announcerEl = document.getElementById('backupridge-status-announcer');
     if (announcerEl) {
       var announcerPhase = (effectiveIndex >= PHASES.length) ? 'complete' : PHASES[effectiveIndex];
-      var progressPct = Math.round(status.overall_progress || 0);
+      var progressPct = clampRunningPercentage(status, Math.round(status.overall_progress || 0));
       var decile = progressPct >= 100 ? 10 : Math.floor(progressPct / 10);
       var phaseChanged = announcerPhase !== _lastAnnouncedPhase;
       var progressChanged = decile !== _lastAnnouncedProgressDecile && decile >= 0;
@@ -409,6 +451,10 @@
     if (pausedEl) {
       pausedEl.style.display = 'none';
       pausedEl.setAttribute('aria-hidden', 'true');
+    }
+    var uploadedRowReset = document.getElementById('backupridge-status-uploaded-row');
+    if (uploadedRowReset) {
+      uploadedRowReset.style.display = 'none';
     }
     var announcerEl = document.getElementById('backupridge-status-announcer');
     if (announcerEl) {

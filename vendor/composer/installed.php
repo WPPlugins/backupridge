@@ -1,8 +1,8 @@
 <?php return array(
     'root' => array(
         'name' => 'torstava/backupridge',
-        'pretty_version' => '1.38.1',
-        'version' => '1.38.1.0',
+        'pretty_version' => '1.39.0',
+        'version' => '1.39.0.0',
         'reference' => null,
         'type' => 'wordpress-plugin',
         'install_path' => __DIR__ . '/../../',
@@ -26,8 +26,8 @@
             ),
         ),
         'torstava/backupridge' => array(
-            'pretty_version' => '1.38.1',
-            'version' => '1.38.1.0',
+            'pretty_version' => '1.39.0',
+            'version' => '1.39.0.0',
             'reference' => null,
             'type' => 'wordpress-plugin',
             'install_path' => __DIR__ . '/../../',

@@ -140,6 +140,18 @@ class ChunkedUploader {
 	 *                                       worker passes its destination id so its read-modify-write
 	 *                                       of the checkpoint cannot clobber a concurrent worker's.
 	 *                                       Empty = the shared per-job option.
+	 * @param int              $phase_bytes_before Optional (#1064). Bytes already committed across every
+	 *                                       other part/destination in the upload phase before this file
+	 *                                       starts. 0 (default) = report only per-file progress via the
+	 *                                       legacy update_phase_progress() path, for callers (migration
+	 *                                       push, connection tests, manual restore-from-remote) that have
+	 *                                       no phase-wide byte model to report against.
+	 * @param int              $phase_bytes_total  Optional. Total bytes the whole upload phase will
+	 *                                       transfer across every part and destination. 0 = legacy path.
+	 * @param int              $phase_parts_before Optional. Archive parts already committed across every
+	 *                                       other destination before this file starts.
+	 * @param int              $phase_parts_total  Optional. Total archive parts the whole upload phase
+	 *                                       will transfer across every destination.
 	 *
 	 * @throws \RuntimeException If upload fails after all retries.
 	 * @throws BackupAbortedException When abort is requested via $abort_check.
@@ -151,7 +163,11 @@ class ChunkedUploader {
 		AbstractProvider $provider,
 		?callable $abort_check = null,
 		string $provider_key = '',
-		string $state_scope = ''
+		string $state_scope = '',
+		int $phase_bytes_before = 0,
+		int $phase_bytes_total = 0,
+		int $phase_parts_before = 0,
+		int $phase_parts_total = 0
 	): void {
 		$state_option = UploadState::option_name( $job_id, $state_scope );
 		$settings     = \get_option( 'backupridge_settings', [] );
@@ -182,6 +198,16 @@ class ChunkedUploader {
 			// throwing -- the same "report what committed, not what was attempted" rule (#490)
 			// as the chunked path below, just at file granularity instead of chunk granularity.
 			$this->resumption->record_committed_progress( 0, (int) $file_size );
+			// Non-multipart uploads previously reported nothing to the phase-wide progress
+			// model at all (#1064) -- the file lands in one call, so report it complete now.
+			if ( $phase_bytes_total > 0 ) {
+				$this->status->update_upload_progress(
+					$phase_bytes_before + (int) $file_size,
+					$phase_bytes_total,
+					$phase_parts_before + 1,
+					$phase_parts_total
+				);
+			}
 			return;
 		}
 
@@ -294,8 +320,20 @@ class ChunkedUploader {
 			$offset += strlen( $chunk );
 			++$part_number;
 
-			// Step 5e: Update progress.
-			$this->status->update_phase_progress( $offset, $file_size );
+			// Step 5e: Update progress. Cumulative phase-wide byte model when the caller has
+			// one (#1064); otherwise fall back to the legacy per-file offset/size, scoped to
+			// just this file, for callers with no phase-wide total (migration push,
+			// connection tests, manual restore-from-remote).
+			if ( $phase_bytes_total > 0 ) {
+				$this->status->update_upload_progress(
+					$phase_bytes_before + $offset,
+					$phase_bytes_total,
+					$phase_parts_before,
+					$phase_parts_total
+				);
+			} else {
+				$this->status->update_phase_progress( $offset, $file_size );
+			}
 
 			// update_phase_progress() only feeds the AJAX poller, so a downloaded job log
 			// showed nothing at all while a large part was in flight — the upload phase ran
@@ -376,6 +414,19 @@ class ChunkedUploader {
 
 		// Step 7: Clear upload checkpoint.
 		$this->clear_checkpoint( $state_option, $upload_state, $cp_key );
+
+		// This file is now fully committed (multipart completed, or the loop exhausted the
+		// file with no multipart to complete) -- count it toward parts_done (#1064). The
+		// in-loop calls above only ever reported phase_parts_before (this file in flight,
+		// not yet landed).
+		if ( $phase_bytes_total > 0 ) {
+			$this->status->update_upload_progress(
+				$phase_bytes_before + (int) $file_size,
+				$phase_bytes_total,
+				$phase_parts_before + 1,
+				$phase_parts_total
+			);
+		}
 	}
 
 	/**

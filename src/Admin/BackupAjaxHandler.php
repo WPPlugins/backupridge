@@ -234,13 +234,23 @@ class BackupAjaxHandler extends AjaxHandler {
 			}
 		}
 
-		$start_time       = isset( $status['start_time'] ) ? (int) $status['start_time'] : 0;
-		$elapsed_time     = $start_time > 0 ? \time() - $start_time : (int) ( $status['elapsed_time'] ?? 0 );
-		$bytes_processed  = (int) ( $status['bytes_processed'] ?? 0 );
-		$bytes_total      = (int) ( $status['bytes_total'] ?? 0 );
-		$bytes_per_second = ( $elapsed_time > 0 && $bytes_processed > 0 )
-			? $bytes_processed / $elapsed_time
-			: (float) ( $status['bytes_per_second'] ?? 0 );
+		$start_time               = isset( $status['start_time'] ) ? (int) $status['start_time'] : 0;
+		$elapsed_time              = $start_time > 0 ? \time() - $start_time : (int) ( $status['elapsed_time'] ?? 0 );
+		$bytes_processed           = (int) ( $status['bytes_processed'] ?? 0 );
+		$bytes_total               = (int) ( $status['bytes_total'] ?? 0 );
+		$rolling_bytes_per_minute  = (float) ( $status['rolling_bytes_per_minute'] ?? 0.0 );
+		if ( 'upload' === $current_phase && $rolling_bytes_per_minute > 0 ) {
+			// During upload, bytes_processed/elapsed_time is the source-archiving average from
+			// the earlier files phase (only FileBackup writes that counter) diluted by however
+			// long the transfer has taken — the opposite of upload throughput (#1067). The
+			// rolling window already sampled from real part-upload timings (#804) is what the
+			// "Speed" field should show instead.
+			$bytes_per_second = $rolling_bytes_per_minute / 60;
+		} else {
+			$bytes_per_second = ( $elapsed_time > 0 && $bytes_processed > 0 )
+				? $bytes_processed / $elapsed_time
+				: (float) ( $status['bytes_per_second'] ?? 0 );
+		}
 
 		$remaining_time = $status['remaining_time'] ?? null;
 		if ( 'complete' === $current_phase ) {
@@ -277,7 +287,7 @@ class BackupAjaxHandler extends AjaxHandler {
 			// sustained-degradation/advisory flags so the status UI can show an ETA and
 			// surface an early warning next to the progress bar.
 			'rolling_files_per_minute' => (float) ( $status['rolling_files_per_minute'] ?? 0.0 ),
-			'rolling_bytes_per_minute' => (float) ( $status['rolling_bytes_per_minute'] ?? 0.0 ),
+			'rolling_bytes_per_minute' => $rolling_bytes_per_minute,
 			'rolling_eta_seconds'      => $status['rolling_eta_seconds'] ?? null,
 			'degradation_detected'     => (bool) ( $status['degradation_detected'] ?? false ),
 			'health_advisory'          => $status['health_advisory'] ?? null,
@@ -285,6 +295,16 @@ class BackupAjaxHandler extends AjaxHandler {
 		if ( isset( $status['session_items_processed'], $status['session_items_total'] ) ) {
 			$response['session_items_processed'] = (int) $status['session_items_processed'];
 			$response['session_items_total']     = (int) $status['session_items_total'];
+		}
+		// Phase-scoped Uploaded row (#1068): cumulative bytes/parts across every part and
+		// destination in the upload phase, populated by update_upload_progress() (#1064).
+		// Only present once the upload phase has started reporting -- absent before that, so
+		// the JS can tell "no upload phase yet" apart from "0 of N so far".
+		if ( isset( $status['upload_bytes_total'] ) ) {
+			$response['upload_bytes_done']  = (int) ( $status['upload_bytes_done'] ?? 0 );
+			$response['upload_bytes_total'] = (int) $status['upload_bytes_total'];
+			$response['upload_parts_done']  = (int) ( $status['upload_parts_done'] ?? 0 );
+			$response['upload_parts_total'] = (int) $status['upload_parts_total'];
 		}
 		if ( null !== $size_bytes ) {
 			$response['size_bytes'] = $size_bytes;
