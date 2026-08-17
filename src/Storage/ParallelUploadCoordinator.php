@@ -23,6 +23,10 @@
  *   the coordinating process (demonstrably alive — it is what detected the stall) takes over that
  *   one destination itself through the same sequential upload path a worker would have used,
  *   resuming from the same checkpoint. Only a failure of that in-process attempt is terminal (#996).
+ * - While workers are live, a marker is kept fresh ({@see was_fanout_active_recently()}) so a host
+ *   kill Scheduler's watchdog observes shortly after can be recognised as possible fan-out
+ *   collateral — extra load this coordinator itself created — rather than blended into the
+ *   cross-job learned kill window as a steady-state measurement of host strictness (#1056).
  *
  * @package BackupRidge
  * @since   1.33.0
@@ -108,6 +112,19 @@ class ParallelUploadCoordinator {
 	public const WORKER_CRON_HOOK = 'backupridge_upload_worker_run';
 
 	/**
+	 * Option name prefix for the fan-out activity marker: `<prefix><job_id>`.
+	 *
+	 * Refreshed on every poll while at least one worker is live, so a reader outside this
+	 * class (Scheduler's watchdog, #1056) can ask "was this job fanning out to parallel
+	 * workers recently" in one get_option() rather than re-deriving it from every
+	 * destination's own worker record. Written unconditionally whenever the setting is on
+	 * and workers are active -- readers decide for themselves what staleness means to them.
+	 *
+	 * @since 1.38.1
+	 */
+	private const FANOUT_ACTIVE_OPTION_PREFIX = 'backupridge_upload_fanout_active_';
+
+	/**
 	 * Seconds without a heartbeat before a worker is considered lost and re-dispatched.
 	 *
 	 * Generous on purpose: a worker uploading a large multipart chunk over a slow link can be
@@ -117,6 +134,21 @@ class ParallelUploadCoordinator {
 	 * @since 1.33.0
 	 */
 	private const WORKER_HEARTBEAT_TIMEOUT = 180;
+
+	/**
+	 * How long after the fan-out marker was last refreshed a host kill observed elsewhere
+	 * (Scheduler's watchdog) can still plausibly be collateral damage from this job's own
+	 * parallel workers, rather than a steady-state measurement of the host's real kill
+	 * window (#1056: a host under load from the fan-out kills the *coordinating* slice
+	 * itself, and that self-induced kill is indistinguishable from genuine host strictness
+	 * to the watchdog that observes it). Matches WORKER_HEARTBEAT_TIMEOUT -- the same
+	 * interval already used to decide how long a worker may go quiet before the fan-out
+	 * itself gives up on it is a reasonable bound for how long its load can still be the
+	 * cause of something else on the host dying.
+	 *
+	 * @since 1.38.1
+	 */
+	private const FANOUT_TAINT_WINDOW_SECONDS = self::WORKER_HEARTBEAT_TIMEOUT;
 
 	/**
 	 * How many times one destination may be dispatched before it is declared failed.
@@ -283,6 +315,49 @@ class ParallelUploadCoordinator {
 			}
 			\delete_option( self::worker_option_name( $job_id, $destination ) );
 		}
+	}
+
+	/**
+	 * Option name holding a job's fan-out activity marker.
+	 *
+	 * @since 1.38.1
+	 *
+	 * @param string $job_id Job ID.
+	 * @return string Option name.
+	 */
+	private static function fanout_active_option_name( string $job_id ): string {
+		return self::FANOUT_ACTIVE_OPTION_PREFIX . $job_id;
+	}
+
+	/**
+	 * Whether this job's upload phase was fanning out to parallel workers recently enough
+	 * that a host kill observed just now could plausibly be collateral damage from that
+	 * load rather than a genuine measurement of the host's steady-state kill window
+	 * (#1056).
+	 *
+	 * Deliberately liberal about "recently": the marker is refreshed on every poll while a
+	 * worker is live, so on a host that is actually killing the coordinating slice under
+	 * fan-out pressure, the marker's last refresh sits right up against the moment of
+	 * death. FANOUT_TAINT_WINDOW_SECONDS exists to cover the watchdog's own detection lag
+	 * (it does not notice a stalled job until it has been quiet for a while), not to widen
+	 * the marker's meaning beyond "workers were genuinely running".
+	 *
+	 * @since 1.38.1
+	 *
+	 * @param string $job_id Job ID.
+	 * @return bool True when fan-out activity was marked fresh within the taint window.
+	 */
+	public static function was_fanout_active_recently( string $job_id ): bool {
+		if ( '' === $job_id ) {
+			return false;
+		}
+
+		$marked = (int) \get_option( self::fanout_active_option_name( $job_id ), 0 );
+		if ( $marked <= 0 ) {
+			return false;
+		}
+
+		return ( \time() - $marked ) <= self::FANOUT_TAINT_WINDOW_SECONDS;
 	}
 
 	/**
@@ -481,6 +556,16 @@ class ParallelUploadCoordinator {
 					$dispatched_any = true;
 					++$active;
 				}
+			}
+
+			// At least one worker is now live (surviving from an earlier poll or freshly
+			// dispatched above): refresh the fan-out activity marker so a host kill observed
+			// elsewhere shortly after can be recognised as possible fan-out collateral rather
+			// than a steady-state host measurement (#1056). Written every poll rather than once,
+			// so a coordinator whose own slice survives a long fan-out doesn't leave the marker
+			// to go stale mid-run.
+			if ( $active > 0 ) {
+				\update_option( self::fanout_active_option_name( $job_id ), \time(), false );
 			}
 
 			// Nothing is running, nothing is falling back in-process, and nothing could be
@@ -729,6 +814,7 @@ class ParallelUploadCoordinator {
 	 */
 	private function cleanup( string $job_id, array $destinations ): void {
 		self::delete_worker_records( $job_id, $destinations );
+		\delete_option( self::fanout_active_option_name( $job_id ) );
 
 		foreach ( $destinations as $destination ) {
 			\delete_option( UploadState::option_name( $job_id, $destination ) );

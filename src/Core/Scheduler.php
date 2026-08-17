@@ -18,6 +18,7 @@ use BackupRidge\Core\TaskManager;
 use BackupRidge\Progress\LogManager;
 use BackupRidge\Progress\StatusManager;
 use BackupRidge\Retention\RetentionPolicy;
+use BackupRidge\Storage\ParallelUploadCoordinator;
 use BackupRidge\Utils\HostPerformanceProfile;
 use BackupRidge\Utils\LockManager;
 use BackupRidge\Utils\ProgressFingerprint;
@@ -918,6 +919,17 @@ class Scheduler {
 	 * there being room left to shrink; left alone, a host whose real kill window is
 	 * shorter than resume_interval keeps re-losing the same slice indefinitely.
 	 *
+	 * One observation is withheld from the cross-job ceiling: when this job's own parallel
+	 * upload fan-out was recently active (ParallelUploadCoordinator::was_fanout_active_recently(),
+	 * #1056), the kill is plausibly collateral damage from the extra host load the fan-out
+	 * itself created rather than a steady-state measurement of what the host tolerates.
+	 * Blending it in anyway would ratchet the learned window down and reset the
+	 * counter-evidence recovery streak (HostPerformanceProfile::maybe_recover_kill_window())
+	 * on every such night, starving recovery on exactly the hosts that need it most -- the
+	 * failure mode #1056 documents. The interval is still shrunk and the slice-outcome is
+	 * still recorded either way: both are true regardless of cause, only the cross-job
+	 * ceiling is the one thing a self-induced kill must not be allowed to define.
+	 *
 	 * @since 1.30.0
 	 *
 	 * @param string               $job_id       Job ID.
@@ -956,7 +968,22 @@ class Scheduler {
 		// Recorded as a ceiling (#726): a kill bounds the window from above and must
 		// never widen it. The keyed slice outcome lets the restarted slice's own
 		// incomplete-hand-off detector recognise this kill as already counted (#749).
-		HostPerformanceProfile::record_kill_window_ceiling_sample( $ceiling_sample );
+		//
+		// The ceiling is skipped when this job's parallel upload fan-out was recently active
+		// (#1056): see this method's docblock for why a self-induced, fan-out-load kill must
+		// not be allowed to pollute the cross-job window or reset its recovery streak.
+		if ( ParallelUploadCoordinator::was_fanout_active_recently( $job_id ) ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log(
+					\sprintf(
+						'Scheduler kill for job=%s withheld from kill-window ceiling: parallel upload fan-out was recently active (#1056)',
+						$job_id
+					)
+				);
+			}
+		} else {
+			HostPerformanceProfile::record_kill_window_ceiling_sample( $ceiling_sample );
+		}
 		HostPerformanceProfile::record_slice_outcome( false, $job_id . ':' . $kill_episode );
 
 		if ( null === $shrunk ) {
@@ -1318,20 +1345,24 @@ class Scheduler {
 		);
 
 		// Deletion cap: a misconfigured policy must degrade to "deleted less than intended",
-		// never to a surprise bulk purge.
+		// never to a surprise bulk purge. Capping to the oldest half instead of skipping the
+		// whole pass lets a legitimate backlog drain over a few passes instead of wedging
+		// forever once it first crosses 50% (#1055).
 		$partition_size = \count( $runs );
 		if ( $partition_size > 0 && \count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
 			$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
 			if ( ! $allow_bulk ) {
+				$planned          = \count( $candidate_delete );
+				$candidate_delete = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
 				\do_action(
 					'backupridge_retention_error',
 					\sprintf(
-						'Retention cleanup: deletion cap tripped (%d of %d runs), skipping pass',
-						\count( $candidate_delete ),
-						$partition_size
+						'Retention cleanup: deletion cap reached (%d of %d runs planned); deleting oldest %d this pass, remainder deferred to next run',
+						$planned,
+						$partition_size,
+						\count( $candidate_delete )
 					)
 				);
-				return;
 			}
 		}
 
@@ -1511,7 +1542,7 @@ class Scheduler {
 		}
 
 		$retention_policy = new RetentionPolicy( $policy, \wp_timezone() );
-		$evaluated         = $retention_policy->evaluate( $runs );
+		$evaluated        = $retention_policy->evaluate( $runs );
 
 		$candidate_delete = [];
 		foreach ( $evaluated['delete'] as $job_id ) {
@@ -1538,20 +1569,25 @@ class Scheduler {
 
 		// Deletion cap: mirrors cleanup_old_backups() (#413) — a misconfigured per-schedule
 		// policy must degrade to "deleted less than intended", never a surprise bulk purge.
+		// Capping to the oldest half instead of skipping the whole pass lets a legitimate
+		// backlog drain over a few passes instead of wedging forever once it first crosses 50%
+		// (#1055).
 		$partition_size = \count( $runs );
 		if ( $partition_size > 0 && \count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
 			$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
 			if ( ! $allow_bulk ) {
+				$planned          = \count( $candidate_delete );
+				$candidate_delete = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
 				\do_action(
 					'backupridge_retention_error',
 					\sprintf(
-						'Per-schedule retention cleanup (%s): deletion cap tripped (%d of %d runs), skipping pass',
+						'Per-schedule retention cleanup (%s): deletion cap reached (%d of %d runs planned); deleting oldest %d this pass, remainder deferred to next run',
 						$schedule_id,
-						\count( $candidate_delete ),
-						$partition_size
+						$planned,
+						$partition_size,
+						\count( $candidate_delete )
 					)
 				);
-				return;
 			}
 		}
 
@@ -1703,21 +1739,68 @@ class Scheduler {
 	}
 
 	/**
+	 * Fields that determine when backupridge_main_backup fires. save_schedule() only
+	 * clears + re-derives the cron event when one of these actually changed vs the
+	 * previously persisted settings (#1048) -- otherwise a settings save on an unrelated
+	 * tab would yank an already-correctly-scheduled backup forward.
+	 *
+	 * @var string[]
+	 */
+	private const SCHEDULE_TIMING_FIELDS = [
+		'schedule_enabled',
+		'schedule_timing_mode',
+		'schedule_frequency',
+		'schedule_start_time',
+		'schedule_weekday',
+		'schedule_month_day',
+		'schedule_cron_expression',
+	];
+
+	/**
+	 * Whether any field that affects when backupridge_main_backup fires differs
+	 * between the new and previously persisted settings.
+	 *
+	 * @param array<string, mixed> $settings          New settings.
+	 * @param array<string, mixed> $previous_settings Previously persisted settings ([] treats everything as changed).
+	 * @return bool
+	 */
+	private function schedule_timing_changed( array $settings, array $previous_settings ): bool {
+		foreach ( self::SCHEDULE_TIMING_FIELDS as $field ) {
+			if ( ( $settings[ $field ] ?? null ) !== ( $previous_settings[ $field ] ?? null ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Save schedule configuration and update cron events
 	 *
 	 *
-	 * @param array<string, mixed> $settings Settings array.
+	 * @param array<string, mixed> $settings          Settings array.
+	 * @param array<string, mixed> $previous_settings Previously persisted settings, used to detect whether
+	 *                                                 scheduling-relevant fields actually changed. Pass [] (the
+	 *                                                 default) to always clear + re-derive the cron event.
 	 * @return void
 	 */
-	public function save_schedule( array $settings ): void {
+	public function save_schedule( array $settings, array $previous_settings = [] ): void {
 		// Ensure custom intervals are registered before scheduling.
 		\add_filter( 'cron_schedules', [ self::class, 'register_intervals' ], 30 );
 
-		// Clear existing main backup event.
-		\wp_clear_scheduled_hook( 'backupridge_main_backup' );
+		$schedule_enabled    = ! empty( $settings['schedule_enabled'] );
+		$currently_scheduled = false !== \wp_next_scheduled( 'backupridge_main_backup' );
+		$needs_reschedule    = $this->schedule_timing_changed( $settings, $previous_settings ) || ! $currently_scheduled;
 
-		// Schedule new event if enabled.
-		if ( ! empty( $settings['schedule_enabled'] ) ) {
+		if ( ! $schedule_enabled ) {
+			// Clear existing main backup event when scheduling is (or remains) disabled.
+			if ( $currently_scheduled ) {
+				\wp_clear_scheduled_hook( 'backupridge_main_backup' );
+			}
+		} elseif ( $needs_reschedule ) {
+			// Clear + re-derive only when a scheduling-relevant field changed or the event is
+			// missing (self-heal); otherwise leave the existing, correctly-timed event alone.
+			\wp_clear_scheduled_hook( 'backupridge_main_backup' );
+
 			$timing_mode = $settings['schedule_timing_mode'] ?? 'preset';
 			if ( 'cron' === $timing_mode ) {
 				$this->schedule_next_main_backup_cron_if_needed( $settings );
@@ -1734,7 +1817,12 @@ class Scheduler {
 				}
 
 				$start_time = isset( $settings['schedule_start_time'] ) ? \trim( (string) $settings['schedule_start_time'] ) : '';
-				$next_ts    = '' !== $start_time ? $this->calculate_next_main_backup_run_timestamp( $recurrence, $start_time, $settings ) : \time() + 60;
+				// A blank start time falls back to "one interval from now" (matches
+				// recover_missing_main_backup_schedule()'s fallback) rather than an
+				// almost-immediate time()+60, which ignored the configured frequency (#1048).
+				$next_ts = '' !== $start_time
+					? $this->calculate_next_main_backup_run_timestamp( $recurrence, $start_time, $settings )
+					: \time() + (int) $schedules[ $recurrence ]['interval'];
 
 				$result = \wp_schedule_event( $next_ts, $recurrence, 'backupridge_main_backup' );
 				if ( false === $result && \function_exists( 'backupridge_debug_log' ) ) {

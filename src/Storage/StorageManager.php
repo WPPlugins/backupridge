@@ -1241,22 +1241,27 @@ class StorageManager {
 			);
 
 			// Deletion cap: a misconfigured policy must degrade to "deleted less than intended",
-			// never to a surprise bulk purge.
+			// never to a surprise bulk purge. Capping to the oldest half instead of skipping the
+			// whole pass lets a legitimate backlog (a newly added destination, an outage that
+			// paused retention) drain over a few passes instead of wedging forever once it first
+			// crosses 50% -- the fraction over the cap only grows if nothing is ever deleted (#1055).
 			// $runs is never empty here (checked above), so $partition_size is always > 0.
 			$partition_size = count( $runs );
 			if ( count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
 				$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
 				if ( ! $allow_bulk ) {
+					$planned          = count( $candidate_delete );
+					$candidate_delete = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
 					\do_action(
 						'backupridge_retention_error',
 						\sprintf(
-							'Retention: deletion cap tripped (%d of %d runs), skipping pass',
-							count( $candidate_delete ),
-							$partition_size
+							'Retention: deletion cap reached (%d of %d runs planned); deleting oldest %d this pass, remainder deferred to next run',
+							$planned,
+							$partition_size,
+							count( $candidate_delete )
 						),
 						$provider
 					);
-					return;
 				}
 			}
 

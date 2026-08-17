@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.0
-Stable tag: 1.38.0
+Stable tag: 1.38.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -286,6 +286,13 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.38.1 =
+**Reliability fixes for scheduling, retention cleanup, and backup pacing.**
+
+* Fix: Saving any Settings tab no longer moves the next scheduled backup to run about a minute later.
+* Fix: Retention cleanup for Google Drive and other cloud storage destinations now works through a backlog instead of stalling once older backups build up.
+* Fix: The learned backup pacing ("kill window") now adjusts correctly when parallel uploads are enabled, instead of being reset by the plugin's own upload workers.
 
 = 1.38.0 =
 **Runtime archive-size caps are now disclosed in Settings, plus reliability fixes for backup-health advisories, failure notifications, and cloud storage.**

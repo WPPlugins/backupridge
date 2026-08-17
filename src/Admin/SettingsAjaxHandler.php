@@ -75,6 +75,10 @@ class SettingsAjaxHandler extends AjaxHandler {
 			}
 		}
 
+		// Snapshot before save() overwrites the option -- lets save_schedule() tell whether
+		// scheduling-relevant fields actually changed vs. an unrelated settings save (#1048).
+		$previous_settings = $this->settings_manager->get_all();
+
 		$result = $this->settings_manager->validate( $settings );
 
 		if ( ! $result['valid'] ) {
@@ -93,7 +97,7 @@ class SettingsAjaxHandler extends AjaxHandler {
 			return;
 		}
 
-		$extras = $this->save_schedule_and_get_response_extras( $result['sanitized'] );
+		$extras = $this->save_schedule_and_get_response_extras( $result['sanitized'], $previous_settings );
 
 		$this->send_success(
 			\array_merge(
@@ -113,14 +117,17 @@ class SettingsAjaxHandler extends AjaxHandler {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<string, mixed> $sanitized Sanitized settings just persisted.
+	 * @param array<string, mixed> $sanitized         Sanitized settings just persisted.
+	 * @param array<string, mixed> $previous_settings Previously persisted settings, so Scheduler::save_schedule()
+	 *                                                 can skip re-deriving the cron event when nothing scheduling-
+	 *                                                 relevant changed (#1048). Defaults to [] (always reschedule).
 	 * @return array<string, mixed> Response fields: next_run, cron_trigger_url, cron_trigger_key, cron_trigger_header.
 	 */
-	private function save_schedule_and_get_response_extras( array $sanitized ): array {
+	private function save_schedule_and_get_response_extras( array $sanitized, array $previous_settings = [] ): array {
 		$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
 		if ( $scheduler ) {
 			try {
-				$scheduler->save_schedule( $sanitized );
+				$scheduler->save_schedule( $sanitized, $previous_settings );
 			} catch ( \Exception $e ) {
 				if ( \function_exists( 'backupridge_debug_log' ) ) {
 					\backupridge_debug_log( 'WBP: Failed to save schedule: ' . $e->getMessage() );
