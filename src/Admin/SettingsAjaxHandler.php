@@ -90,11 +90,41 @@ class SettingsAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		// A stricter retention policy (count reduced, or a GFS spec that keeps strictly fewer
+		// runs) must be confirmed before anything is deleted or even persisted (#1090): the first
+		// unconfirmed submission of such a change is turned back with a preview instead of being
+		// saved, so cancelling in the UI leaves both the setting and the backups untouched. A
+		// looser or retention-unrelated change never hits this branch.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Nonce verified above; a UI confirmation flag, not persisted settings data.
+		$retention_confirmed = ! empty( $_POST['retention_confirmed'] );
+		$retention_preview   = $this->retention_reduction_preview( $previous_settings, $result['sanitized'] );
+
+		if ( null !== $retention_preview && ! $retention_confirmed ) {
+			$this->send_success(
+				[
+					'requires_retention_confirmation' => true,
+					'retention_preview'               => $retention_preview,
+				]
+			);
+			return;
+		}
+
 		try {
 			$this->settings_manager->save( $settings );
 		} catch ( \InvalidArgumentException $e ) {
 			$this->send_error( $e->getMessage(), 400 );
 			return;
+		}
+
+		if ( null !== $retention_preview ) {
+			// Enforce asynchronously, never inline: this request must not block on live provider
+			// list_files/delete_file calls (#232). backupridge_cleanup already carries the 50%
+			// deletion cap (#1055) and the remote-retention sweep, so queuing it here reuses the
+			// exact same enforcement path the daily cron already runs -- just without the ~24h wait.
+			\wp_schedule_single_event( \time(), 'backupridge_cleanup' );
+			if ( ! \defined( 'DISABLE_WP_CRON' ) || ! \DISABLE_WP_CRON ) {
+				\spawn_cron();
+			}
 		}
 
 		$extras = $this->save_schedule_and_get_response_extras( $result['sanitized'], $previous_settings );
@@ -468,10 +498,25 @@ class SettingsAjaxHandler extends AjaxHandler {
 		$builder = new RetentionPreviewBuilder( $this->task_manager );
 		$runs    = $builder->preview( $spec, \wp_timezone(), $schedule_id );
 
-		// Transitively-retained baselines (#416) are counted separately from the policy's own
-		// kept set, with their own byte total, so the summary never folds "the policy asked to
-		// keep this" and "this survives only because a kept differential still depends on it"
-		// into one misleading number.
+		$this->send_success(
+			\array_merge( [ 'mode' => $effective_mode ], $this->summarize_preview_runs( $runs ) )
+		);
+	}
+
+	/**
+	 * Aggregate {@see RetentionPreviewBuilder::preview()} rows into the counts/bytes summary
+	 * shared by {@see handle_retention_preview()} and {@see retention_reduction_preview()}
+	 * (#1090). Transitively-retained baselines (#416) are counted separately from the policy's
+	 * own kept set, with their own byte total, so the summary never folds "the policy asked to
+	 * keep this" and "this survives only because a kept differential still depends on it" into
+	 * one misleading number.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<int, array{job_id:string, date:int, size:int, status:string, reason:string}> $runs Preview rows.
+	 * @return array{runs: array<int, array<string, mixed>>, kept_count: int, deleted_count: int, reclaimed_bytes: int, protected_baseline_count: int, protected_baseline_bytes: int}
+	 */
+	private function summarize_preview_runs( array $runs ): array {
 		$reclaimed_bytes          = 0;
 		$kept_count               = 0;
 		$deleted_count            = 0;
@@ -490,17 +535,74 @@ class SettingsAjaxHandler extends AjaxHandler {
 			}
 		}
 
-		$this->send_success(
-			[
-				'mode'                     => $effective_mode,
-				'runs'                     => $runs,
-				'kept_count'               => $kept_count,
-				'deleted_count'            => $deleted_count,
-				'reclaimed_bytes'          => $reclaimed_bytes,
-				'protected_baseline_count' => $protected_baseline_count,
-				'protected_baseline_bytes' => $protected_baseline_bytes,
-			]
-		);
+		return [
+			'runs'                     => $runs,
+			'kept_count'               => $kept_count,
+			'deleted_count'            => $deleted_count,
+			'reclaimed_bytes'          => $reclaimed_bytes,
+			'protected_baseline_count' => $protected_baseline_count,
+			'protected_baseline_bytes' => $protected_baseline_bytes,
+		];
+	}
+
+	/**
+	 * If saving `$sanitized` over `$previous_settings` would make the effective retention policy
+	 * strictly stricter -- deleting more of the site's real, existing backups than the previous
+	 * policy would -- return a retention-preview payload (same shape as
+	 * {@see handle_retention_preview()}'s response) describing what the new policy would delete.
+	 * Returns null when nothing retention-relevant changed, or when the change is a loosening
+	 * (e.g. raising the keep-count): both must fire no confirmation and no cleanup pass (#1090).
+	 *
+	 * Both spec's deletion counts are evaluated against the same, real completed-job history, so
+	 * a stricter verdict reflects an actual increase in what gets deleted -- not just a smaller
+	 * configured number, which alone doesn't tell you whether anything currently kept would
+	 * newly be dropped (e.g. reducing count below the number of backups that already exist).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<string, mixed> $previous_settings Settings before this save.
+	 * @param array<string, mixed> $sanitized         Settings about to be saved.
+	 * @return array<string, mixed>|null Retention preview payload, or null if no confirmation is needed.
+	 */
+	private function retention_reduction_preview( array $previous_settings, array $sanitized ): ?array {
+		$old_spec = SettingsManager::get_effective_retention_spec( $previous_settings );
+		$new_spec = SettingsManager::get_effective_retention_spec( $sanitized );
+
+		if ( $old_spec === $new_spec ) {
+			return null;
+		}
+
+		$builder = new RetentionPreviewBuilder( $this->task_manager );
+		$tz      = \wp_timezone();
+
+		$old_runs = $builder->preview( $old_spec, $tz, null );
+		$new_runs = $builder->preview( $new_spec, $tz, null );
+
+		if ( $this->count_deletions( $new_runs ) <= $this->count_deletions( $old_runs ) ) {
+			return null;
+		}
+
+		$policy = SettingsManager::get_effective_retention_policy( $sanitized );
+
+		return \array_merge( [ 'mode' => $policy['mode'] ], $this->summarize_preview_runs( $new_runs ) );
+	}
+
+	/**
+	 * Count rows a {@see RetentionPreviewBuilder::preview()} result marks for deletion.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<int, array{status: string}> $runs Preview rows.
+	 * @return int
+	 */
+	private function count_deletions( array $runs ): int {
+		$count = 0;
+		foreach ( $runs as $run ) {
+			if ( RetentionPreviewBuilder::STATUS_DELETE === $run['status'] ) {
+				++$count;
+			}
+		}
+		return $count;
 	}
 
 	/**
@@ -581,6 +683,8 @@ class SettingsAjaxHandler extends AjaxHandler {
 
 		$storage = isset( $_POST['storage'] ) ? \sanitize_text_field( \wp_unslash( $_POST['storage'] ) ) : '';
 
+		$show_fileless = isset( $_POST['show_fileless'] ) ? filter_var( \sanitize_text_field( \wp_unslash( $_POST['show_fileless'] ) ), FILTER_VALIDATE_BOOLEAN ) : false;
+
 		$sort_column = isset( $_POST['sort_column'] ) ? \sanitize_text_field( \wp_unslash( $_POST['sort_column'] ) ) : 'date';
 		if ( ! \in_array( $sort_column, $allowed_sort_cols, true ) ) {
 			$sort_column = 'date';
@@ -598,11 +702,12 @@ class SettingsAjaxHandler extends AjaxHandler {
 
 		$prefs = [
 			'filters'  => [
-				'status'     => $status,
-				'date_from'  => $date_from,
-				'date_to'    => $date_to,
-				'components' => $components,
-				'storage'    => $storage,
+				'status'        => $status,
+				'date_from'     => $date_from,
+				'date_to'       => $date_to,
+				'components'    => $components,
+				'storage'       => $storage,
+				'show_fileless' => $show_fileless,
 			],
 			'sort'     => [
 				'column'    => $sort_column,

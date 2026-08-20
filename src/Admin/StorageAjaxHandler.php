@@ -160,6 +160,7 @@ class StorageAjaxHandler extends AjaxHandler {
 				[
 					'connected' => true,
 					'message'   => $result['message'],
+					'quota'     => $result['quota'] ?? null,
 				]
 			);
 		} else {

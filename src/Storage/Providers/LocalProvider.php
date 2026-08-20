@@ -143,24 +143,36 @@ class LocalProvider extends AbstractProvider {
 	/**
 	 * Delete a file from the backup directory.
 	 *
+	 * A part already gone counts as success rather than failure, same reasoning as
+	 * {@see \BackupRidge\Storage\Providers\OneDriveProvider::delete_file()} (#1150/#1161):
+	 * without this, a group that lost its first part on a prior (partially failed) retention
+	 * pass wedges permanently.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $remote_path Remote path (relative to backup_dir).
-	 * @return bool True on success.
+	 * @return bool True on success (including "already gone").
 	 */
 	public function delete_file( string $remote_path ): bool {
+		$this->last_delete_error = '';
+
 		try {
 			$file = $this->resolve_path( $remote_path );
 		} catch ( RuntimeException $e ) {
+			$this->last_delete_error = $e->getMessage();
 			return false;
 		}
 
 		if ( ! file_exists( $file ) ) {
-			return false;
+			return true;
 		}
 
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Direct filesystem I/O required for local backup storage; WP_Filesystem unavailable in this context.
-		return unlink( $file );
+		$result = unlink( $file );
+		if ( ! $result ) {
+			$this->last_delete_error = 'unlink() failed (permissions or filesystem error).';
+		}
+		return $result;
 	}
 
 	/**

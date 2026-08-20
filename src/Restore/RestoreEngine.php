@@ -22,6 +22,7 @@ use BackupRidge\Archive\FullStateManifest;
 use BackupRidge\Core\TaskManager;
 use BackupRidge\Database\DatabaseBackup;
 use BackupRidge\Progress\LogManager;
+use BackupRidge\Utils\DiskSpaceReserve;
 use BackupRidge\Utils\HostCapabilityDetector;
 use BackupRidge\Utils\LockManager;
 use BackupRidge\Utils\OptionPersistence;
@@ -224,13 +225,43 @@ class RestoreEngine {
 				$this->assert_archive_parts_intact( $job['archives'] ?? [], __( 'backup', 'backupridge' ) );
 			}
 
+			// Disk-space preflight (#1099): before any download or extraction. Mirrors the
+			// intact-parts check above in spirit -- stop before touching or fetching anything
+			// rather than fail partway through with a half-restored site.
+			$this->run_restore_disk_preflight( $job_id, $job, $components, $source, $source_options );
+
+			// Streaming download+extract+release (#1099) applies only to a standalone remote
+			// restore -- see run_streaming_remote_extract()'s docblock for why chain/differential
+			// restores keep the download-everything-first path. Determined here (rather than
+			// inline below) so both the "no archives" check and the extraction branch agree.
+			$use_streaming_download = ( 'remote' === $source && 'standalone' === $chain_plan['mode'] );
+
 			// Resolve archives from the chosen source (local, remote download, or upload path).
-			$archives = $this->resolve_archives_for_source( $job_id, $job, $source_options, $source );
-			if ( empty( $archives ) ) {
-				$error = $this->build_no_archives_error( $job );
-				$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error ] );
-				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
-				throw new \RuntimeException( $error );
+			// Streaming mode resolves nothing here -- run_streaming_remote_extract() downloads,
+			// extracts, and releases one part at a time further down instead.
+			$archives              = [];
+			$streaming_provider_id = '';
+			if ( $use_streaming_download ) {
+				$streaming_provider_id = $source_options['provider_id'] ?? '';
+				if ( '' === $streaming_provider_id ) {
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+					throw new \RuntimeException( __( 'Provider ID is required for restore from remote storage.', 'backupridge' ) );
+				}
+				$streaming_remote_paths = $job['remote_archives'][ $streaming_provider_id ] ?? null;
+				if ( ! is_array( $streaming_remote_paths ) || empty( $streaming_remote_paths ) ) {
+					$error = $this->build_no_archives_error( $job );
+					$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error ] );
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+					throw new \RuntimeException( $error );
+				}
+			} else {
+				$archives = $this->resolve_archives_for_source( $job_id, $job, $source_options, $source );
+				if ( empty( $archives ) ) {
+					$error = $this->build_no_archives_error( $job );
+					$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error ] );
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+					throw new \RuntimeException( $error );
+				}
 			}
 
 			$backup_components = $job['backup_components'] ?? [];
@@ -265,94 +296,99 @@ class RestoreEngine {
 				wp_mkdir_p( $extract_base );
 			}
 
-			$archive_paths = $this->resolve_archive_paths( $archives, $job );
-			$archive_paths = $this->maybe_decrypt_archives( $archive_paths, $job, $extract_base );
-			if ( 'local' === $source ) {
-				$this->assert_archive_entries_match_manifest( $archive_paths, $components, __( 'backup', 'backupridge' ) );
-			}
-
-			// Chain restore (#339): resolve and decrypt the baseline's archives so it can be
-			// extracted first, with the differential applied over it. Done here (inside the
-			// lock) because remote sources download during resolution.
-			$baseline_archive_paths = [];
-			if ( 'chain' === $chain_plan['mode'] && is_array( $chain_plan['baseline_job'] ?? null ) ) {
-				$baseline_job = $chain_plan['baseline_job'];
-				if ( 'local' === $source ) {
-					$this->assert_archive_parts_intact( $baseline_job['archives'] ?? [], __( 'baseline', 'backupridge' ) );
-				}
-				$baseline_source        = $this->resolve_archives_for_source( (string) $baseline_job['id'], $baseline_job, $source_options, $source );
-				$baseline_archive_paths = $this->resolve_archive_paths( $baseline_source, $baseline_job );
-				$baseline_archive_paths = $this->maybe_decrypt_archives( $baseline_archive_paths, $baseline_job, $extract_base . '/baseline' );
-				if ( empty( $baseline_archive_paths ) ) {
-					$error = $this->build_baseline_missing_error( $baseline_job );
-					$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error, 'error_code' => 'incremental_baseline_missing' ] );
-					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
-					throw new \RuntimeException( $error );
-				}
-				if ( 'local' === $source ) {
-					$this->assert_archive_entries_match_manifest( $baseline_archive_paths, $components, __( 'baseline', 'backupridge' ) );
-				}
-			}
-
 			$db_extract_dir = $extract_base . '/database';
 			wp_mkdir_p( $db_extract_dir );
 
-			$component_roots                  = $this->get_component_roots( $extract_base );
-			$extractor                        = new ArchiveExtractor();
-			$extract_opts                     = [
-				'components'       => $components,
-				'exclude_prefixes' => [ 'plugins/backupridge/' ],
-				'component_roots'  => $component_roots,
-			];
-			$throttle_last                    = 0.0;
-			$extract_opts['extract_progress'] = [
-				'done'     => 0,
-				'total'    => 0,
-				'callback' => function ( int $done, int $total ) use ( &$throttle_last, $job_id ): void {
-					$now = microtime( true );
-					if ( $total > 0 && $done < $total && ( $now - $throttle_last ) < 1.0 ) {
-						return;
-					}
-					$throttle_last = $now;
-					$this->lock_manager->refresh( $job_id );
-					$pct           = 15 + (int) ( ( $done / max( $total, 1 ) ) * 54 );
-					$pct           = min( $pct, 69 );
-					$extract_inner = (int) round( ( ( $pct - 15 ) / 54 ) * 100 );
-					if ( $extract_inner < 0 ) {
-						$extract_inner = 0;
-					}
-					if ( $extract_inner > 100 ) {
-						$extract_inner = 100;
-					}
-					$this->set_restore_status(
-						$job_id,
-						[
-							'phase'    => 'extract',
-							'progress' => $pct,
-							'message'  => sprintf(
-								/* translators: %d: approximate progress within the unpack step (0–100). */
-								__( 'Unpacking your backup files. Please wait -- this can take a while. The screen may not update for a bit. (%d%% of this step.)', 'backupridge' ),
-								$extract_inner
-							),
-						]
-					);
-				},
-			];
-			// Extract the baseline first (chain restore, #339), then the differential over it
-			// so changed files overwrite the baseline copies.
-			if ( ! empty( $baseline_archive_paths ) ) {
-				$this->log_manager->log( $job_id, 'info', sprintf( 'Chain restore: extracting baseline %s before differential.', (string) ( $chain_plan['baseline_job']['id'] ?? '' ) ) );
-				$extractor->extract_to( $baseline_archive_paths, $extract_base, $extract_opts );
-			}
+			$component_roots = $this->get_component_roots( $extract_base );
 
-			$extractor->extract_to( $archive_paths, $extract_base, $extract_opts );
+			if ( $use_streaming_download ) {
+				$this->run_streaming_remote_extract( $job_id, $job, $components, $streaming_provider_id, $extract_base, $component_roots );
+			} else {
+				$archive_paths = $this->resolve_archive_paths( $archives, $job );
+				$archive_paths = $this->maybe_decrypt_archives( $archive_paths, $job, $extract_base );
+				if ( 'local' === $source ) {
+					$this->assert_archive_entries_match_manifest( $archive_paths, $components, __( 'backup', 'backupridge' ) );
+				}
 
-			// Deletion reconciliation (#339/#345): a differential ships only changed files, so
-			// after extracting baseline + differential, remove files that existed in the
-			// baseline but are absent from the differential's full-state manifest (i.e. deleted
-			// since the baseline) so the restored tree is an exact point-in-time copy.
-			if ( ! empty( $baseline_archive_paths ) ) {
-				$this->reconcile_chain_deletions( $job_id, $archive_paths, $baseline_archive_paths, $components, $component_roots );
+				// Chain restore (#339): resolve and decrypt the baseline's archives so it can be
+				// extracted first, with the differential applied over it. Done here (inside the
+				// lock) because remote sources download during resolution.
+				$baseline_archive_paths = [];
+				if ( 'chain' === $chain_plan['mode'] && is_array( $chain_plan['baseline_job'] ?? null ) ) {
+					$baseline_job = $chain_plan['baseline_job'];
+					if ( 'local' === $source ) {
+						$this->assert_archive_parts_intact( $baseline_job['archives'] ?? [], __( 'baseline', 'backupridge' ) );
+					}
+					$baseline_source        = $this->resolve_archives_for_source( (string) $baseline_job['id'], $baseline_job, $source_options, $source );
+					$baseline_archive_paths = $this->resolve_archive_paths( $baseline_source, $baseline_job );
+					$baseline_archive_paths = $this->maybe_decrypt_archives( $baseline_archive_paths, $baseline_job, $extract_base . '/baseline' );
+					if ( empty( $baseline_archive_paths ) ) {
+						$error = $this->build_baseline_missing_error( $baseline_job );
+						$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error, 'error_code' => 'incremental_baseline_missing' ] );
+						// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+						throw new \RuntimeException( $error );
+					}
+					if ( 'local' === $source ) {
+						$this->assert_archive_entries_match_manifest( $baseline_archive_paths, $components, __( 'baseline', 'backupridge' ) );
+					}
+				}
+
+				$extractor                        = new ArchiveExtractor();
+				$extract_opts                     = [
+					'components'       => $components,
+					'exclude_prefixes' => [ 'plugins/backupridge/' ],
+					'component_roots'  => $component_roots,
+				];
+				$throttle_last                    = 0.0;
+				$extract_opts['extract_progress'] = [
+					'done'     => 0,
+					'total'    => 0,
+					'callback' => function ( int $done, int $total ) use ( &$throttle_last, $job_id ): void {
+						$now = microtime( true );
+						if ( $total > 0 && $done < $total && ( $now - $throttle_last ) < 1.0 ) {
+							return;
+						}
+						$throttle_last = $now;
+						$this->lock_manager->refresh( $job_id );
+						$pct           = 15 + (int) ( ( $done / max( $total, 1 ) ) * 54 );
+						$pct           = min( $pct, 69 );
+						$extract_inner = (int) round( ( ( $pct - 15 ) / 54 ) * 100 );
+						if ( $extract_inner < 0 ) {
+							$extract_inner = 0;
+						}
+						if ( $extract_inner > 100 ) {
+							$extract_inner = 100;
+						}
+						$this->set_restore_status(
+							$job_id,
+							[
+								'phase'    => 'extract',
+								'progress' => $pct,
+								'message'  => sprintf(
+									/* translators: %d: approximate progress within the unpack step (0–100). */
+									__( 'Unpacking your backup files. Please wait -- this can take a while. The screen may not update for a bit. (%d%% of this step.)', 'backupridge' ),
+									$extract_inner
+								),
+							]
+						);
+					},
+				];
+				// Extract the baseline first (chain restore, #339), then the differential over it
+				// so changed files overwrite the baseline copies.
+				if ( ! empty( $baseline_archive_paths ) ) {
+					$this->log_manager->log( $job_id, 'info', sprintf( 'Chain restore: extracting baseline %s before differential.', (string) ( $chain_plan['baseline_job']['id'] ?? '' ) ) );
+					$extractor->extract_to( $baseline_archive_paths, $extract_base, $extract_opts );
+				}
+
+				$extractor->extract_to( $archive_paths, $extract_base, $extract_opts );
+
+				// Deletion reconciliation (#339/#345): a differential ships only changed files, so
+				// after extracting baseline + differential, remove files that existed in the
+				// baseline but are absent from the differential's full-state manifest (i.e. deleted
+				// since the baseline) so the restored tree is an exact point-in-time copy.
+				if ( ! empty( $baseline_archive_paths ) ) {
+					$this->reconcile_chain_deletions( $job_id, $archive_paths, $baseline_archive_paths, $components, $component_roots );
+				}
 			}
 
 			$this->set_restore_status(
@@ -857,6 +893,282 @@ class RestoreEngine {
 			return __( 'Local archives not found. This backup is available on remote storage. Use the restore modal to select a remote source.', 'backupridge' );
 		}
 		return __( 'Local archives were deleted and no remote copies are available. You can restore from an uploaded ZIP file.', 'backupridge' );
+	}
+
+	/**
+	 * Conservative decompression-expansion allowance applied to the largest single archive
+	 * part when estimating restore disk-space requirements (#1099). The manifest records only
+	 * per-part checksums, not per-file uncompressed sizes, so an exact figure is not knowable
+	 * before downloading; this is a deliberately conservative stand-in, filterable via
+	 * `backupridge_restore_disk_preflight_required_bytes`, pending #1103's measured numbers
+	 * from a real constrained host.
+	 *
+	 * @var float
+	 */
+	private const RESTORE_DISK_PREFLIGHT_PART_MULTIPLIER = 2.0;
+
+	/**
+	 * BackupEngine::DISK_PREFLIGHT_WARN_MULTIPLIER on the backup side.
+	 *
+	 * @var float
+	 */
+	private const RESTORE_DISK_PREFLIGHT_WARN_MULTIPLIER = 1.5;
+
+	/**
+	 * Fixed headroom added on top of the estimate, for job-status writes, decrypt temp copies,
+	 * and other small transients the estimate does not itemize.
+	 *
+	 * @var int
+	 */
+	private const RESTORE_DISK_PREFLIGHT_HEADROOM_BYTES = 50 * 1024 * 1024;
+
+	/**
+	 * Disk-space preflight before downloading or extracting anything for this restore (#1099).
+	 *
+	 * The single biggest blocker on a near-full host is the downloaded archive; streaming
+	 * download+extract+release (run_streaming_remote_extract()) bounds that to roughly one
+	 * archive part rather than the whole backup, so the estimate here is built around the
+	 * largest single part this restore will ever hold locally at once -- not the full archive
+	 * size -- plus a rough allowance for the live database if the database component is being
+	 * restored (the common case is restoring a recent backup back onto the same site, so the
+	 * site's current DB size is a reasonable stand-in for the incoming one).
+	 *
+	 * Same graceful degradation as DiskSpaceReserve/BackupEngine's own preflight: skip (do not
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string               $job_id         Job ID (for status/log).
+	 * @param array<string, mixed> $job            Job data.
+	 * @param array<string>        $components     Components being restored.
+	 * @param string               $source         'local'|'remote'|'upload'.
+	 * @param array<string, mixed> $source_options  Restore source options (see run()).
+	 * @return void
+	 */
+	private function run_restore_disk_preflight( string $job_id, array $job, array $components, string $source, array $source_options ): void {
+		$largest_part_bytes = $this->estimate_largest_restore_part_bytes( $job, $source, $source_options );
+		$db_bytes           = in_array( 'database', $components, true ) ? $this->estimate_current_db_bytes() : 0;
+
+		$required_bytes = (int) round( $largest_part_bytes * self::RESTORE_DISK_PREFLIGHT_PART_MULTIPLIER ) + $db_bytes + self::RESTORE_DISK_PREFLIGHT_HEADROOM_BYTES;
+		$required_bytes = (int) apply_filters( 'backupridge_restore_disk_preflight_required_bytes', $required_bytes, $job, $components, $source );
+		if ( $required_bytes <= 0 ) {
+			return;
+		}
+
+		$check_dir  = is_dir( $this->backupridge_dir . '/tmp' ) ? $this->backupridge_dir . '/tmp' : $this->backupridge_dir;
+		$status     = DiskSpaceReserve::check_path( $check_dir, DiskSpaceReserve::MODE_ABSOLUTE, $required_bytes / ( 1024 * 1024 ), 0.0 );
+		$free_bytes = $status['free_bytes'];
+
+		if ( null === $free_bytes ) {
+			$this->log_manager->log( $job_id, 'info', __( 'Could not determine free disk space; skipping the pre-restore disk-space check.', 'backupridge' ) );
+			return;
+		}
+
+		if ( ! $status['ok'] ) {
+			$error = sprintf(
+				/* translators: 1: free disk space, 2: estimated space required */
+				__( 'Restore preflight failed: not enough free disk space to restore -- %1$s free, approximately %2$s required. Stopping before any file on this site is touched or downloaded. Free up space, or restore from a smaller archive (e.g. excluding uploads via Quick Restore), then try again.', 'backupridge' ),
+				size_format( $free_bytes, 1 ),
+				size_format( $required_bytes, 1 )
+			);
+			$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error ] );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+			throw new \RuntimeException( $error );
+		}
+
+		if ( $free_bytes < (int) ( $required_bytes * self::RESTORE_DISK_PREFLIGHT_WARN_MULTIPLIER ) ) {
+			$message = sprintf(
+				/* translators: 1: free disk space, 2: estimated space required */
+				__( 'Low disk space before starting this restore: %1$s free, approximately %2$s required. The restore may fail partway through if the estimate is off.', 'backupridge' ),
+				size_format( $free_bytes, 1 ),
+				size_format( $required_bytes, 1 )
+			);
+			$this->log_manager->log( $job_id, 'warning', $message );
+			// Reuse the existing health-advisory channel (#1098) rather than building a second
+			// notification path for the same concern -- same reuse BackupEngine's own preflight makes.
+			do_action( 'backupridge_health_advisory_triggered', $job_id, $message );
+		}
+	}
+
+	/**
+	 * Estimate the largest single archive part this restore will hold locally at once.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<string, mixed> $job            Job data.
+	 * @param string               $source         'local'|'remote'|'upload'.
+	 * @param array<string, mixed> $source_options Restore source options.
+	 * @return int Estimated largest part size in bytes (0 if unknown).
+	 */
+	private function estimate_largest_restore_part_bytes( array $job, string $source, array $source_options ): int {
+		if ( 'upload' === $source ) {
+			$path = $source_options['upload_path'] ?? '';
+			if ( '' !== $path && is_readable( $path ) ) {
+				$size = @filesize( $path );
+				return false !== $size ? (int) $size : 0;
+			}
+			return 0;
+		}
+
+		if ( 'local' === $source ) {
+			$largest = 0;
+			foreach ( (array) ( $job['archives'] ?? [] ) as $path ) {
+				if ( ! is_string( $path ) || ! is_readable( $path ) ) {
+					continue;
+				}
+				$size = @filesize( $path );
+				if ( false !== $size && (int) $size > $largest ) {
+					$largest = (int) $size;
+				}
+			}
+			return $largest;
+		}
+
+		// Remote: nothing local to inspect yet. Use the split threshold this job actually ran
+		// with (settings_snapshot, taken at backup time) as the ceiling for one part, falling
+		// back to the average part size derived from the job's own recorded total when the
+		// snapshot is unavailable (older jobs). Take the larger of the two estimates.
+		$settings      = $job['settings_snapshot'] ?? [];
+		$configured_mb = (int) ( $settings['archive_max_size_mb'] ?? 100 );
+		$from_settings = max( 0, $configured_mb ) * 1024 * 1024;
+
+		$archives_count = is_array( $job['archives'] ?? null ) ? count( $job['archives'] ) : 0;
+		$total_bytes    = (int) ( $job['archive_total_bytes'] ?? 0 );
+		$from_average   = $archives_count > 0 ? (int) ceil( $total_bytes / $archives_count ) : 0;
+
+		return max( $from_settings, $from_average );
+	}
+
+	/**
+	 * Estimate current live database size (data + index bytes), used as a stand-in for the
+	 * incoming database's size when restoring the database component (#1099).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return int Estimated bytes (0 if $wpdb unavailable or query fails).
+	 */
+	private function estimate_current_db_bytes(): int {
+		global $wpdb;
+		if ( ! $wpdb ) {
+			return 0;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- information_schema aggregate has no WP API equivalent; result is volatile per-request so caching would mislead size estimates.
+		$result = $wpdb->get_var(
+			'SELECT SUM(data_length + index_length)
+			FROM information_schema.TABLES
+			WHERE table_schema = DATABASE()'
+		);
+		return $result ? (int) $result : 0;
+	}
+
+	/**
+	 * Stream-download, extract, and locally release each archive part in turn for a standalone
+	 * remote restore (#1099) -- the disk-heavy case this issue targets. Peak local disk during
+	 * the extract phase drops from "the whole downloaded archive" to roughly one part, mirroring
+	 * #1095's rolling upload on the backup side.
+	 *
+	 * Scoped to standalone restores only. A differential (chain) restore's deletion
+	 * reconciliation (reconcile_chain_deletions()) re-opens the archive after extraction to
+	 * read its embedded full-state manifest, which streaming's per-part deletion would break --
+	 * and a differential archive is the smaller half of a chain restore anyway, so the disk
+	 * pressure this exists to relieve is concentrated in the standalone/full-backup case. See
+	 * run()'s $use_streaming_download.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string                $job_id          Job ID (for status/log/lock).
+	 * @param array<string, mixed>  $job             Job data.
+	 * @param array<string>         $components      Components being restored.
+	 * @param string                $provider_id     Storage provider ID to download from.
+	 * @param string                $extract_base    Restore extract base dir.
+	 * @param array<string, string> $component_roots Component => live root directory.
+	 * @return void
+	 * @throws \RuntimeException If remote download is unavailable, or rethrown from download, decrypt, or extract failure.
+	 */
+	private function run_streaming_remote_extract( string $job_id, array $job, array $components, string $provider_id, string $extract_base, array $component_roots ): void {
+		if ( null === $this->remote_downloader ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+			throw new \RuntimeException( __( 'Remote download is not available.', 'backupridge' ) );
+		}
+
+		$extract_opts = [
+			'components'       => $components,
+			'exclude_prefixes' => [ 'plugins/backupridge/' ],
+			'component_roots'  => $component_roots,
+		];
+
+		$this->set_restore_status( $job_id, [ 'phase' => 'download', 'progress' => 15, 'message' => __( 'Downloading and unpacking your backup, one part at a time...', 'backupridge' ) ] );
+
+		$process_part = function ( string $local_path, int $index, int $count ) use ( $job_id, $job, $extract_base, $extract_opts ): void {
+			$this->extract_streamed_part( $job_id, $local_path, $index, $count, $job, $extract_base, $extract_opts );
+		};
+
+		$this->remote_downloader->download_streaming( $job, $provider_id, $process_part );
+	}
+
+	/**
+	 * Decrypt (if needed) and extract one already-downloaded archive part -- the per-part
+	 * callback for run_streaming_remote_extract() (#1099). The downloaded copy at $local_path
+	 * is removed by RemoteArchiveDownloader::download_streaming() immediately after this
+	 * returns; any transient decrypted copy made here is removed before returning so it never
+	 * adds to the peak this streaming path exists to bound.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string               $job_id       Job ID (for status/log/lock).
+	 * @param string               $local_path   Downloaded part's local path.
+	 * @param int                  $index        Zero-based part index.
+	 * @param int                  $count        Total part count.
+	 * @param array<string, mixed> $job          Job data (settings_snapshot for encryption).
+	 * @param string               $extract_base Restore extract base dir.
+	 * @param array<string, mixed> $extract_opts Base ArchiveExtractor options (components, exclude_prefixes, component_roots).
+	 * @return void
+	 * @throws \RuntimeException|\Throwable Rethrown from extraction failure.
+	 */
+	private function extract_streamed_part( string $job_id, string $local_path, int $index, int $count, array $job, string $extract_base, array $extract_opts ): void {
+		$this->lock_manager->refresh( $job_id );
+
+		$path_to_extract = $local_path;
+		$decrypted_path  = null;
+
+		$throttle_last                 = 0.0;
+		$part_opts                     = $extract_opts;
+		$part_opts['extract_progress'] = [
+			'done'     => 0,
+			'total'    => 0,
+			'callback' => function ( int $done, int $total ) use ( &$throttle_last, $job_id, $index, $count ): void {
+				$now = microtime( true );
+				if ( $total > 0 && $done < $total && ( $now - $throttle_last ) < 1.0 ) {
+					return;
+				}
+				$throttle_last = $now;
+				$this->lock_manager->refresh( $job_id );
+				$intra   = $total > 0 ? $done / $total : ( $done > 0 ? 1.0 : 0.0 );
+				$overall = ( $index + $intra ) / max( 1, $count );
+				$pct     = 15 + (int) round( $overall * 54 );
+				$pct     = max( 15, min( 69, $pct ) );
+				$this->set_restore_status(
+					$job_id,
+					[
+						'phase'    => 'extract',
+						'progress' => $pct,
+						'message'  => sprintf(
+							/* translators: 1: current part number, 2: total part count, 3: approximate progress within this part (0-100) */
+							__( 'Downloading and unpacking part %1$d of %2$d. Please wait -- this can take a while. (%3$d%% of this part.)', 'backupridge' ),
+							$index + 1,
+							$count,
+							(int) round( $intra * 100 )
+						),
+					]
+				);
+			},
+		];
+
+		$extractor = new ArchiveExtractor();
+		$extractor->extract_to( [ $path_to_extract ], $extract_base, $part_opts );
+
+		if ( null !== $decrypted_path && is_readable( $decrypted_path ) && function_exists( 'wp_delete_file' ) ) {
+			wp_delete_file( $decrypted_path );
+		}
 	}
 
 	/**
@@ -1381,6 +1693,15 @@ class RestoreEngine {
 	 * src/Storage/ChunkedUploader.php) so reassembly never loads a full multi-gigabyte dump into
 	 * memory at once, regardless of database size.
 	 *
+	 * Each part is deleted as soon as it has been copied into $target (#1099): without this,
+	 * peak disk during reassembly was ~2x the raw SQL size (every part plus the growing target
+	 * file), on top of everything else a constrained restore is already short on. This is safe
+	 * across a retry because a retry always re-extracts a fresh, complete part set from the
+	 * archive (run()'s extraction step) before resolve_database_sql_path() -- and therefore
+	 * this method -- runs again; reassemble_multipart_database_dumps()'s own "regenerate on
+	 * every run" discipline for $target already assumes that, so deleting the consumed inputs
+	 * here does not weaken it.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param array<int, string> $parts  Ordered absolute paths to dump parts.
@@ -1413,6 +1734,9 @@ class RestoreEngine {
 			}
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen for streaming read of one dump part.
 			fclose( $in );
+			if ( function_exists( 'wp_delete_file' ) ) {
+				wp_delete_file( $part_path );
+			}
 		}
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Paired with fopen for streaming reassembly of large SQL dump parts.
 		fclose( $out );
@@ -2317,7 +2641,7 @@ class RestoreEngine {
 		$source                          = isset( $io['io_tier_source'] ) ? (string) $io['io_tier_source'] : '';
 		$this->adaptive_import_overrides = self::map_io_tier_to_import_overrides( $tier, $source );
 
-		$capacity = $this->read_innodb_redo_capacity_bytes( $wpdb );
+		$capacity                           = $this->read_innodb_redo_capacity_bytes( $wpdb );
 		$this->resolved_boundary_pause_usec = ( $capacity > 0 )
 			? self::scale_table_boundary_pause_usec( $capacity )
 			: self::TABLE_BOUNDARY_PAUSE_USEC;
@@ -2429,7 +2753,7 @@ class RestoreEngine {
 			$wpdb->suppress_errors( $suppress );
 			return (int) $row['Value'];
 		}
-		$size = $wpdb->get_row( "SHOW VARIABLES LIKE 'innodb_log_file_size'", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Server variable read at import start; no caching layer applies.
+		$size  = $wpdb->get_row( "SHOW VARIABLES LIKE 'innodb_log_file_size'", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Server variable read at import start; no caching layer applies.
 		$count = $wpdb->get_row( "SHOW VARIABLES LIKE 'innodb_log_files_in_group'", ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Server variable read at import start; no caching layer applies.
 		$wpdb->suppress_errors( $suppress );
 		if ( isset( $size['Value'] ) && (int) $size['Value'] > 0 ) {

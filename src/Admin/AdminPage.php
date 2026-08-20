@@ -33,6 +33,8 @@ class AdminPage {
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_settings_drift_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_parallel_uploads_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_error_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_approve_capped_retention_pass' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_capped_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_performance_suggestions_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_disable_performance_suggestions_notice' ], 1 );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
@@ -44,6 +46,7 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_performance_suggestions_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_review_request_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_capped_notice' ] );
 
 		\add_filter(
 			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
@@ -523,6 +526,139 @@ class AdminPage {
 	}
 
 	/**
+	 * Show an actionable notice for the most recent capped-but-converging retention pass,
+	 * backed by {@see \BackupRidge\Storage\RetentionCappedNotifier} (#1060).
+	 *
+	 * Deliberately distinct from {@see maybe_show_retention_error_notice()}: the deletion cap
+	 * capping a pass to the oldest half (#1055) is a legitimate backlog draining by design, not
+	 * a failure needing investigation, so this names what's still deferred and offers a one-click
+	 * override instead of reading as a generic warning.
+	 *
+	 * Dismissal is keyed to the notice's own timestamp, matching the failure notice: a user who
+	 * dismisses today's still sees a later pass's, but not the same one twice.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_retention_capped_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+
+		$capped = \BackupRidge\Storage\RetentionCappedNotifier::get_last_capped();
+		if ( null === $capped ) {
+			return;
+		}
+
+		$dismissed_time = (int) \get_user_meta( \get_current_user_id(), 'backupridge_retention_capped_notice_dismissed_time', true );
+		if ( $dismissed_time === $capped['time'] ) {
+			return;
+		}
+
+		$deferred_count = \count( $capped['deferred_stems'] );
+		$message        = \sprintf(
+			/* translators: 1: storage destination name, 2: number of backups deleted this pass, 3: number of backups deferred, 4: comma-separated list of deferred backup names. */
+			\__( 'Retention on "%1$s" is converging: this pass pruned the oldest %2$d overdue backup(s), deferring %3$d more to upcoming passes (%4$s). This is expected for a large backlog and needs no action -- or prune them all now.', 'backupridge' ),
+			$capped['provider'],
+			$capped['capped_count'],
+			$deferred_count,
+			\implode( ', ', $capped['deferred_stems'] )
+		);
+
+		$approve_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_approve_capped_retention', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_approve_capped_retention'
+		);
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_retention_capped', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_dismiss_retention_capped'
+		);
+		?>
+		<div class="notice notice-info is-dismissible backupridge-retention-capped-notice">
+			<p><?php echo \esc_html( $message ); ?></p>
+			<p>
+				<a href="<?php echo \esc_url( $approve_url ); ?>" class="button button-primary">
+					<?php \esc_html_e( 'Prune deferred backups now', 'backupridge' ); ?>
+				</a>
+				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
+					<?php \esc_html_e( 'Dismiss', 'backupridge' ); ?>
+				</a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Approve a capped retention pass (#1060): re-runs retention for the destination named in
+	 * the stored notice with the deletion cap overridden for this one pass, via
+	 * {@see \BackupRidge\Storage\StorageManager::approve_capped_retention_pass()}.
+	 *
+	 * The destination acted on comes from the server-stored notice, never from the request, so
+	 * this can only ever prune the exact backlog the admin was just shown -- not an arbitrary
+	 * provider_id a request could otherwise supply.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return void
+	 */
+	public function handle_approve_capped_retention_pass(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_approve_capped_retention'] ) || '1' !== $_GET['backupridge_approve_capped_retention'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_approve_capped_retention' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+
+		$capped = \BackupRidge\Storage\RetentionCappedNotifier::get_last_capped();
+		if ( null !== $capped ) {
+			$manager = \BackupRidge\Storage\StorageManager::create_minimal();
+			if ( null !== $manager ) {
+				$manager->approve_capped_retention_pass( $capped['provider_id'] );
+			}
+			\BackupRidge\Storage\RetentionCappedNotifier::clear();
+		}
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
+		exit;
+	}
+
+	/**
+	 * Persist dismissal of the capped-retention-pass admin notice, keyed to that specific
+	 * pass's timestamp so a later one still surfaces.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_retention_capped_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_retention_capped'] ) || '1' !== $_GET['backupridge_dismiss_retention_capped'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_retention_capped' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$capped       = \BackupRidge\Storage\RetentionCappedNotifier::get_last_capped();
+		$dismiss_time = null !== $capped ? $capped['time'] : \time();
+		\update_user_meta( \get_current_user_id(), 'backupridge_retention_capped_notice_dismissed_time', $dismiss_time );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
+		exit;
+	}
+
+	/**
 	 * Show a dismissible nudge to enable parallel destination uploads (#659): the
 	 * default stays off (see ParallelUploadCoordinator's class doc and epic #370)
 	 * until #656's loopback-dispatch coverage lands, but a site that already has a
@@ -679,7 +815,7 @@ class AdminPage {
 		<div class="notice notice-info backupridge-performance-suggestions-notice">
 			<p><strong><?php \esc_html_e( 'Performance suggestion', 'backupridge' ); ?></strong></p>
 			<p>
-				<?php \esc_html_e( 'Nothing is wrong -- your backups are working. Measured evidence from recent backups suggests these settings could be tuned for this host:', 'backupridge' ); ?>
+				<?php \esc_html_e( 'Nothing is wrong -- your backups are working. Recent backups show this server is slower than your current settings assume, so these changes are worth considering. Each one says where its value came from:', 'backupridge' ); ?>
 			</p>
 			<ul class="backupridge-performance-suggestions-notice__list">
 				<?php foreach ( $lines as $line ) : ?>
@@ -1608,11 +1744,12 @@ class AdminPage {
 	 */
 	private function get_dashboard_list_preferences(): array {
 		$default_filters      = [
-			'status'     => [],
-			'date_from'  => '',
-			'date_to'    => '',
-			'components' => [],
-			'storage'    => '',
+			'status'        => [],
+			'date_from'     => '',
+			'date_to'       => '',
+			'components'    => [],
+			'storage'       => '',
+			'show_fileless' => false,
 		];
 		$default_sort         = [
 			'column'    => 'date',
@@ -1643,7 +1780,8 @@ class AdminPage {
 				$allowed_comp          = [ 'database', 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
 				$filters['components'] = \array_values( \array_map( 'strval', \array_intersect( $f['components'], $allowed_comp ) ) );
 			}
-			$filters['storage'] = isset( $f['storage'] ) && \is_string( $f['storage'] ) ? \sanitize_text_field( $f['storage'] ) : '';
+			$filters['storage']       = isset( $f['storage'] ) && \is_string( $f['storage'] ) ? \sanitize_text_field( $f['storage'] ) : '';
+			$filters['show_fileless'] = ! empty( $f['show_fileless'] );
 		}
 
 		$sort = $default_sort;
@@ -2156,12 +2294,32 @@ class AdminPage {
 			'progress_eta_completed'        => \__( 'Completed', 'backupridge' ),
 			'progress_eta_almost_done'      => \__( 'Almost done', 'backupridge' ),
 			'progress_eta_calculating'        => \__( 'Calculating...', 'backupridge' ),
-			'progress_eta_based_on_speed'     => \__( 'Based on current speed; may vary.', 'backupridge' ),
+			/* translators: 1: duration such as "~14m", 2: current phase label such as "Uploading" */
+			'progress_eta_phase_format'      => \__( '%1$s left in %2$s', 'backupridge' ),
+			'progress_eta_based_on_speed'     => \__( 'Based on file-processing throughput this phase; may vary.', 'backupridge' ),
+			'progress_eta_based_on_upload_speed' => \__( 'Based on recent upload throughput to remote destinations; may vary.', 'backupridge' ),
+			'progress_eta_last_estimate'      => \__( 'Last estimate; awaiting fresh data.', 'backupridge' ),
 			'progress_eta_will_appear'        => \__( 'ETA will appear once enough data is available.', 'backupridge' ),
+			// #1081: distinguish a genuinely stalled/degraded backup from ordinary "still
+			// gathering evidence" -- both used to render as an identical "Calculating..." shrug.
+			'progress_eta_degraded'           => \__( 'Running slower than usual', 'backupridge' ),
+			'progress_eta_degraded_title'     => \__( 'Throughput has dropped; the backup is continuing but taking longer than typical.', 'backupridge' ),
 			'progress_speed_avg_title'      => \__( 'Average speed since backup started.', 'backupridge' ),
 			'progress_speed_upload_title'   => \__( 'Current upload speed.', 'backupridge' ),
 			/* translators: 1: parts uploaded, 2: total parts, 3: data uploaded, 4: total data */
 			'progress_uploaded_format'      => \__( '%1$d / %2$d parts · %3$s / %4$s', 'backupridge' ),
+			/* translators: 1: current destination number, 2: total destinations, 3: destination label, 4: parts uploaded to this destination, 5: total parts for this destination, 6: parts uploaded across every destination, 7: total parts across every destination */
+			'progress_uploaded_destination_format' => \__( 'Destination %1$d of %2$d (%3$s) · %4$d / %5$d parts · %6$d / %7$d total', 'backupridge' ),
+			'progress_destinations_show'     => \__( 'Show destination breakdown', 'backupridge' ),
+			'progress_destinations_hide'     => \__( 'Hide destination breakdown', 'backupridge' ),
+			'progress_destination_pending'   => \__( 'Waiting…', 'backupridge' ),
+			/* translators: %s: duration such as "3m" or "1h 5m" */
+			'progress_destination_done_in'   => \__( 'done in %s', 'backupridge' ),
+			'progress_destination_failed'    => \__( 'Failed', 'backupridge' ),
+			/* translators: %s: destination label */
+			'announcer_destination_complete' => \__( '%s destination complete.', 'backupridge' ),
+			/* translators: %s: destination label */
+			'announcer_destination_failed'   => \__( '%s destination failed.', 'backupridge' ),
 			'progress_resumptions_frequent' => \__( 'Frequent resumptions are normal for large backups.', 'backupridge' ),
 			'announcer_backup_complete'     => \__( 'Backup complete.', 'backupridge' ),
 			/* translators: 1: phase label, 2: percentage */
@@ -2169,7 +2327,6 @@ class AdminPage {
 
 			// Dashboard: network / polling toasts.
 			'session_expired_login'     => \__( 'Session expired. Please log in again.', 'backupridge' ),
-			'backup_in_progress_leave_warning' => \__( 'A backup is currently running. Leaving this page may interrupt monitoring.', 'backupridge' ),
 			'connection_lost_retrying'  => \__( 'Connection lost. Retrying…', 'backupridge' ),
 			'connection_problem_retrying' => \__( 'Connection problem. Retrying…', 'backupridge' ),
 

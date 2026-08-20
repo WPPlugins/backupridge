@@ -176,6 +176,40 @@ class ResumptionManager {
 	private $max_attempts;
 
 	/**
+	 * Disk reserve mode: DiskSpaceReserve::MODE_ABSOLUTE or MODE_PERCENTAGE (#1102).
+	 *
+	 * @var string
+	 */
+	private $disk_reserve_mode = DiskSpaceReserve::MODE_ABSOLUTE;
+
+	/**
+	 * Disk reserve amount in MB (absolute mode).
+	 *
+	 * @var float
+	 */
+	private $disk_reserve_value_mb = 1024.0;
+
+	/**
+	 * Disk reserve amount in percent, 0-100 (percentage mode).
+	 *
+	 * @var float
+	 */
+	private $disk_reserve_value_percent = 10.0;
+
+	/**
+	 * User-declared host quota in MB; 0 = auto-detect via disk_total_space() (#1102).
+	 *
+	 * @var int
+	 */
+	private $disk_reserve_manual_quota_mb = 0;
+
+	/**
+	 * Result of the most recent disk_reserve_exceeded() check, for callers that need
+	 *
+	 */
+	private $last_disk_reserve_status = null;
+
+	/**
 	 * Consecutive self-call failures counter (persisted via transient).
 	 *
 	 * @var int
@@ -315,6 +349,13 @@ class ResumptionManager {
 		$this->max_interval = (int) ( $settings['resume_interval_max'] ?? 900 );
 		$this->max_attempts = (int) ( $settings['resume_max_attempts'] ?? 50 );
 
+		$this->disk_reserve_mode            = ( DiskSpaceReserve::MODE_PERCENTAGE === ( $settings['disk_reserve_mode'] ?? '' ) )
+			? DiskSpaceReserve::MODE_PERCENTAGE
+			: DiskSpaceReserve::MODE_ABSOLUTE;
+		$this->disk_reserve_value_mb        = (float) ( $settings['disk_reserve_value_mb'] ?? 1024 );
+		$this->disk_reserve_value_percent   = (float) ( $settings['disk_reserve_value_percent'] ?? 10 );
+		$this->disk_reserve_manual_quota_mb = (int) ( $settings['disk_reserve_manual_quota_mb'] ?? 0 );
+
 		$this->last_activity_time = $this->clock->microtime();
 		$this->self_call_failures = (int) \get_transient( 'backupridge_self_call_failures' );
 
@@ -355,6 +396,41 @@ class ResumptionManager {
 			return false;
 		}
 		return $this->timeout->is_approaching_timeout();
+	}
+
+	/**
+	 * Check whether the local volume holding $path has fallen below the configured
+	 * disk-space reserve (#1102): a continuously enforced floor, complementary to
+	 * the one-shot #1094 preflight estimate, since actual compression ratio, site
+	 * growth, and other processes on the host can all make a passed preflight wrong
+	 * in the direction that matters.
+	 *
+	 * Callers that get true back should stop cleanly at the next safe checkpoint
+	 * (mirroring how should_resume() is already handled) rather than writing on into
+	 * the reserve and hitting ENOSPC. get_last_disk_reserve_status() gives the
+	 * hand-off.
+	 *
+	 * @param string $path Directory on the volume to check (e.g. the job's temp dir).
+	 */
+	public function disk_reserve_exceeded( string $path ): bool {
+		if ( ! $this->allow_resumption ) {
+			return false;
+		}
+		$this->last_disk_reserve_status = DiskSpaceReserve::check_path(
+			$path,
+			$this->disk_reserve_mode,
+			$this->disk_reserve_value_mb,
+			$this->disk_reserve_value_percent,
+			$this->disk_reserve_manual_quota_mb
+		);
+		return ! $this->last_disk_reserve_status['ok'];
+	}
+
+	/**
+	 *
+	 */
+	public function get_last_disk_reserve_status(): ?array {
+		return $this->last_disk_reserve_status;
 	}
 
 	/**

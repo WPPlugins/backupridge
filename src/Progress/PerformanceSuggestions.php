@@ -181,9 +181,31 @@ class PerformanceSuggestions {
 	}
 
 	/**
+	 * Knobs whose suggested *target* is derived from this host's own measurement,
+	 * rather than being a fixed preset constant (#962).
+	 *
+	 * Only archive_max_size_mb qualifies: it comes from
+	 * ArchiveOperationEstimator's measured close throughput. Every knob
+	 * detect_io_constrained_drift() reports is the io_constrained preset's
+	 * constant, identical for every host at or below the 10 MB/s threshold -- the
+	 * measurement decides *whether* to suggest, never *what* to suggest.
+	 *
+	 * @since 1.39.1
+	 * @var array<int, string>
+	 */
+	private const MEASURED_TARGET_KNOBS = [ 'archive_max_size_mb' ];
+
+	/**
 	 * Build one human-readable "Setting name from X to Y" line per suggested
 	 * knob, using the same label/unit formatting the health-advisory disclosure
 	 * uses (#957/#1028) so the two tiers describe the same settings identically.
+	 *
+	 * Each line also states where its target came from (#962). Before this, the
+	 * notice introduced every suggestion as "measured evidence", which was true of
+	 * exactly one of them; a user who checked what the others actually do would
+	 * find fixed constants and conclude the recommendation engine does not
+	 * understand its own settings. Saying which is which costs a clause and keeps
+	 * the measured recommendation trustworthy.
 	 *
 	 * @since 1.37.2
 	 *
@@ -193,12 +215,25 @@ class PerformanceSuggestions {
 	public static function describe( array $suggestions ): array {
 		$lines = [];
 		foreach ( $suggestions as $knob => $values ) {
-			$lines[] = sprintf(
+			$change = sprintf(
 				/* translators: %1$s: setting name as shown on the Settings page, %2$s: currently saved value, %3$s: suggested value. */
 				__( '%1$s from %2$s to %3$s', 'backupridge' ),
 				SettingsKnobFormatter::label( $knob ),
 				SettingsKnobFormatter::format_value( $knob, $values['current'] ),
 				SettingsKnobFormatter::format_value( $knob, $values['suggested'] )
+			);
+
+			$basis = in_array( $knob, self::MEASURED_TARGET_KNOBS, true )
+				/* translators: appended to a suggested settings change whose target value was calculated from this site's own measurements. */
+				? __( 'calculated from this server\'s measured backup speed', 'backupridge' )
+				/* translators: appended to a suggested settings change whose target value is a fixed safer default, not a calculated one. */
+				: __( 'a safer standard value for slow servers, not calculated from your measurements', 'backupridge' );
+
+			$lines[] = sprintf(
+				/* translators: %1$s: "Setting name from X to Y", %2$s: short phrase saying where the suggested value came from. */
+				__( '%1$s -- %2$s', 'backupridge' ),
+				$change,
+				$basis
 			);
 		}
 		return $lines;

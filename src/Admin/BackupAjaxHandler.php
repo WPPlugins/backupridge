@@ -252,12 +252,15 @@ class BackupAjaxHandler extends AjaxHandler {
 				: (float) ( $status['bytes_per_second'] ?? 0 );
 		}
 
+		// StatusManager::estimate_completion_time() (#1078) is already the single source
+		// for remaining_time: it is phase-aware (upload routes through the evidence-guarded
+		// rolling projection instead of the frozen files-phase byte counters) and applies the
+		// same evidence/cap guards this used to re-derive here. Recomputing from
+		// bytes_total/bytes_processed was dead weight -- that condition is false for the
+		// ends), the one phase where remaining_time is reliably null (#1081).
 		$remaining_time = $status['remaining_time'] ?? null;
 		if ( 'complete' === $current_phase ) {
 			$remaining_time = 0;
-		} elseif ( null === $remaining_time && $elapsed_time >= StatusManager::ETA_MIN_ELAPSED_SECONDS && $bytes_per_second > 0 && $bytes_total > $bytes_processed ) {
-			$remaining_time = (int) \ceil( ( $bytes_total - $bytes_processed ) / $bytes_per_second );
-			$remaining_time = min( $remaining_time, StatusManager::ETA_MAX_REMAINING_SECONDS );
 		}
 
 		$response = [
@@ -305,6 +308,16 @@ class BackupAjaxHandler extends AjaxHandler {
 			$response['upload_bytes_total'] = (int) $status['upload_bytes_total'];
 			$response['upload_parts_done']  = (int) ( $status['upload_parts_done'] ?? 0 );
 			$response['upload_parts_total'] = (int) $status['upload_parts_total'];
+		}
+		// Per-destination upload breakdown (#1082): additive alongside the fields above --
+		// absent until StorageManager's first archive_started/completed call of the upload
+		// phase has reported at least one destination, so the JS can fall back to the single
+		// flattened row when this key is missing (older status options mid-resumption, or a
+		// single-destination job where the breakdown is redundant).
+		if ( isset( $status['upload_destinations_total'] ) && (int) $status['upload_destinations_total'] > 0 ) {
+			$response['upload_destinations_total'] = (int) $status['upload_destinations_total'];
+			$response['upload_destinations_done']  = (int) ( $status['upload_destinations_done'] ?? 0 );
+			$response['upload_destinations']       = array_values( (array) ( $status['upload_destinations'] ?? [] ) );
 		}
 		if ( null !== $size_bytes ) {
 			$response['size_bytes'] = $size_bytes;

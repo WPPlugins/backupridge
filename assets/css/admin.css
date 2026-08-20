@@ -426,6 +426,18 @@ a.backupridge-btn--secondary:focus-visible {
   color: var(--backupridge-warning);
 }
 
+/* ── Retention "will be pruned next" marker in backup history (#1091) ── */
+.backupridge-badge--retention-delete {
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  padding: 1px var(--backupridge-space-sm);
+  vertical-align: baseline;
+  background: var(--backupridge-bg-hover);
+  color: var(--backupridge-text-secondary);
+}
+
 /* ── Tiered retention (GFS) settings block (#414) ── */
 .backupridge-retention-gfs-grid {
   display: grid;
@@ -2820,6 +2832,101 @@ body[class*="wbp"] #wpfooter {
 
 .backupridge-status-detail__value {
   color: var(--backupridge-text-primary);
+}
+
+/* ── Per-Destination Upload Breakdown (#1083) ── */
+.backupridge-upload-destinations {
+  margin: 0 0 var(--backupridge-space-sm);
+}
+
+.backupridge-upload-destinations__toggle {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--backupridge-primary);
+  font-size: var(--backupridge-font-body);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.backupridge-upload-destinations__toggle:hover {
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-upload-destinations__list {
+  list-style: none;
+  margin: var(--backupridge-space-xs) 0 0;
+  padding: var(--backupridge-space-xs);
+  background: var(--backupridge-bg-code);
+  border: 1px solid var(--backupridge-border);
+  border-radius: var(--backupridge-radius-md);
+}
+
+.backupridge-upload-destination {
+  display: grid;
+  grid-template-columns: 1.2em 1fr auto auto 4em auto;
+  align-items: center;
+  gap: var(--backupridge-space-xs);
+  padding: 2px 0;
+  font-size: var(--backupridge-font-body);
+}
+
+.backupridge-upload-destination__icon {
+  text-align: center;
+}
+
+.backupridge-upload-destination--complete .backupridge-upload-destination__icon {
+  color: var(--backupridge-success);
+}
+
+.backupridge-upload-destination--failed .backupridge-upload-destination__icon,
+.backupridge-upload-destination--failed .backupridge-upload-destination__status {
+  color: var(--backupridge-error);
+}
+
+.backupridge-upload-destination--active .backupridge-upload-destination__icon {
+  color: var(--backupridge-primary);
+}
+
+.backupridge-upload-destination--pending {
+  opacity: 0.6;
+}
+
+.backupridge-upload-destination__label {
+  color: var(--backupridge-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backupridge-upload-destination__parts,
+.backupridge-upload-destination__bytes,
+.backupridge-upload-destination__status {
+  color: var(--backupridge-text-secondary);
+  white-space: nowrap;
+}
+
+.backupridge-upload-destination__bar {
+  display: block;
+  width: 4em;
+  height: 6px;
+  background: var(--backupridge-border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.backupridge-upload-destination__bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--backupridge-primary);
+}
+
+.backupridge-upload-destination--complete .backupridge-upload-destination__bar-fill {
+  background: var(--backupridge-success);
+}
+
+.backupridge-upload-destination--failed .backupridge-upload-destination__bar-fill {
+  background: var(--backupridge-error);
 }
 
 /* ── Log Viewer (Compact) ── */

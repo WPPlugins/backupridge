@@ -131,6 +131,29 @@ class SettingsManager {
 			// Max seconds per request before hand-off (self-call); keeps each request under host limit.
 			'resumption_slice_seconds' => 45,
 
+			// volume holding uploads/backupridge/tmp and .../backups, independent of the #1094
+			// one-shot preflight estimate. 'absolute' is the safer default -- percentage mode
+			// is more dangerous on shared hosting where disk_total_space() often reports the
+			// underlying filesystem rather than the account's real quota (see
+			// Utils\DiskSpaceReserve). disk_reserve_manual_quota_mb, when set, is used as the
+			// percentage-mode denominator in place of the (possibly wrong) detected total.
+			'disk_reserve_mode'            => 'absolute',
+			'disk_reserve_value_mb'        => 1024,
+			'disk_reserve_value_percent'   => 10,
+			'disk_reserve_manual_quota_mb' => 0,
+
+			// Rolling (low-disk) upload mode (#1095): upload each archive part to every
+			// configured remote destination and delete it locally as soon as it closes,
+			// instead of building the whole archive locally first. Off by default and only
+			// ever engaged with this explicitly turned on -- a failed upload part-way through
+			// a rolling backup means the earlier, already-deleted parts cannot be recovered
+			// locally, trading a safe "backup failed, try again" outcome for a small chance of
+			// "no usable backup" in exchange for making an otherwise-impossible backup
+			// possible on a host too small to hold the whole archive at once. Requires at
+			// least one non-local remote destination; refuses to engage with a local
+			// destination configured (see BackupEngine's disk preflight).
+			'rolling_upload_enabled' => false,
+
 			// Job management.
 			'overlap_detection_window' => 30,
 			'stale_job_threshold'     => 900,
@@ -867,7 +890,7 @@ class SettingsManager {
 			],
 			'io_constrained' => [
 				'label'       => \__( 'IO-constrained (≤10 MB/s)', 'backupridge' ),
-				'description' => \__( 'For very slow disks: prioritize fewer resumptions and fewer archive parts to maximize throughput.', 'backupridge' ),
+				'description' => \__( 'For very slow disks: long segments, paced writes that yield to live site traffic, and small database and archive chunks. Trades speed for finishing reliably.', 'backupridge' ),
 				'settings'    => $baselines['io_constrained'],
 			],
 			'large_site' => [
@@ -1155,6 +1178,7 @@ class SettingsManager {
 			'pre_update_snapshot_enabled',
 			'pre_update_snapshot_include_database',
 			'pre_update_snapshot_protect_themes_core',
+			'rolling_upload_enabled',
 		];
 
 		foreach ( $boolean_fields as $field ) {
@@ -1250,6 +1274,9 @@ class SettingsManager {
 			'resume_max_attempts'          => 1,
 			'file_batch_size'              => 1,
 			'resumption_slice_seconds'    => 0,
+			'disk_reserve_value_mb'        => 1,
+			'disk_reserve_value_percent'   => 0,
+			'disk_reserve_manual_quota_mb' => 0,
 			'overlap_detection_window'     => 1,
 			'stale_job_threshold'          => 60,
 			'max_concurrent_backups'        => 1,
@@ -1307,6 +1334,20 @@ class SettingsManager {
 			$validated['backup_intensity'] = \in_array( $intensity, $valid_intensities, true ) ? $intensity : 'unrestricted';
 		}
 
+		// Validate disk_reserve_mode (#1102): unknown values fall back to 'absolute', the
+		// safer of the two -- see the default's doc comment for why percentage mode is the
+		// more dangerous one to silently apply on a stale/unrecognized value.
+		if ( isset( $input['disk_reserve_mode'] ) ) {
+			$valid_modes                    = [ 'absolute', 'percentage' ];
+			$mode                           = \sanitize_text_field( (string) $input['disk_reserve_mode'] );
+			$validated['disk_reserve_mode'] = \in_array( $mode, $valid_modes, true ) ? $mode : 'absolute';
+		}
+
+		// Validate disk_reserve_value_percent (0-100).
+		if ( isset( $validated['disk_reserve_value_percent'] ) ) {
+			$validated['disk_reserve_value_percent'] = min( 100, max( 0, (int) $validated['disk_reserve_value_percent'] ) );
+		}
+
 		// Validate max_concurrent_backups (1-3).
 		if ( isset( $input['max_concurrent_backups'] ) ) {
 			$validated['max_concurrent_backups'] = min( 3, max( 1, absint( $input['max_concurrent_backups'] ) ) );
@@ -1344,6 +1385,8 @@ class SettingsManager {
 			'download_rate_limit_kbs'      => 1048576,
 			'exclude_files_larger_than_mb' => 10240,
 			'incremental_max_generations'  => 365,
+			'disk_reserve_value_mb'        => 1048576, // 1 TB.
+			'disk_reserve_manual_quota_mb' => 104857600, // 100 TB.
 		];
 		foreach ( $upper_bounds as $field => $max ) {
 			if ( isset( $validated[ $field ] ) && (int) $validated[ $field ] > $max ) {
@@ -1438,6 +1481,18 @@ class SettingsManager {
 			unset( $sanitized['filename_template'] );
 		}
 
+
+		// whole block -- both its "not Pro" and "is Pro" branches -- is deleted wholesale by
+		// toggles above: unlike an explicit opt-in toggle, 'mysqldump'/'auto' never promise
+		// mysqldump will run -- DatabaseBackup::export() already falls back to PHP export
+		// gracefully when it can't. Erroring here would also wrongly block unrelated saves
+		// (e.g. "Apply recommended settings" merges the current stored db_method back through
+		// validate()) whenever a stale mysqldump/auto value from before a license lapse is
+		// still on file. Silent coercion is sufficient and self-heals the stored value.
+		$mysqldump_export_allowed = false;
+		if ( ! $mysqldump_export_allowed && \in_array( $sanitized['db_method'] ?? '', [ 'mysqldump', 'auto' ], true ) ) {
+			$sanitized['db_method'] = 'php';
+		}
 
 		// Cap resume_max_attempts at 2000 to match UI max (settings form and docs).
 		if ( isset( $sanitized['resume_max_attempts'] ) ) {
@@ -1757,10 +1812,16 @@ class SettingsManager {
 	 *
 	 * through to the count-mode return below, matching "retention_mode is ignored, not
 	 *
+	 * @since 1.40.0 Accepts an optional `$settings` override so callers can resolve the policy a
+	 *                candidate settings array (not yet, or never, persisted) would produce -- e.g.
+	 *                comparing the previous and about-to-be-saved policy at save time (#1090).
+	 *
+	 * @param array<string, mixed>|null $settings Optional settings to resolve against instead of the
+	 *                                             currently-persisted option. Defaults to null (current).
 	 * @return array{mode: string, retention_count?: int, retention_gfs?: array<string,int>} Effective retention policy.
 	 */
-	public static function get_effective_retention_policy(): array {
-		$settings = ( new self() )->get_all();
+	public static function get_effective_retention_policy( ?array $settings = null ): array {
+		$settings = $settings ?? ( new self() )->get_all();
 		$defaults = self::get_defaults();
 
 		$mode  = isset( $settings['retention_mode'] ) ? (string) $settings['retention_mode'] : $defaults['retention_mode'];
@@ -1783,11 +1844,15 @@ class SettingsManager {
 	 * through one code path with no `if ( gfs )` branch (#413).
 	 *
 	 * @since 1.30.0
+	 * @since 1.40.0 Accepts an optional `$settings` override, forwarded to
+	 *               {@see get_effective_retention_policy()} (#1090).
 	 *
+	 * @param array<string, mixed>|null $settings Optional settings to resolve against instead of the
+	 *                                             currently-persisted option. Defaults to null (current).
 	 * @return array{last:int,daily:int,weekly:int,monthly:int,yearly:int} Retention spec.
 	 */
-	public static function get_effective_retention_spec(): array {
-		$policy = self::get_effective_retention_policy();
+	public static function get_effective_retention_spec( ?array $settings = null ): array {
+		$policy = self::get_effective_retention_policy( $settings );
 
 		if ( 'gfs' === $policy['mode'] && isset( $policy['retention_gfs'] ) ) {
 			return $policy['retention_gfs'];

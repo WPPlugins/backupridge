@@ -190,6 +190,27 @@ class HostPerformanceProfile {
 	private const EFFECTIVE_ARCHIVE_MAX_SIZE_MB_BASIS_OPTION_KEY = 'backupridge_host_effective_archive_max_size_mb_basis';
 
 	/**
+	 * Option key for the slice budget (in seconds) the persisted effective
+	 * archive_max_size_mb was actually derived against (#961).
+	 *
+	 * The value is slice-relative, not absolute: at 2.0 s/MB a 45 s slice supports
+	 * ~10 MB while a 240 s slice supports ~53 MB
+	 * (ArchiveOperationEstimator::compute_safety_cap_bytes()). Without this context a
+	 * consumer that *changes* the slice -- exactly what
+	 * HostCapabilityDetector::suggest_settings() does when it recommends the
+	 * io_constrained baseline's 240 s -- silently min()s in a number from a different
+	 * regime, recommending ~5x more parts than its own suggested slice needs.
+	 *
+	 * Zero (or absent) means "not slice-derived": PerformanceSuggestions records a
+	 * throughput-optimal size (#739) that no slice budget produced, and re-deriving
+	 * that against a slice would discard evidence the slice has no bearing on.
+	 * Written on every record so the context can never outlive the value it describes.
+	 *
+	 * @var string
+	 */
+	private const EFFECTIVE_ARCHIVE_MAX_SIZE_MB_SLICE_OPTION_KEY = 'backupridge_host_effective_archive_max_size_mb_slice';
+
+	/**
 	 * Option key prefix for a metric's observation count (#1027/#1008 item 3):
 	 * how many samples have ever been blended into it, so a display can
 	 * distinguish a ceiling learned from one anomalous night from one backed by
@@ -293,13 +314,21 @@ class HostPerformanceProfile {
 	private const RECOVERY_MARGIN_MULTIPLIER = 1.5;
 
 	/**
-	 * Consecutive materially-above-window tolerated samples required before the kill
-	 * window is allowed to recover a step (#1008). Mirrors "sustained" in the issue:
-	 * one lucky slice must not erase a real ceiling, only a run of them.
+	 * Materially-above-window tolerated samples (since the last kill or recovery
+	 * step) required before the kill window is allowed to recover a step (#1008).
+	 * Mirrors "sustained" in the issue: one lucky slice must not erase a real
+	 * ceiling, only a run of them.
+	 *
+	 * Was 5 when a below-margin sample still reset the streak and the count was
+	 * therefore consecutive; after #1133 removed that reset, the count became
+	 * "since the last kill" and the safety load sits with the margin, the 60/40
+	 * blend, and the kill reset -- so 3 keeps the "sustained, material" bar while
+	 * recovering a sample-starved host (differential-heavy schedules produce few
+	 * qualifying hand-offs) in fewer baseline days per step (#1144).
 	 *
 	 * @var int
 	 */
-	private const RECOVERY_STREAK_THRESHOLD = 5;
+	private const RECOVERY_STREAK_THRESHOLD = 3;
 
 	/**
 	 * Record a slice the host was observed to *tolerate*: it ran for most of its
@@ -365,6 +394,17 @@ class HostPerformanceProfile {
 	 * toward the tolerated sample via the same 60/40 weighting as every other metric
 	 * here, and the streak resets so the next recovery step needs its own run.
 	 *
+	 * A sample below the margin is deliberately left untouched rather than treated
+	 * as counter-evidence (#1133): it says only that this particular hand-off wasn't
+	 * long enough to count, not that the host is stricter than the streak so far has
+	 * shown. Hand-off length is anchored to the slice/interval cadence, so short
+	 * hand-offs interleave with long ones as a matter of course; resetting on every
+	 * one of them left the streak requiring 5 *consecutive* samples out of a mixed
+	 * distribution, which converged on recovering one step above the floor and then
+	 * stalling, regardless of how far past the window the host actually tolerated.
+	 * Only a kill -- recorded in record_kill_window_ceiling_sample() -- is real
+	 * counter-evidence against a streak in progress.
+	 *
 	 * @since 1.37.1
 	 *
 	 * @param float $seconds Seconds the tolerated slice ran for before handing off.
@@ -373,7 +413,6 @@ class HostPerformanceProfile {
 	private static function maybe_recover_kill_window( float $seconds ): void {
 		$existing = self::read( self::KILL_WINDOW_OPTION_KEY );
 		if ( null === $existing || $seconds < $existing * self::RECOVERY_MARGIN_MULTIPLIER ) {
-			\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
 			return;
 		}
 
@@ -529,14 +568,21 @@ class HostPerformanceProfile {
 	 *                      Empty string leaves the previously recorded basis (if any)
 	 *                      untouched -- callers that never learned a basis do not
 	 *                      overwrite one an earlier call already established.
+	 * @param float  $slice_seconds Optional. The slice budget this value was derived
+	 *                      against (#961). Zero means the value is not slice-derived
+	 *                      (a throughput optimum, #739). Unlike $basis this is written
+	 *                      on every call, including as zero: the context describes
+	 *                      *this* value, so a stale one left behind would make a
+	 *                      throughput-derived number look slice-relative.
 	 * @return void
 	 */
-	public static function record_effective_archive_max_size_mb( int $mb, string $basis = '' ): void {
+	public static function record_effective_archive_max_size_mb( int $mb, string $basis = '', float $slice_seconds = 0.0 ): void {
 		if ( $mb <= 0 ) {
 			return;
 		}
 		\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY, $mb, false );
 		\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY, \time(), false );
+		\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_SLICE_OPTION_KEY, max( 0.0, $slice_seconds ), false );
 		if ( '' !== $basis ) {
 			\update_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_BASIS_OPTION_KEY, $basis, false );
 		}
@@ -730,6 +776,26 @@ class HostPerformanceProfile {
 	}
 
 	/**
+	 * Get the slice budget the freshest effective_archive_max_size_mb was derived
+	 * against, or null when that value is not slice-derived at all (#961).
+	 *
+	 * A caller about to *replay* the recorded cap into a recommendation that changes
+	 * the slice must consult this first: a non-null value means the number only holds
+	 * for that slice length and has to be re-derived for whichever slice the
+	 * recommendation proposes, rather than min()-ed in as an absolute ceiling.
+	 *
+	 * @since 1.39.1
+	 * @return float|null Slice budget in seconds, or null when absent/stale/not slice-derived.
+	 */
+	public static function get_fresh_effective_archive_max_size_mb_slice_seconds(): ?float {
+		if ( ! self::is_fresh( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY ) ) {
+			return null;
+		}
+		$value = \get_option( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_SLICE_OPTION_KEY, null );
+		return \is_numeric( $value ) && (float) $value > 0.0 ? (float) $value : null;
+	}
+
+	/**
 	 * Get the last observed loopback probe status, regardless of staleness.
 	 *
 	 * @since 1.33.0
@@ -788,6 +854,7 @@ class HostPerformanceProfile {
 			'effective_archive_max_size_mb_updated'  => self::updated_at_iso( self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY ),
 			'effective_archive_max_size_mb_sample_count' => self::get_effective_archive_max_size_mb_sample_count(),
 			'effective_archive_max_size_mb_basis'    => self::get_fresh_effective_archive_max_size_mb_basis(),
+			'effective_archive_max_size_mb_slice_seconds' => self::get_fresh_effective_archive_max_size_mb_slice_seconds(),
 		];
 	}
 
@@ -824,6 +891,7 @@ class HostPerformanceProfile {
 			self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_OPTION_KEY,
 			self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_UPDATED_OPTION_KEY,
 			self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_BASIS_OPTION_KEY,
+			self::EFFECTIVE_ARCHIVE_MAX_SIZE_MB_SLICE_OPTION_KEY,
 			self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY,
 		];
 		foreach ( $option_keys as $key ) {

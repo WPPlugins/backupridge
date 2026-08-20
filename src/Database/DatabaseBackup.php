@@ -76,7 +76,7 @@ class DatabaseBackup {
 	 * @param array<string, mixed> $settings    Optional. Override settings (e.g. job settings_snapshot). When non-empty, used for db_method, db_table_exclusions, etc.
 	 * @param callable|null        $abort_check Optional. Callable(): bool; when true, PHP export aborts and throws BackupAbortedException.
 	 * @return string Path to the completed SQL file.
-	 * @throws \RuntimeException When db_method is mysqldump and mysqldump fails.
+	 * @throws \RuntimeException When db_method is mysqldump, mysqldump export is licensed, and mysqldump fails.
 	 */
 	public function export( string $job_id, string $output_file, array $settings = [], ?callable $abort_check = null ): string {
 		$resolved = ! empty( $settings ) ? array_merge( $this->get_default_db_settings(), $settings ) : $this->get_settings();
@@ -84,7 +84,10 @@ class DatabaseBackup {
 
 		$this->status->set_phase( 'db' );
 
-		if ( 'mysqldump' === $method || 'auto' === $method ) {
+		// regardless of a stale db_method setting from a previous Pro trial or downgrade.
+		$mysqldump_allowed = false;
+
+		if ( $mysqldump_allowed && ( 'mysqldump' === $method || 'auto' === $method ) ) {
 			if ( $this->mysqldump->is_available() ) {
 				$this->status->log( $job_id, 'info', 'Using mysqldump for database export' );
 				$result = $this->mysqldump->export( $output_file );

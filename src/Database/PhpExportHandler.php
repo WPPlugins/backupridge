@@ -83,6 +83,13 @@ class PhpExportHandler {
 	private $file_handle;
 
 	/**
+	 * Directory holding the output file, for the disk-space reserve check (#1102).
+	 *
+	 * @var string
+	 */
+	private $output_dir = '';
+
+	/**
 	 * Optional connection factory for testing (returns a database connection object).
 	 *
 	 * @var callable|null
@@ -315,6 +322,7 @@ class PhpExportHandler {
 		if ( ! is_dir( $dir ) ) {
 			mkdir( $dir, 0755, true );
 		}
+		$this->output_dir = $dir;
 
 		$this->file_handle = fopen( $output_file, $is_resume ? 'ab' : 'wb' );
 		if ( false === $this->file_handle ) {
@@ -326,7 +334,7 @@ class PhpExportHandler {
 			$this->open_connection();
 			$server_version = $this->connection ? $this->connection->get_server_info() : '';
 			$host           = $this->connection ? $this->connection->host_info : '';
-			fwrite( $this->file_handle, $this->get_header_string( $host, $server_version ) );
+			$this->write( $this->get_header_string( $host, $server_version ) );
 		} else {
 			$this->open_connection();
 		}
@@ -349,6 +357,10 @@ class PhpExportHandler {
 				$this->save_and_abort( $job_id, $checkpoints );
 			}
 			if ( $this->resumption->should_resume() ) {
+				$this->save_and_resume( $job_id, $checkpoints );
+			}
+			if ( $this->disk_reserve_exceeded() ) {
+				$this->log_disk_reserve_stop( $job_id );
 				$this->save_and_resume( $job_id, $checkpoints );
 			}
 			$offset      = (int) ( $checkpoints[ $cp_key ]['offset'] ?? 0 );
@@ -394,17 +406,91 @@ class PhpExportHandler {
 		if ( $this->resumption->should_resume() ) {
 			$this->save_and_resume( $job_id, $checkpoints );
 		}
+		if ( $this->disk_reserve_exceeded() ) {
+			$this->log_disk_reserve_stop( $job_id );
+			$this->save_and_resume( $job_id, $checkpoints );
+		}
 		$this->emit_views_triggers_events_routines();
-		fwrite( $this->file_handle, $this->get_footer_string() );
+		$this->write( $this->get_footer_string() );
+
+		if ( ! fclose( $this->file_handle ) ) {
+			$this->file_handle = null;
+			throw new \RuntimeException( 'Failed to close SQL export file (buffered data may not have reached disk): ' . $output_file );
+		}
+		$this->file_handle = null;
+
+		$this->assert_dump_complete( $output_file );
+
 		$checkpoints['db_complete'] = true;
 		OptionPersistence::persist_with_retry( 'backupridge_checkpoints_' . $job_id, $checkpoints, false );
 
-		fclose( $this->file_handle );
-		$this->file_handle = null;
 		$this->close_connection();
 		return $output_file;
 	}
 	// phpcs:enable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber
+
+	/**
+	 * Sanity-check a finished dump before it is trusted.
+	 *
+	 * A short write anywhere upstream (disk full, quota hit) truncates the
+	 * file mid-statement; a truncated dump never reaches {@see get_footer_string()},
+	 * so checking for that string catches the failure with one seek+read,
+	 * independent of whether every write site was correctly instrumented (#1097).
+	 *
+	 * @param string $output_file Absolute path to the completed SQL file.
+	 * @return void
+	 * @throws \RuntimeException When the file is missing, empty, or missing its footer.
+	 */
+	private function assert_dump_complete( string $output_file ): void {
+		if ( ! file_exists( $output_file ) ) {
+			throw new \RuntimeException( 'SQL export file is missing or empty after export: ' . $output_file );
+		}
+		$size = filesize( $output_file );
+		if ( false === $size || 0 === $size ) {
+			throw new \RuntimeException( 'SQL export file is missing or empty after export: ' . $output_file );
+		}
+
+		$footer   = $this->get_footer_string();
+		$tail_len = strlen( $footer );
+		$handle   = fopen( $output_file, 'rb' );
+		if ( false === $handle ) {
+			throw new \RuntimeException( 'Could not reopen SQL export file to verify completion: ' . $output_file );
+		}
+		fseek( $handle, -1 * min( $tail_len, $size ), SEEK_END );
+		$tail = fread( $handle, $tail_len );
+		fclose( $handle );
+
+		if ( false === $tail || $footer !== $tail ) {
+			throw new \RuntimeException( 'SQL export file is missing its closing footer and is likely truncated (disk full?): ' . $output_file );
+		}
+	}
+
+	/**
+	 * Write to the export file handle, failing loudly on a short or failed write.
+	 *
+	 * Fwrite() can return fewer bytes than requested (or false) when the
+	 * underlying volume is full or over quota; letting that pass silently is
+	 * how a truncated dump gets reported as a successful backup (#1097).
+	 *
+	 * @param string $data Bytes to write.
+	 * @return void
+	 * @throws \RuntimeException When fwrite() fails or writes fewer bytes than given.
+	 */
+	private function write( string $data ): void {
+		if ( '' === $data ) {
+			return;
+		}
+		$written = fwrite( $this->file_handle, $data );
+		if ( false === $written || $written < strlen( $data ) ) {
+			throw new \RuntimeException(
+				sprintf(
+					'Short write to SQL export file (%s of %d bytes) -- disk may be full.',
+					false === $written ? 'failed' : (string) $written,
+					strlen( $data )
+				)
+			);
+		}
+	}
 
 	/**
 	 * Get list of table names (natural sort)
@@ -454,10 +540,10 @@ class PhpExportHandler {
 		$cp_key = 'db_table_' . $table;
 
 		if ( 0 === $start_offset ) {
-			fwrite( $this->file_handle, $this->build_drop_table_statement( $table ) );
+			$this->write( $this->build_drop_table_statement( $table ) );
 			$create = $this->get_create_table( $table );
 			if ( '' !== $create ) {
-				fwrite( $this->file_handle, $create . ";\n" );
+				$this->write( $create . ";\n" );
 			}
 		}
 
@@ -503,7 +589,7 @@ class PhpExportHandler {
 					$buffer     .= $prefix . implode( ',', $stmt_tuples ) . ";\n";
 					$stmt_tuples = [];
 					if ( strlen( $buffer ) >= $buffer_limit ) {
-						fwrite( $this->file_handle, $buffer );
+						$this->write( $buffer );
 						$buffer = '';
 					}
 				}
@@ -532,6 +618,12 @@ class PhpExportHandler {
 				$this->flush_buffer( $buffer );
 				$this->save_and_resume( $job_id, $checkpoints );
 			}
+			if ( $this->disk_reserve_exceeded() ) {
+				$checkpoints[ $cp_key ] = [ 'offset' => $offset + $this->chunk_size, 'completed' => false ];
+				$this->flush_buffer( $buffer );
+				$this->log_disk_reserve_stop( $job_id );
+				$this->save_and_resume( $job_id, $checkpoints );
+			}
 
 			if ( $row_count < $this->chunk_size ) {
 				break;
@@ -539,7 +631,7 @@ class PhpExportHandler {
 			$offset += $this->chunk_size;
 		}
 		if ( '' !== $buffer ) {
-			fwrite( $this->file_handle, $buffer );
+			$this->write( $buffer );
 		}
 		$checkpoints[ $cp_key ] = [ 'offset' => 0, 'completed' => true ];
 	}
@@ -556,7 +648,7 @@ class PhpExportHandler {
 	 */
 	private function flush_buffer( string &$buffer ): void {
 		if ( '' !== $buffer && $this->file_handle ) {
-			fwrite( $this->file_handle, $buffer );
+			$this->write( $buffer );
 			$buffer = '';
 		}
 	}
@@ -676,7 +768,7 @@ class PhpExportHandler {
 				$create->free();
 				if ( $r && isset( $r[1] ) ) {
 					$stmt = preg_replace( '/DEFINER\s*=\s*[^\s]+/i', 'DEFINER=CURRENT_USER', $r[1] );
-					fwrite( $this->file_handle, $stmt . ";\n" );
+					$this->write( $stmt . ";\n" );
 				}
 			}
 		}
@@ -707,7 +799,7 @@ class PhpExportHandler {
 				$r = $create->fetch_array( \MYSQLI_NUM );
 				$create->free();
 				if ( $r && isset( $r[2] ) ) {
-					fwrite( $this->file_handle, "DELIMITER ;;\n" . $r[2] . ";;\nDELIMITER ;\n" );
+					$this->write( "DELIMITER ;;\n" . $r[2] . ";;\nDELIMITER ;\n" );
 				}
 			}
 		}
@@ -737,7 +829,7 @@ class PhpExportHandler {
 				$r = $create->fetch_array( \MYSQLI_NUM );
 				$create->free();
 				if ( $r && isset( $r[3] ) ) {
-					fwrite( $this->file_handle, $r[3] . ";\n" );
+					$this->write( $r[3] . ";\n" );
 				}
 			}
 		}
@@ -810,7 +902,7 @@ class PhpExportHandler {
 		$r = $create->fetch_array( \MYSQLI_NUM );
 		$create->free();
 		if ( $r && isset( $r[2] ) ) {
-			fwrite( $this->file_handle, "DELIMITER ;;\n" . $r[2] . ";;\nDELIMITER ;\n" );
+			$this->write( "DELIMITER ;;\n" . $r[2] . ";;\nDELIMITER ;\n" );
 		}
 	}
 
@@ -828,6 +920,40 @@ class PhpExportHandler {
 		}
 		OptionPersistence::persist_with_retry( 'backupridge_checkpoints_' . $job_id, $checkpoints, false );
 		$this->resumption->schedule_resumption( $job_id );
+	}
+
+	/**
+	 * Check the disk-space reserve (#1102) against the volume holding the output file.
+	 *
+	 */
+	private function disk_reserve_exceeded(): bool {
+		if ( '' === $this->output_dir ) {
+			return false;
+		}
+		return $this->resumption->disk_reserve_exceeded( $this->output_dir );
+	}
+
+	/**
+	 * Log a distinct outcome for a disk-space-reserve hand-off (#1102), so an
+	 * operator reading the job log can tell it apart from a generic time-budget
+	 * resumption or the disk-full condition in #1096.
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	private function log_disk_reserve_stop( string $job_id ): void {
+		$reserve_status = $this->resumption->get_last_disk_reserve_status();
+		$free_bytes     = $reserve_status['free_bytes'] ?? null;
+		$message        = sprintf(
+			'Stopped SQL export to protect %s of reserved disk space (%s free); will resume once space is available.',
+			size_format( (int) ( $reserve_status['reserve_bytes'] ?? 0 ), 1 ),
+			null === $free_bytes ? 'unknown' : size_format( $free_bytes, 1 )
+		);
+		if ( null !== $this->log_manager ) {
+			$this->log_manager->log( $job_id, LogManager::LEVEL_WARNING, $message );
+		} elseif ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log( 'BackupRidge [' . $job_id . ']: ' . $message );
+		}
 	}
 
 	/**

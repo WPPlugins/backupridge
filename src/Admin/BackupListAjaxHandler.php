@@ -50,6 +50,19 @@ class BackupListAjaxHandler extends AjaxHandler {
 	private array $retention_reason_map = [];
 
 	/**
+	 * Job id => true for a job the current effective retention policy would delete on its next
+	 * cleanup pass, populated alongside $retention_tier_map by build_retention_tier_map() (#1091).
+	 * Unlike the tier map, this is populated in both count and GFS mode -- "this one goes next"
+	 * applies regardless of which policy shape produced it. A job never appears here if it is
+	 * pinned, the protected baseline, or the newest full backup: RetentionPreviewBuilder::preview()
+	 * already resolves those to STATUS_KEEP before this map is built, so no separate exclusion
+	 * list is needed on this side.
+	 *
+	 * @var array<string, true>
+	 */
+	private array $retention_will_delete_map = [];
+
+	/**
 	 * Register wp_ajax hooks for backup list, download, upload, and scan endpoints.
 	 *
 	 * @return void
@@ -81,11 +94,12 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$per_page = \absint( $_POST['per_page'] ?? $_GET['per_page'] ?? 10 );
 
 		$criteria = [
-			'status'     => \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['status'] ?? $_GET['status'] ?? [] ) ),
-			'date_from'  => \sanitize_text_field( \wp_unslash( $_POST['date_from'] ?? $_GET['date_from'] ?? '' ) ),
-			'date_to'    => \sanitize_text_field( \wp_unslash( $_POST['date_to'] ?? $_GET['date_to'] ?? '' ) ),
-			'components' => \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['components'] ?? $_GET['components'] ?? [] ) ),
-			'storage'    => \sanitize_text_field( \wp_unslash( $_POST['storage'] ?? $_GET['storage'] ?? '' ) ),
+			'status'        => \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['status'] ?? $_GET['status'] ?? [] ) ),
+			'date_from'     => \sanitize_text_field( \wp_unslash( $_POST['date_from'] ?? $_GET['date_from'] ?? '' ) ),
+			'date_to'       => \sanitize_text_field( \wp_unslash( $_POST['date_to'] ?? $_GET['date_to'] ?? '' ) ),
+			'components'    => \array_map( 'sanitize_text_field', (array) \wp_unslash( $_POST['components'] ?? $_GET['components'] ?? [] ) ),
+			'storage'       => \sanitize_text_field( \wp_unslash( $_POST['storage'] ?? $_GET['storage'] ?? '' ) ),
+			'show_fileless' => filter_var( \sanitize_text_field( \wp_unslash( $_POST['show_fileless'] ?? $_GET['show_fileless'] ?? '0' ) ), FILTER_VALIDATE_BOOLEAN ),
 		];
 		$sort     = [
 			'column'    => \sanitize_text_field( \wp_unslash( $_POST['sort_column'] ?? $_GET['sort_column'] ?? 'date' ) ),
@@ -287,11 +301,12 @@ class BackupListAjaxHandler extends AjaxHandler {
 			$components = \array_values( \array_map( 'sanitize_text_field', $filters['components'] ) );
 		}
 		$criteria = [
-			'status'     => $status,
-			'date_from'  => isset( $filters['date_from'] ) ? \sanitize_text_field( (string) $filters['date_from'] ) : '',
-			'date_to'    => isset( $filters['date_to'] ) ? \sanitize_text_field( (string) $filters['date_to'] ) : '',
-			'components' => $components,
-			'storage'    => isset( $filters['storage'] ) ? \sanitize_text_field( (string) $filters['storage'] ) : '',
+			'status'        => $status,
+			'date_from'     => isset( $filters['date_from'] ) ? \sanitize_text_field( (string) $filters['date_from'] ) : '',
+			'date_to'       => isset( $filters['date_to'] ) ? \sanitize_text_field( (string) $filters['date_to'] ) : '',
+			'components'    => $components,
+			'storage'       => isset( $filters['storage'] ) ? \sanitize_text_field( (string) $filters['storage'] ) : '',
+			'show_fileless' => ! empty( $filters['show_fileless'] ),
 		];
 
 		$all_jobs    = $this->load_formatted_backup_list( $criteria, $sort_column, $sort_direction );
@@ -339,9 +354,11 @@ class BackupListAjaxHandler extends AjaxHandler {
 
 	/**
 	 * Build the job_id => tier map used to badge Backup History rows with the GFS tier that
-	 * currently keeps them (#414). Only meaningful under GFS mode -- count mode returns an empty
-	 * map, since "keep last N" has no tiers to badge (matches the History UI, which shows no
-	 * badge at all outside GFS).
+	 * currently keeps them (#414), and populate $retention_will_delete_map with every job the
+	 * current effective policy would delete next (#1091) -- in both count and GFS mode. The tier
+	 * map itself stays GFS-only: "keep last N" has no tiers to badge (matches the History UI,
+	 * which shows no keep badge at all outside GFS), but a count-mode policy still has a delete
+	 * set worth surfacing.
 	 *
 	 * Runs the same read-only preview a Settings-page Preview click would run, against the
 	 * currently-saved effective policy (not unsaved form values -- this is for the already-saved
@@ -351,27 +368,38 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 * 'protected_baseline' tier's "(required by <date> differential)" detail.
 	 *
 	 * @since 1.35.0
+	 * @since 1.40.0 Populates $retention_will_delete_map in both count and GFS mode (#1091).
 	 *
 	 * @return array<string, string> job_id => 'daily'|'weekly'|'monthly'|'yearly'|'protected_baseline'.
 	 */
 	private function build_retention_tier_map(): array {
 		$policy = SettingsManager::get_effective_retention_policy();
-		if ( 'gfs' !== $policy['mode'] ) {
-			return [];
-		}
+		$spec   = SettingsManager::get_effective_retention_spec();
 
-		$spec    = SettingsManager::get_effective_retention_spec();
 		$builder = new RetentionPreviewBuilder( $this->task_manager );
 		$runs    = $builder->preview( $spec, \wp_timezone() );
 
+		$this->retention_will_delete_map = [];
+
 		$map = [];
 		foreach ( $runs as $run ) {
+			$job_id = $run['job_id'];
+
+			if ( RetentionPreviewBuilder::STATUS_DELETE === $run['status'] ) {
+				$this->retention_will_delete_map[ $job_id ] = true;
+				continue;
+			}
+
+			if ( 'gfs' !== $policy['mode'] ) {
+				continue;
+			}
+
 			$reason = (string) $run['reason'];
 			$tier   = $this->map_retention_reason_to_tier( $reason );
 			if ( null !== $tier ) {
-				$map[ $run['job_id'] ] = $tier;
+				$map[ $job_id ] = $tier;
 				if ( 'protected_baseline' === $tier && 0 === \strpos( $reason, RetentionPreviewBuilder::REASON_PROTECTED_BASELINE_PREFIX ) ) {
-					$this->retention_reason_map[ $run['job_id'] ] = $reason;
+					$this->retention_reason_map[ $job_id ] = $reason;
 				}
 			}
 		}
@@ -422,13 +450,32 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$date_to           = isset( $criteria['date_to'] ) ? (string) $criteria['date_to'] : '';
 		$components_filter = isset( $criteria['components'] ) && \is_array( $criteria['components'] ) ? $criteria['components'] : [];
 		$storage_filter    = isset( $criteria['storage'] ) ? (string) $criteria['storage'] : '';
+		$show_fileless     = ! empty( $criteria['show_fileless'] );
 
 		return \array_filter(
 			$jobs,
-			function ( $job ) use ( $status_filter, $date_from, $date_to, $components_filter, $storage_filter ) {
+			function ( $job ) use ( $status_filter, $date_from, $date_to, $components_filter, $storage_filter, $show_fileless ) {
 				if ( ! empty( $status_filter ) ) {
 					$job_status = $job['status'] ?? '';
 					if ( ! \in_array( $job_status, $status_filter, true ) ) {
+						return false;
+					}
+				}
+
+				// Pruned backups (#1106): a completed job that no longer has any files, locally
+				// or remotely (archive_count 0, no storage_status -- see format_job_for_display()),
+				// is not actionable (nothing to restore, verify, or download) and is hidden from
+				// the default view; its log remains reachable from the Logs page regardless,
+				// since the two are independently sourced. A pinned backup is never hidden here
+				// even if fileless -- the user explicitly asked to keep it, so a pin that somehow
+				// lost its files is exactly the kind of thing that should stay visible, not be
+				// swept away by a "no files" filter.
+				if ( ! $show_fileless && empty( $job['pinned'] ) ) {
+					$job_status = $job['status'] ?? '';
+					$is_pruned  = \in_array( $job_status, [ 'complete', 'complete_with_warnings' ], true )
+						&& 0 === (int) ( $job['archive_count'] ?? 0 )
+						&& empty( $job['storage_status'] );
+					if ( $is_pruned ) {
 						return false;
 					}
 				}
@@ -481,6 +528,11 @@ class BackupListAjaxHandler extends AjaxHandler {
 	/**
 	 * Apply sorting to job list with explicit parameters.
 	 *
+	 * Pinned backups (#1104) are always grouped first, ahead of unpinned ones, regardless of
+	 * $sort_column/$sort_direction -- a user pins a backup specifically to keep it easy to find,
+	 * which a column sort alone cannot guarantee once newer runs push it down the list. Within
+	 * each group (pinned, then unpinned) the normal column sort still applies.
+	 *
 	 * @param array<int, array<string, mixed>> $jobs            Jobs array.
 	 * @param string                           $sort_column     Sort column.
 	 * @param string                           $sort_direction  asc or desc.
@@ -491,6 +543,12 @@ class BackupListAjaxHandler extends AjaxHandler {
 		\usort(
 			$jobs,
 			function ( $a, $b ) use ( $sort_column, $sort_direction ) {
+				$a_pinned = ! empty( $a['pinned'] );
+				$b_pinned = ! empty( $b['pinned'] );
+				if ( $a_pinned !== $b_pinned ) {
+					return $a_pinned ? -1 : 1;
+				}
+
 				$result = 0;
 
 				switch ( $sort_column ) {
@@ -643,6 +701,12 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$job['retention_reason'] = ( '' !== $job_id && isset( $this->retention_reason_map[ $job_id ] ) )
 			? $this->retention_reason_map[ $job_id ]
 			: null;
+
+		// Retention delete marker (#1091): true when the current effective policy -- count or
+		// GFS -- would delete this run on its next cleanup pass. Never true for a pinned,
+		// protected-baseline, or newest-full-backup row; those resolve to STATUS_KEEP in
+		// RetentionPreviewBuilder::preview() before build_retention_tier_map() ever sees them.
+		$job['retention_will_delete'] = '' !== $job_id && isset( $this->retention_will_delete_map[ $job_id ] );
 
 		return $job;
 	}

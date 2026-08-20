@@ -115,9 +115,19 @@ class StatusManager {
 	 * Minimum total wall-clock seconds the evidence samples must span before an ETA
 	 * may be projected (#548), alongside {@see THROUGHPUT_MIN_SAMPLES_FOR_ETA}.
 	 *
+	 * Must not exceed THROUGHPUT_ROLLING_WINDOW * THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS
+	 * (#1078) -- that product is the most wall-clock time the rolling window can ever
+	 * accumulate at the sampler's own minimum cadence (each persist() samples at most
+	 * once every THROUGHPUT_SAMPLE_MIN_INTERVAL_SECONDS, and only the last
+	 * THROUGHPUT_ROLLING_WINDOW samples count as evidence). A threshold above that
+	 * product is unreachable in production regardless of how long a backup runs: a
+	 * field run at 611/620 parts and 11h39m elapsed still had a null ETA because the
+	 * old value (300s) sat above 5 * 30s = 150s. The invariant is asserted in
+	 * StatusManagerHealthAdvisorTest (#1079) so the constants cannot drift apart again.
+	 *
 	 * @var float
 	 */
-	private const THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS = 300.0;
+	private const THROUGHPUT_MIN_DURATION_FOR_ETA_SECONDS = 150.0;
 
 	/**
 	 * Maximum phase-progress percentage at which the health advisory may still
@@ -462,6 +472,18 @@ class StatusManager {
 		if ( isset( $existing['upload_parts_total'] ) ) {
 			$this->status['upload_parts_total'] = (int) $existing['upload_parts_total'];
 		}
+		// Preserve the per-destination upload breakdown (#1082) the same way, so it does not
+		// blank out for the segment between resumption start and StorageManager's first
+		// archive_started/completed call of the new segment.
+		if ( isset( $existing['upload_destinations_total'] ) ) {
+			$this->status['upload_destinations_total'] = (int) $existing['upload_destinations_total'];
+		}
+		if ( isset( $existing['upload_destinations_done'] ) ) {
+			$this->status['upload_destinations_done'] = (int) $existing['upload_destinations_done'];
+		}
+		if ( isset( $existing['upload_destinations'] ) && is_array( $existing['upload_destinations'] ) ) {
+			$this->status['upload_destinations'] = $existing['upload_destinations'];
+		}
 		// Preserve start_time so elapsed_time and bytes_per_second reflect total since job start, not just current segment.
 		if ( isset( $existing['start_time'] ) && (int) $existing['start_time'] > 0 ) {
 			$this->status['start_time'] = (int) $existing['start_time'];
@@ -733,6 +755,46 @@ class StatusManager {
 		// the bar backwards.
 		$existing                       = (float) ( $this->status['phase_progress'] ?? 0.0 );
 		$this->status['phase_progress'] = max( $existing, $computed );
+		$this->persist();
+	}
+
+	/**
+	 * Persist the per-destination upload-phase breakdown (#1082): which destinations are
+	 * pending/active/complete/failed, and each one's own parts/bytes progress. A sibling of
+	 * update_upload_progress() -- that method keeps the flattened phase-wide sum the
+	 * "Uploaded:" row reads today, this keeps the per-destination detail a multi-destination
+	 * job needs to say *which* destinations are done versus which one is still going.
+	 *
+	 * Callers (StorageManager, via the backupridge_upload_archive_started/completed and
+	 * backupridge_upload_provider_failed actions) re-derive the whole map fresh from
+	 * upload_state on every call rather than mutating one destination's row in place, so this
+	 * is idempotent across retries and resumption segments the same way the checkpoint itself
+	 * is.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<string, array<string, mixed>> $by_provider Provider ID => row (id, label, type,
+	 *                                                          state, parts_done, parts_total,
+	 *                                                          bytes_done, bytes_total, started_at,
+	 *                                                          bytes_per_second, error).
+	 * @return void
+	 */
+	public function update_upload_destinations( array $by_provider ): void {
+		$destinations = array_values( $by_provider );
+
+		$done = 0;
+		foreach ( $destinations as $row ) {
+			// "Done" means no further work will happen on this destination in this job run --
+			// a failed destination is not still in flight, even though it never reached
+			// 'complete'.
+			if ( in_array( $row['state'] ?? '', [ 'complete', 'failed' ], true ) ) {
+				++$done;
+			}
+		}
+
+		$this->status['upload_destinations_total'] = count( $destinations );
+		$this->status['upload_destinations_done']  = $done;
+		$this->status['upload_destinations']       = $destinations;
 		$this->persist();
 	}
 
@@ -1799,6 +1861,9 @@ class StatusManager {
 			'upload_bytes_total'         => 0,
 			'upload_parts_done'          => 0,
 			'upload_parts_total'         => 0,
+			'upload_destinations_total'  => 0,
+			'upload_destinations_done'   => 0,
+			'upload_destinations'        => [],
 			'throughput_history'         => [],
 			'archive_close_history'      => [],
 			'upload_part_history'        => [],

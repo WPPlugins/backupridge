@@ -200,16 +200,33 @@ class S3Provider extends AbstractProvider implements MultipartUploadInterface {
 	/**
 	 * Delete an object from S3.
 	 *
+	 * Unlike the other providers (#1150/#1161), S3's DeleteObject is idempotent by design --
+	 * it returns 204 for a key that is already gone, same as a key that existed -- so there is
+	 * no "already gone" case to special-case here. Only {@see AbstractProvider::$last_delete_error}
+	 * capture on a genuine failure is added, for the same retention-warning diagnostic as every
+	 * other provider.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $remote_path Remote object key.
 	 * @return bool True on success.
 	 */
 	public function delete_file( string $remote_path ): bool {
+		$this->last_delete_error = '';
+
 		$key      = $this->build_object_key( $remote_path );
 		$response = $this->make_request( 'DELETE', '/' . $key );
-		$code     = \wp_remote_retrieve_response_code( $response );
-		return 204 === (int) $code || 200 === (int) $code;
+		if ( \is_wp_error( $response ) ) {
+			$this->last_delete_error = $response->get_error_message();
+			return false;
+		}
+		$code = (int) \wp_remote_retrieve_response_code( $response );
+		if ( 204 === $code || 200 === $code ) {
+			return true;
+		}
+		$snippet                 = substr( (string) \wp_remote_retrieve_body( $response ), 0, 300 );
+		$this->last_delete_error = "HTTP {$code}: {$snippet}";
+		return false;
 	}
 
 	/**

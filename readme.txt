@@ -3,8 +3,8 @@
 Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
-Tested up to: 7.0
-Stable tag: 1.39.0
+Tested up to: 7.1
+Stable tag: 1.40.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -74,6 +74,8 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **System cron integration** — Managed system cron setup and WP-CLI commands for triggering and automating backups, instead of relying on WP-Cron.
 * **Custom filename templates** — Build filenames from placeholders (`{type}`, `{seq}`, and more) instead of a fixed prefix.
 * **Tiered (GFS) retention** — Grandfather-Father-Son backup retention: keep a shrinking set of daily, weekly, monthly, and yearly backups instead of only the most recent N, with per-schedule overrides and a live preview of exactly what a policy would keep and delete before you save it.
+* **Advanced webhooks** — Multiple webhook endpoints, each with its own URL, custom JSON/text payload templates, optional HMAC-SHA256 request signing and custom headers, automatic retries, and a phase-transition event fired as a job moves through the backup pipeline.
+* **Concurrent backups** — Run more than one backup job at a time instead of queueing them one after another.
 
 = Requirements =
 
@@ -170,7 +172,7 @@ Worked example: with daily scheduled backups and no tiered retention, a year of 
 
 = What is the difference between this plugin and BackupRidge Pro? =
 
-This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Pro](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, and push migration/staging.
+This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Pro](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, advanced webhooks, concurrent backups, and push migration/staging.
 
 = What happens to my backups if BackupRidge disappears? =
 
@@ -178,7 +180,7 @@ You keep everything. Backup archives are standard ZIP files containing your file
 
 = What WordPress and PHP versions are supported? =
 
-WordPress 6.7 or higher and PHP 8.0 or higher. The plugin is tested on WordPress 6.8, 6.9, and 7.0 with PHP 8.0 through 8.3.
+WordPress 6.7 or higher and PHP 8.0 or higher. The plugin is tested on WordPress 6.8, 6.9, 7.0, and 7.1 with PHP 8.0 through 8.3.
 
 = Is the backup directory protected from web access? =
 
@@ -286,6 +288,17 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.40.0 =
+**Uses far less disk space during backups, adds pre-flight disk-space checks, and closes several ways remote-storage retention cleanup could silently get stuck.**
+
+* Feature: Backups now release each part's local copy as soon as it finishes uploading, so a backup no longer needs enough free disk space to hold the whole archive at once — just one part.
+* Feature: Backups and restores now check available disk space before starting, and warn before a storage destination runs out of quota.
+* Feature: Backup History now shows which backups your retention policy will delete next, and a capped or delayed cleanup pass now tells you about it instead of failing silently.
+* Fix: Fixed several ways remote-storage retention cleanup could get stuck partway through, leaving old backups undeleted instead of being cleared.
+* Fix: The Free build's database-export option no longer appears available when it can't actually run — that's a Premium feature.
+* Change: Tested up to WordPress 7.1.
+* Security: License validation responses are now cryptographically verified by default, not just logged.
 
 = 1.39.0 =
 **More truthful progress during the upload phase, plus a display fix for storage-provider names.**

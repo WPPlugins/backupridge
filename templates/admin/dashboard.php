@@ -474,7 +474,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 						<span class="backupridge-status-detail__value" id="backupridge-status-processed">0 / 0</span>
 					</div>
 					<div class="backupridge-status-detail">
-						<strong title="<?php esc_attr_e( 'Total data archived across all components', 'backupridge' ); ?>"><?php esc_html_e( 'Data (archived):', 'backupridge' ); ?></strong>
+						<strong title="<?php esc_attr_e( 'Total source data read across all components (before compression)', 'backupridge' ); ?>"><?php esc_html_e( 'Data (source):', 'backupridge' ); ?></strong>
 						<span class="backupridge-status-detail__value" id="backupridge-status-data">0 B / 0 B</span>
 					</div>
 					<div class="backupridge-status-detail" id="backupridge-status-uploaded-row" style="display: none;">
@@ -500,6 +500,16 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 						<span class="backupridge-status-detail__value" id="backupridge-status-resumptions">— / —</span>
 					</div>
 				</div>
+			</div>
+
+			<!-- #1083: Per-destination upload breakdown, expandable. Hidden by single-destination
+			     jobs and collapsed to the plain Uploaded row above whenever upload_destinations_total
+			     is absent, 0, or 1 (backupridge-progress.js). -->
+			<div id="backupridge-upload-destinations" class="backupridge-upload-destinations" style="display: none;">
+				<button type="button" id="backupridge-upload-destinations-toggle" class="backupridge-upload-destinations__toggle" aria-expanded="false" aria-controls="backupridge-upload-destinations-list">
+					<?php esc_html_e( 'Show destination breakdown', 'backupridge' ); ?>
+				</button>
+				<ul id="backupridge-upload-destinations-list" class="backupridge-upload-destinations__list" hidden></ul>
 			</div>
 
 			<!-- F16: Paused-between-resumptions indicator (shown when status is stale > 60s) -->
@@ -720,6 +730,12 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 							<option value=""><?php esc_html_e( 'All Storage', 'backupridge' ); ?></option>
 							<option value="local"><?php esc_html_e( 'Local', 'backupridge' ); ?></option>
 						</select>
+					</div>
+					<div class="backupridge-filter-group">
+						<label class="backupridge-checkbox">
+							<input type="checkbox" id="backupridge-filter-show-fileless">
+							<span><?php esc_html_e( 'Show backups with no files', 'backupridge' ); ?></span>
+						</label>
 					</div>
 					<div class="backupridge-filter-actions">
 						<button type="button" class="backupridge-btn backupridge-btn--primary backupridge-btn--sm" id="backupridge-filter-apply">

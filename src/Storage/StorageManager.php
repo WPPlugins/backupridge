@@ -322,6 +322,11 @@ class StorageManager {
 		$archive_part_count  = count( $archive_paths );
 
 		$attemptable_destination_count = 0;
+		// Destination IDs that will actually attempt an upload, in job order (#1082) --
+		// same filter as the count above, kept as a list too so the per-destination
+		// progress breakdown never lists a disabled/not-found destination the phase
+		// totals already exclude.
+		$attemptable_destinations = [];
 		foreach ( $destinations as $destination_id ) {
 			$destination_config = $providers[ $destination_id ] ?? null;
 			if ( null === $destination_config && 'local' === $destination_id ) {
@@ -329,6 +334,7 @@ class StorageManager {
 			}
 			if ( null !== $destination_config && ( $destination_config['enabled'] ?? true ) ) {
 				++$attemptable_destination_count;
+				$attemptable_destinations[] = $destination_id;
 			}
 		}
 		$phase_bytes_total = $archive_total_bytes * $attemptable_destination_count;
@@ -457,6 +463,11 @@ class StorageManager {
 				$last_exception = null;
 				$succeeded      = false;
 				$last_provider  = null;
+				// Whether the most recent attempt's only outstanding part failures were multipart
+				// completion backoffs (#1041), not real errors -- see the attempt loop below. Read
+				// once the loop exits to decide whether this destination should spend its
+				// round/retry budget or just wait for the job's normal resumption cadence.
+				$last_attempt_deferred_only = false;
 
 				// A provider processed in a later segment may be a fresh start (first time
 				// reached) or a resume of a partial multipart upload. Flag which so the log
@@ -487,6 +498,49 @@ class StorageManager {
 					$this->mark_provider_status( $provider_id, 'unavailable' );
 					\do_action( 'backupridge_upload_provider_failed', $provider_id, $e, $job );
 					continue;
+				}
+
+				// because it never sees the partition as over keep-count -- so fail it now
+				// rather than spending the retry/backoff budget discovering that 30+ GB and
+				// several hours later via insufficient_space completion errors. Runs once per
+				// destination start (fresh or resumed), not per attempt, so it costs one API
+				// call rather than latency on every retry. get_quota() returns null for
+				// providers with no quota concept (S3-family) or on any lookup failure, and a
+				// null here is treated the same as "unknown" -- the upload is allowed to proceed
+				// rather than being blocked by a quota-check hiccup.
+				try {
+					$quota = $last_provider->get_quota();
+				} catch ( \Throwable $e ) {
+					$quota = null;
+				}
+				if ( null !== $quota ) {
+					$pending_now  = \array_values(
+						\array_filter(
+							(array) ( $job['archives'] ?? [] ),
+							static function ( $path ) use ( $upload_state, $completed_key ): bool {
+								return ! \in_array( $path, (array) ( $upload_state[ $completed_key ] ?? [] ), true );
+							}
+						)
+					);
+					$needed_bytes = $this->total_archive_size( $pending_now );
+					$free_bytes   = \max( 0, (int) $quota['total'] - (int) $quota['used'] );
+					if ( $needed_bytes > $free_bytes ) {
+						$retention_count = (int) ( $p_settings['retention_count'] ?? 3 );
+						$message         = $this->build_quota_shortfall_message( $provider_id, $config, $quota, $needed_bytes, $retention_count, $archive_total_bytes );
+						if ( \function_exists( 'backupridge_debug_log' ) ) {
+							\backupridge_debug_log(
+								\sprintf( 'StorageManager upload_all: provider %s quota pre-flight failed -- %s', $provider_id, $message )
+							);
+						}
+						$results[ $provider_id ] = [
+							'success'      => false,
+							'message'      => $message,
+							'remote_paths' => [],
+						];
+						$this->mark_provider_status( $provider_id, 'unavailable' );
+						\do_action( 'backupridge_upload_provider_failed', $provider_id, new \RuntimeException( $message ), $job );
+						continue;
+					}
 				}
 
 				for ( $attempt = 0; $attempt <= $p_max_retries; $attempt++ ) {
@@ -533,6 +587,10 @@ class StorageManager {
 						// basename => error message, for the parts that failed in this attempt.
 						// Collected rather than thrown so the remaining parts are still tried (#600).
 						$part_failures = [];
+						// Count of $part_failures entries that were completion-backoff defers, not
+						// real errors (#1041) -- see the ChunkedUploadCompletionDeferredException
+						// catch below.
+						$deferred_part_failures = 0;
 						foreach ( $job['archives'] ?? [] as $archive_path ) {
 							$remote         = $provider->get_remote_path( basename( $archive_path ) );
 							$remote_paths[] = $remote;
@@ -569,7 +627,7 @@ class StorageManager {
 							// a first attempt, a retry of a failed part, or a fresh resumption
 							// segment -- no separate add/subtract bookkeeping to keep in sync with
 							// those paths.
-							$progress_baseline = $this->committed_upload_progress( $archive_paths, $destinations, $upload_state );
+							$progress_baseline = $this->committed_upload_progress( $archive_paths, $attemptable_destinations, $upload_state, $providers );
 
 							// Name the part that is *about* to upload, not just the ones that already
 							// landed (#1068): before this, current_item stayed blank for the entire
@@ -586,6 +644,7 @@ class StorageManager {
 								[
 									'provider_label' => $provider->get_display_name(),
 									'provider_type'  => (string) ( $config['type'] ?? '' ),
+									'destinations'   => $progress_baseline['by_provider'],
 								]
 							);
 
@@ -608,6 +667,29 @@ class StorageManager {
 								// Slice hand-off and abort are control flow, not part failures:
 								// they must unwind so the caller can reschedule or stop.
 								throw $e;
+							} catch ( ChunkedUploadCompletionDeferredException $deferred ) {
+								// Multipart completion is backing off, not permanently failed
+								// (#1041): still record it as an incomplete part so this destination
+								// is not marked done and the next resumption picks it back up (the
+								// checkpoint ChunkedUploader left behind resumes at the completion
+								// step, not a re-upload), but skip the loud
+								// backupridge_upload_archive_failed action and its job-log warning --
+								// ChunkedUploader already logged the state change itself, and firing
+								// that action here on every backed-off slice is exactly the
+								// per-cycle WARNING spam #1041 fixes.
+								$part_failures[ \basename( $archive_path ) ] = $deferred->getMessage();
+								++$deferred_part_failures;
+								if ( \function_exists( 'backupridge_debug_log' ) ) {
+									\backupridge_debug_log(
+										\sprintf(
+											'StorageManager upload_all: provider %s part %s deferred (completion backoff): %s',
+											$provider_id,
+											\basename( $archive_path ),
+											$deferred->getMessage()
+										)
+									);
+								}
+								continue;
 							} catch ( \Throwable $part_e ) {
 								// One part is one part. Record it and move to the next rather than
 								// forfeiting the whole destination — the #600 field failure lost
@@ -620,9 +702,10 @@ class StorageManager {
 									count( $completed_set ) + count( $part_failures ),
 									$archive_total,
 									[
-										'message'       => $part_e->getMessage(),
-										'provider_type' => (string) ( $config['type'] ?? '' ),
-										'job'           => $job,
+										'message'        => $part_e->getMessage(),
+										'provider_label' => $provider->get_display_name(),
+										'provider_type'  => (string) ( $config['type'] ?? '' ),
+										'job'            => $job,
 									]
 								);
 								if ( \function_exists( 'backupridge_debug_log' ) ) {
@@ -661,10 +744,12 @@ class StorageManager {
 								count( $completed_set ),
 								$archive_total,
 								[
-									'bytes'         => $this->archive_size( $archive_path ),
-									'seconds'       => (int) round( \microtime( true ) - $archive_started ),
-									'provider_type' => (string) ( $config['type'] ?? '' ),
-									'job'           => $job,
+									'bytes'          => $this->archive_size( $archive_path ),
+									'seconds'        => (int) round( \microtime( true ) - $archive_started ),
+									'provider_label' => $provider->get_display_name(),
+									'provider_type'  => (string) ( $config['type'] ?? '' ),
+									'job'            => $job,
+									'destinations'   => $this->committed_upload_progress( $archive_paths, $attemptable_destinations, $upload_state, $providers )['by_provider'],
 								]
 							);
 
@@ -684,7 +769,8 @@ class StorageManager {
 						// the next round, and the post-job push) resumes from what is missing
 						// rather than from zero (#600).
 						if ( ! empty( $part_failures ) ) {
-							$last_exception = new \RuntimeException(
+							$last_attempt_deferred_only = count( $part_failures ) === $deferred_part_failures;
+							$last_exception             = new \RuntimeException(
 								$this->format_part_failure_message( $part_failures, count( $completed_set ), $archive_total )
 							);
 							continue;
@@ -714,9 +800,10 @@ class StorageManager {
 							$archive_total,
 							$this->total_archive_size( $completed_set ),
 							[
-								'seconds'       => $provider_started > 0 ? max( 0, \time() - $provider_started ) : 0,
-								'provider_type' => (string) ( $config['type'] ?? '' ),
-								'job'           => $job,
+								'seconds'        => $provider_started > 0 ? max( 0, \time() - $provider_started ) : 0,
+								'provider_label' => $provider->get_display_name(),
+								'provider_type'  => (string) ( $config['type'] ?? '' ),
+								'job'            => $job,
 							]
 						);
 
@@ -745,6 +832,28 @@ class StorageManager {
 						}
 						$last_exception = $e;
 					}
+				}
+
+				if ( ! $succeeded && $last_attempt_deferred_only ) {
+					// Every outstanding part this attempt was backing off a multipart completion
+					// retry, not genuinely failing (#1041) -- ChunkedUploader is already tracking
+					// its own backoff/attempt budget per part (see MAX_COMPLETION_ATTEMPTS), so
+					// spending this destination's separate round/retry budget on the same
+					// condition would fail the whole destination early for no reason. Yield the
+					// slice the same way any other "not done yet" resumption point in this method
+					// does -- NOT a plain `continue`: upload_all() returning normally is read by
+					// phase_upload() as the whole upload phase being finished (success or terminal
+					// failure) for every destination, so silently omitting this one from $results
+					// would let the job finalize while this destination is still mid-retry.
+					if ( \function_exists( 'backupridge_debug_log' ) ) {
+						\backupridge_debug_log(
+							\sprintf(
+								'StorageManager upload_all: provider %s has only completion-backoff parts outstanding; yielding slice instead of spending round budget',
+								$provider_id
+							)
+						);
+					}
+					throw new ResumptionRequiredException( 'Yielding slice for multipart completion backoff.' );
 				}
 
 				if ( ! $succeeded ) {
@@ -838,7 +947,13 @@ class StorageManager {
 					$fail_state[ $failed_key ] = $failure_message;
 					OptionPersistence::persist_with_retry( $state_option, $fail_state, false );
 					$this->mark_provider_status( $provider_id, 'unavailable' );
-					\do_action( 'backupridge_upload_provider_failed', $provider_id, $last_exception, $job );
+					\do_action(
+						'backupridge_upload_provider_failed',
+						$provider_id,
+						$last_exception,
+						$job,
+						$this->committed_upload_progress( $archive_paths, $attemptable_destinations, $fail_state, $providers )['by_provider']
+					);
 					if ( \function_exists( 'backupridge_debug_log' ) ) {
 						\backupridge_debug_log(
 							\sprintf(
@@ -941,7 +1056,7 @@ class StorageManager {
 	 *
 	 * @param array<string, mixed> $config      Provider configuration.
 	 * @param string               $provider_id Provider ID to lock on, or '' to skip locking (e.g. an unsaved provider under test).
-	 * @return array{success: bool, message: string, locked?: bool} Test result.
+	 * @return array{success: bool, message: string, locked?: bool, quota?: array{used: int, total: int}|null} Test result.
 	 */
 	public function test_provider_connection( array $config, string $provider_id = '' ): array {
 		if ( '' === $provider_id ) {
@@ -980,7 +1095,7 @@ class StorageManager {
 	 * @since 1.36.3
 	 *
 	 * @param array<string, mixed> $config Provider configuration.
-	 * @return array{success: bool, message: string} Test result.
+	 * @return array{success: bool, message: string, quota?: array{used: int, total: int}|null} Test result.
 	 */
 	private function run_provider_connection_test( array $config ): array {
 		try {
@@ -1078,9 +1193,15 @@ class StorageManager {
 				];
 			}
 
+			// Exercise get_quota() on every successful test (#1098): it is implemented on
+			// every provider but, until now, had zero callers outside tests. A null return
+			// (S3/FTP/SFTP/OAuth providers today) just means "no quota concept" and the UI
+			// omits the row; a provider that does return a figure gets it surfaced for the
+			// first time.
 			return [
 				'success' => true,
 				'message' => \__( 'Connection test passed successfully.', 'backupridge' ),
+				'quota'   => $provider->get_quota(),
 			];
 
 		} catch ( \Throwable $e ) {
@@ -1215,8 +1336,18 @@ class StorageManager {
 	 *                                                                                           full-over-differential bucket anchoring; a
 	 *                                                                                           stem absent from the map defaults to full
 	 *                                                                                           (RetentionPolicy's own safe default).
+	 * @param array<string, string>|null                                       $job_id_map      Optional. Stem => job ID, from
+	 *                                                                                           {@see get_complete_job_id_map()} (#1105). When
+	 *                                                                                           provided together with $provider_id, a group whose
+	 *                                                                                           deletion succeeds in full has that provider's entry
+	 *                                                                                           removed from the job record's `remote_archives` so
+	 *                                                                                           the record stops claiming a remote copy that no
+	 *                                                                                           longer exists.
+	 * @param string|null                                                      $provider_id     Optional. The configured-provider key (e.g. 's3',
+	 *                                                                                           'gdrive') this $provider instance was built from,
+	 *                                                                                           used only for the $job_id_map bookkeeping above.
 	 */
-	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null, ?array $spec = null, ?array $is_full_map = null ): void {
+	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null, ?array $spec = null, ?array $is_full_map = null, ?array $job_id_map = null, ?string $provider_id = null ): void {
 		if ( null === $spec && $retention_count <= 0 ) {
 			return;
 		}
@@ -1275,6 +1406,25 @@ class StorageManager {
 			}
 
 			if ( [] === $runs ) {
+				// Silent on purpose in the past -- indistinguishable in the field logs from
+				// the pass never having dispatched at all (#1061). A destination legitimately
+				// has nothing to evaluate whenever it lists zero files (no complete job has
+				// uploaded to it yet, or every archive it does have is scoped-listing-invisible,
+				// e.g. #1032) or every listed group turned out to be an orphan -- both already
+				// silent branches above this point. Logging that explicitly closes the gap that
+				// made "did retention run for this destination tonight?" unanswerable from the
+				// field logs alone.
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf(
+							'Retention (%s): pass executed, nothing to evaluate (%d file(s) listed, %d trusted group(s), %d orphan group(s))',
+							$provider->get_display_name(),
+							count( $files ),
+							count( $trusted_groups ),
+							count( $orphan_groups )
+						)
+					);
+				}
 				return;
 			}
 
@@ -1321,16 +1471,32 @@ class StorageManager {
 				$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
 				if ( ! $allow_bulk ) {
 					$planned          = count( $candidate_delete );
-					$candidate_delete = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
+					$capped_delete    = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
+					$deferred_keys    = \array_slice( $candidate_delete, count( $capped_delete ) );
+					$candidate_delete = $capped_delete;
 					\do_action(
 						'backupridge_retention_error',
 						\sprintf(
-							'Retention: deletion cap reached (%d of %d runs planned); deleting oldest %d this pass, remainder deferred to next run',
+							'deletion cap: %d of %d runs were due for deletion; capping this pass to the oldest %d (half the partition), remainder deferred to the next run',
 							$planned,
 							$partition_size,
 							count( $candidate_delete )
 						),
 						$provider
+					);
+					// Separate from the error above (#1060): a capped-but-converging pass is not
+					// a failure needing investigation, it's a backlog draining as designed --
+					// AdminPage renders it as an actionable notice (list the deferred runs, offer
+					// a one-click "prune them now" override) rather than the generic failure
+					// warning {@see \BackupRidge\Storage\RetentionErrorNotifier} shows.
+					\do_action(
+						'backupridge_retention_capped',
+						$provider_id,
+						$provider,
+						$deferred_keys,
+						$planned,
+						$partition_size,
+						count( $candidate_delete )
 					);
 				}
 			}
@@ -1356,10 +1522,14 @@ class StorageManager {
 			}
 
 			// A group is a split backup's parts sharing one stem. delete_file() can fail
-			// per-part (expired token, non-2xx response, missing object); if it does,
-			// remaining parts of that same group are left in place rather than attempted
-			// blind, since a caller could otherwise end up with an unrestorable partial
-			// group and no record that anything went wrong (#430).
+			// per-part (expired token, non-2xx response); if it does, remaining parts of that
+			// same group are left in place rather than attempted blind, since a caller could
+			// otherwise end up with an unrestorable partial group and no record that anything
+			// went wrong (#430). A part already missing on the remote is NOT a failure here --
+			// providers report that as success so a group interrupted mid-delete on a prior
+			// pass drains the rest of the way instead of wedging at its first now-absent part
+			// forever (#1150).
+			$deleted_count = 0;
 			foreach ( $candidate_delete as $key ) {
 				foreach ( $groups_by_key[ $key ]['ids'] as $id ) {
 					if ( ! is_string( $id ) || '' === $id ) {
@@ -1368,26 +1538,95 @@ class StorageManager {
 					if ( $provider->delete_file( $id ) ) {
 						continue;
 					}
+					// Surface the provider's own diagnosis when it captured one (#1150) --
+					// without this, a 429 throttle, a 404 the provider still reported as a
+					// failure, and a genuine auth error are all indistinguishable in the log.
+					$error_detail = $provider->get_last_delete_error();
+					$error_suffix = '' !== $error_detail ? \sprintf( ' (%s)', $error_detail ) : '';
 					if ( \function_exists( 'backupridge_debug_log' ) ) {
 						\backupridge_debug_log(
-							\sprintf( 'retention: delete_file failed for %s (group %s), aborting group', $id, $key )
+							\sprintf( 'retention: delete_file failed for %s (group %s)%s, aborting group', $id, $key, $error_suffix )
 						);
 					}
 					\do_action(
 						'backupridge_retention_error',
 						\sprintf(
-							'Retention: failed to delete %s (group %s); remaining parts of this group left in place',
+							'Retention: failed to delete %s (group %s)%s; remaining parts of this group left in place',
 							$id,
-							$key
+							$key,
+							$error_suffix
 						),
 						$provider
 					);
 					continue 2;
 				}
+
+				// Group fully deleted from this provider (#1105): if the job record behind
+				// this stem is known, drop this provider from its `remote_archives` so the
+				// record stops claiming a remote copy that no longer exists. Without this,
+				// enforce_retention() deletes provider-side files but the job record never
+				// learns about it, so a backup whose last surviving copy was just deleted
+				// here still reads as `storage_status: remote_only` with a stale size
+				// forever instead of correctly falling to "no files anywhere".
+				if ( null !== $job_id_map && null !== $provider_id && isset( $job_id_map[ $key ] ) ) {
+					$this->clear_remote_archive_entry( $job_id_map[ $key ], $provider_id );
+				}
+
+				++$deleted_count;
+			}
+
+			// Job-log-visible pass result (#1146): success today was debug-log-only
+			// (backupridge_debug_log(), gated behind BACKUPRIDGE_DEBUG), so a pass that planned
+			// deletions and silently died before executing any of them was indistinguishable
+			// from a healthy one without cross-run partition arithmetic against the field logs.
+			// Fired only when something was actually planned this pass -- a partition already
+			// within the retention count has nothing to report.
+			if ( [] !== $candidate_delete ) {
+				\do_action( 'backupridge_retention_pass_summary', $deleted_count, count( $candidate_delete ), $provider );
 			}
 		} catch ( \Throwable $e ) {
 			// Retention failure is non-fatal; log but continue.
 			\do_action( 'backupridge_retention_error', $e->getMessage(), $provider );
+		}
+	}
+
+	/**
+	 * Remove one provider's entry from a job's `remote_archives` after
+	 * {@see enforce_retention()} has fully deleted that provider's copy of the backup
+	 * (#1105). Best-effort bookkeeping only: TaskManager unavailable, the job already gone,
+	 * or no matching entry are all silently ignored, since the remote deletion itself
+	 * already succeeded and must not be undone by a bookkeeping failure.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string $job_id      Job ID the deleted stem belongs to.
+	 * @param string $provider_id Provider key whose copy was just deleted.
+	 * @return void
+	 */
+	private function clear_remote_archive_entry( string $job_id, string $provider_id ): void {
+		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return;
+		}
+
+		try {
+			$task_manager = new \BackupRidge\Core\TaskManager();
+			$job          = $task_manager->get_job( $job_id );
+			if ( null === $job ) {
+				return;
+			}
+
+			$remote_archives = is_array( $job['remote_archives'] ?? null ) ? $job['remote_archives'] : [];
+			if ( ! isset( $remote_archives[ $provider_id ] ) ) {
+				return;
+			}
+
+			unset( $remote_archives[ $provider_id ] );
+			$task_manager->update_job( $job_id, [ 'remote_archives' => $remote_archives ] );
+		} catch ( \Throwable $e ) {
+			// Best-effort bookkeeping; the remote deletion already succeeded regardless.
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( \sprintf( 'clear_remote_archive_entry failed for job %s: %s', $job_id, $e->getMessage() ) );
+			}
 		}
 	}
 
@@ -1399,7 +1638,7 @@ class StorageManager {
 	 *
 	 * @since 1.30.0
 	 *
-	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>, is_full_map: array<string, bool>, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}}
+	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>, is_full_map: array<string, bool>, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, job_id_map: array<string, string>}
 	 */
 	private function get_retention_context(): array {
 		$settings        = \get_option( 'backupridge_settings', [] );
@@ -1419,7 +1658,54 @@ class StorageManager {
 			'run_map'         => $run_map,
 			'is_full_map'     => $this->get_complete_job_is_full_map(),
 			'spec'            => SettingsManager::get_effective_retention_spec(),
+			'job_id_map'      => $this->get_complete_job_id_map(),
 		];
+	}
+
+	/**
+	 * Companion to {@see get_complete_job_run_map()}: stem => job ID, for the same complete-job
+	 * pool. Lets {@see enforce_retention()} resolve a deleted stem back to the job record it
+	 * belongs to so it can clear that provider from `remote_archives` (#1105).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return array<string, string> Job ID keyed by stem. Empty when TaskManager is unavailable.
+	 */
+	private function get_complete_job_id_map(): array {
+		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return [];
+		}
+
+		try {
+			$task_manager = new \BackupRidge\Core\TaskManager();
+			$result       = $task_manager->list_jobs( 1, 1000 );
+		} catch ( \Throwable $e ) {
+			return [];
+		}
+
+		$jobs = is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+		$map  = [];
+		foreach ( $jobs as $job ) {
+			if ( ! is_array( $job ) ) {
+				continue;
+			}
+			$j_status = $job['status'] ?? '';
+			if ( 'complete' !== $j_status && 'complete_with_warnings' !== $j_status ) {
+				continue;
+			}
+			$stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$stem = $job['backup_name'];
+			}
+			if ( '' === $stem || empty( $job['id'] ) || ! is_string( $job['id'] ) ) {
+				continue;
+			}
+			$map[ $stem ] = $job['id'];
+		}
+
+		return $map;
 	}
 
 	/**
@@ -1443,6 +1729,10 @@ class StorageManager {
 	 * destinations still get enforced; any other failure is reported via
 	 * `backupridge_retention_error` instead of propagating into the caller.
 	 *
+	 * Delegates per destination to {@see enforce_retention_for_destination()}, which is also
+	 * the entry point {@see RetentionPassRunner} drives one destination at a time so the pass
+	 * survives a process kill between destinations (#1146).
+	 *
 	 * @since 1.30.0
 	 *
 	 * @param array<string, mixed> $job Completed job data (uses 'remote_destinations').
@@ -1454,50 +1744,74 @@ class StorageManager {
 			return;
 		}
 
+		foreach ( $destinations as $provider_id ) {
+			if ( ! is_string( $provider_id ) ) {
+				continue;
+			}
+			$this->enforce_retention_for_destination( $provider_id );
+		}
+
+		\do_action( 'backupridge_retention_enforced' );
+	}
+
+	/**
+	 * Enforce remote retention against a single configured destination.
+	 *
+	 * Self-contained on purpose: the retention decision inputs ({@see get_retention_context()})
+	 * are global (derived from complete job history and current settings), not specific to any
+	 * one job, so a single destination can be enforced from a fresh request with nothing more
+	 * than its provider ID. This is what lets {@see RetentionPassRunner} re-enter a destination
+	 * from a WP-Cron watchdog after the process that started the pass was killed (#1146),
+	 * without needing to carry the original job array across requests.
+	 *
+	 * Non-fatal: a provider that can't be instantiated, or any other failure building the
+	 * retention context, is reported via `backupridge_retention_error` instead of propagating
+	 * into the caller.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string $provider_id Configured storage provider key (or 'local').
+	 * @return void
+	 */
+	public function enforce_retention_for_destination( string $provider_id ): void {
 		try {
 			$context   = $this->get_retention_context();
 			$providers = $this->get_configured_providers();
 
-			foreach ( $destinations as $provider_id ) {
-				if ( ! is_string( $provider_id ) ) {
-					continue;
-				}
+			$config = $providers[ $provider_id ] ?? null;
 
-				$config = $providers[ $provider_id ] ?? null;
-
-				// Built-in "local" destination: synthesize config when not in storage_providers,
-				// matching upload_all()'s handling of the Dashboard "Local Storage" checkbox.
-				if ( null === $config && 'local' === $provider_id ) {
-					$config = [
-						'type'        => 'local',
-						'enabled'     => true,
-						'config'      => [ 'backup_dir' => \backupridge_get_default_local_backup_path() ],
-						'remote_path' => '/backups',
-					];
-				}
-
-				if ( null === $config || ! ( $config['enabled'] ?? true ) ) {
-					continue;
-				}
-
-				try {
-					$provider = $this->instantiate_provider( $config );
-				} catch ( \Throwable $e ) {
-					continue; // Provider unavailable; best-effort, try the next destination.
-				}
-
-				$this->enforce_retention(
-					$provider,
-					$context['retention_count'],
-					$context['trusted_stems'],
-					$context['protected_stems'],
-					$context['run_map'],
-					$context['spec'],
-					$context['is_full_map']
-				);
+			// Built-in "local" destination: synthesize config when not in storage_providers,
+			// matching upload_all()'s handling of the Dashboard "Local Storage" checkbox.
+			if ( null === $config && 'local' === $provider_id ) {
+				$config = [
+					'type'        => 'local',
+					'enabled'     => true,
+					'config'      => [ 'backup_dir' => \backupridge_get_default_local_backup_path() ],
+					'remote_path' => '/backups',
+				];
 			}
 
-			\do_action( 'backupridge_retention_enforced' );
+			if ( null === $config || ! ( $config['enabled'] ?? true ) ) {
+				return;
+			}
+
+			try {
+				$provider = $this->instantiate_provider( $config );
+			} catch ( \Throwable $e ) {
+				return; // Provider unavailable; best-effort.
+			}
+
+			$this->enforce_retention(
+				$provider,
+				$context['retention_count'],
+				$context['trusted_stems'],
+				$context['protected_stems'],
+				$context['run_map'],
+				$context['spec'],
+				$context['is_full_map'],
+				$context['job_id_map'],
+				$provider_id
+			);
 		} catch ( \Throwable $e ) {
 			\do_action( 'backupridge_retention_error', $e->getMessage() );
 		}
@@ -1520,7 +1834,7 @@ class StorageManager {
 		try {
 			$context = $this->get_retention_context();
 
-			foreach ( $this->get_configured_providers() as $config ) {
+			foreach ( $this->get_configured_providers() as $provider_id => $config ) {
 				if ( ! is_array( $config ) || ! ( $config['enabled'] ?? true ) ) {
 					continue;
 				}
@@ -1536,13 +1850,69 @@ class StorageManager {
 					$context['protected_stems'],
 					$context['run_map'],
 					$context['spec'],
-					$context['is_full_map']
+					$context['is_full_map'],
+					$context['job_id_map'],
+					$provider_id
 				);
 			}
 
 			\do_action( 'backupridge_retention_enforced' );
 		} catch ( \Throwable $e ) {
 			\do_action( 'backupridge_retention_error', $e->getMessage() );
+		}
+	}
+
+	/**
+	 * Re-run retention for one destination with the deletion cap overridden for this pass only
+	 * (#1060), so a legitimate backlog an admin has reviewed and approved can be pruned
+	 * immediately instead of waiting out however many nightly passes it would otherwise take to
+	 * converge on its own.
+	 *
+	 * Forces {@see enforce_retention()}'s `backupridge_retention_allow_bulk_delete` filter to
+	 * `true` for the single call this method makes, then removes the override -- every other
+	 * retention pass on this or any other destination is unaffected. All other decision inputs
+	 * (trusted stems, protected stems, GFS spec, run/job-id maps) come from
+	 * {@see get_retention_context()}, identical to the automatic cron sweep, so this can only
+	 * delete what the automatic pass would already have deleted had the cap not capped it.
+	 *
+	 * Silently no-ops if the provider is no longer configured or can't be instantiated -- the
+	 * caller (the dashboard notice's "prune now" action) has nothing more specific to do with a
+	 * destination that has since been removed.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string $provider_id Provider key to approve a capped pass for.
+	 * @return void
+	 */
+	public function approve_capped_retention_pass( string $provider_id ): void {
+		$config = $this->get_configured_providers()[ $provider_id ] ?? null;
+		if ( ! is_array( $config ) || ! ( $config['enabled'] ?? true ) ) {
+			return;
+		}
+
+		try {
+			$provider = $this->instantiate_provider( $config );
+		} catch ( \Throwable $e ) {
+			return;
+		}
+
+		$context    = $this->get_retention_context();
+		$allow_bulk = static fn(): bool => true;
+		\add_filter( 'backupridge_retention_allow_bulk_delete', $allow_bulk );
+		try {
+			$this->enforce_retention(
+				$provider,
+				$context['retention_count'],
+				$context['trusted_stems'],
+				$context['protected_stems'],
+				$context['run_map'],
+				$context['spec'],
+				$context['is_full_map'],
+				$context['job_id_map'],
+				$provider_id
+			);
+		} finally {
+			\remove_filter( 'backupridge_retention_allow_bulk_delete', $allow_bulk );
 		}
 	}
 
@@ -1925,10 +2295,48 @@ class StorageManager {
 	 * @param AbstractProvider $provider Storage provider to scan.
 	 * @return array<int, array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>, classification: string}>
 	 *
-	 * @throws \RuntimeException If the provider's listing request fails (propagated from {@see AbstractProvider::list_files()}).
+	 * @throws \RuntimeException If the provider's listing request fails (propagated from {@see AbstractProvider::list_files()} or {@see AbstractProvider::list_legacy_root_files()}).
 	 */
 	public function find_orphan_groups( AbstractProvider $provider ): array {
 		return $this->analyze_provider_groups( $provider )['orphan'];
+	}
+
+	/**
+	 * Recover a provider's legacy pre-scoped-folder archives (#1032), filtered to this site's
+	 * own naming convention before they ever reach grouping/classification.
+	 *
+	 * {@see AbstractProvider::list_legacy_root_files()} is a whole-account root listing for
+	 * GDrive/OneDrive -- it can contain arbitrary files that have nothing to do with backups
+	 * (the account's normal personal/business files). Filtering here, not just relying on
+	 * {@see classify_orphan_group()}'s later foreign-vs-own check, keeps anything that isn't at
+	 * least shaped like a BackupRidge archive out of the orphan-review pipeline entirely --
+	 * it must never surface someone's unrelated Drive/OneDrive filenames in this plugin's UI.
+	 * Returns nothing when `$prefix_pattern` is null (empty configured prefix): with no pattern
+	 * to filter by, there is no safe way to tell a legacy archive from an arbitrary file, so the
+	 * sweep is skipped rather than risking that exposure.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param AbstractProvider $provider       Storage provider to scan.
+	 * @param string|null      $prefix_pattern From {@see get_site_stem_pattern()}.
+	 * @return array<int, array<string, mixed>>
+	 */
+	private function filter_legacy_root_files( AbstractProvider $provider, ?string $prefix_pattern ): array {
+		if ( null === $prefix_pattern ) {
+			return [];
+		}
+		$legacy = $provider->list_legacy_root_files();
+		if ( [] === $legacy ) {
+			return $legacy;
+		}
+		return array_values(
+			array_filter(
+				$legacy,
+				static function ( array $file ) use ( $prefix_pattern ): bool {
+					return 1 === preg_match( $prefix_pattern, (string) ( $file['name'] ?? '' ) );
+				}
+			)
+		);
 	}
 
 	/**
@@ -1946,11 +2354,12 @@ class StorageManager {
 	 * @param AbstractProvider $provider Storage provider to scan.
 	 * @return array{trusted: array<int, array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>}>, orphan: array<int, array{key: string, part_count: int, total_size: int, modified: int, ids: array<int, string>, classification: string}>}
 	 *
-	 * @throws \RuntimeException If the provider's listing request fails (propagated from {@see AbstractProvider::list_files()}).
+	 * @throws \RuntimeException If the provider's listing request fails (propagated from {@see AbstractProvider::list_files()} or {@see AbstractProvider::list_legacy_root_files()}).
 	 */
 	private function analyze_provider_groups( AbstractProvider $provider ): array {
-		$files  = $provider->list_files();
-		$groups = $this->group_files_for_retention( $files );
+		$prefix_pattern = $this->get_site_stem_pattern();
+		$files          = array_merge( $provider->list_files(), $this->filter_legacy_root_files( $provider, $prefix_pattern ) );
+		$groups         = $this->group_files_for_retention( $files );
 
 		$run_map       = $this->get_complete_job_run_map();
 		$trusted_stems = array_keys( $run_map );
@@ -1977,7 +2386,6 @@ class StorageManager {
 
 		$failed_stems     = $this->get_incomplete_job_stems( [ 'failed', 'aborted' ] );
 		$in_flight_cutoff = $this->get_earliest_active_job_start();
-		$prefix_pattern   = $this->get_site_stem_pattern();
 
 		$orphan = [];
 		foreach ( $split['orphan'] as $group ) {
@@ -2949,6 +3357,49 @@ class StorageManager {
 	}
 
 	/**
+	 * Build the user-actionable message for a quota pre-flight failure (#1130).
+	 *
+	 * When keep-count times the current backup's size exceeds the destination's total
+	 * calls that out explicitly rather than letting the user believe a manual cleanup fixed
+	 * it for good.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string                       $provider_id         Destination ID.
+	 * @param array<string, mixed>         $config              Destination config (for its display name/type).
+	 * @param array{used: int, total: int} $quota             Quota as reported by the provider.
+	 * @param int                          $needed_bytes        Bytes still pending upload to this destination.
+	 * @param int                          $retention_count     Global retention keep-count setting.
+	 * @param int                          $recent_backup_bytes Size of the current job's archive set, as a stand-in for "a recent backup".
+	 * @return string
+	 */
+	private function build_quota_shortfall_message( string $provider_id, array $config, array $quota, int $needed_bytes, int $retention_count, int $recent_backup_bytes ): string {
+		$free_bytes = \max( 0, $quota['total'] - $quota['used'] );
+		$name       = (string) ( $config['name'] ?? '' );
+		$label      = '' !== $name ? $name : (string) ( $config['type'] ?? $provider_id );
+
+		$message = \sprintf(
+			/* translators: 1: destination label, 2: free space at the destination, 3: bytes this upload still needs to send */
+			\__( '%1$s has %2$s free but this backup still needs to send %3$s. Free space at the destination or reduce retention for this destination.', 'backupridge' ),
+			$label,
+			\size_format( $free_bytes, 1 ),
+			\size_format( $needed_bytes, 1 )
+		);
+
+		if ( $retention_count > 0 && $recent_backup_bytes > 0 && ( $retention_count * $recent_backup_bytes ) > $quota['total'] ) {
+			$message .= ' ' . \sprintf(
+				/* translators: 1: retention keep-count, 2: bytes that many backups need, 3: destination's total quota */
+				\__( 'This is structural, not one-off: keeping %1$d backups here needs about %2$s, more than the %3$s this destination has in total, so freeing space by hand will only last until the next run. Lower the retention count for this destination or move it to storage with more room.', 'backupridge' ),
+				$retention_count,
+				\size_format( $retention_count * $recent_backup_bytes, 1 ),
+				\size_format( $quota['total'], 1 )
+			);
+		}
+
+		return $message;
+	}
+
+	/**
 	 * Bytes and parts already committed across every destination for this job, derived
 	 * from each destination's persisted completed-parts checkpoint (#1064).
 	 *
@@ -2961,30 +3412,88 @@ class StorageManager {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param array<int, string>   $archive_paths Archive part file paths (same set for every destination).
-	 * @param array<int, string>   $destinations  Destination provider IDs.
-	 * @param array<string, mixed> $upload_state  Current upload_state option contents.
-	 * @return array{bytes: int, parts: int}
+	 * Also builds the same baseline broken out per destination (#1082): with more than one
+	 * destination configured, the flattened bytes/parts pair cannot say which destinations
+	 * have finished, which is in flight, or which has failed -- the field run behind #1077
+	 * had a `610/620` row that actually meant "4 of 5 destinations done, 115 of 124 parts
+	 * into the fifth" and the UI never said so. Every field this loop needs (completed_*,
+	 * failed_*, started_* per destination) is already in upload_state, so the breakdown is
+	 * re-derived fresh here rather than accumulated separately -- keeping the same
+	 * resumption-safe property as the flattened sum: correct by construction whether this
+	 * is a first attempt, a retry, or a fresh resumption segment, with nothing that could
+	 * drift out of sync with the checkpoint.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array<int, string>                  $archive_paths Archive part file paths (same set for every destination).
+	 * @param array<int, string>                  $destinations  Attemptable destination provider IDs (#1082).
+	 * @param array<string, mixed>                $upload_state  Current upload_state option contents.
+	 * @param array<string, array<string, mixed>> $providers     Provider configs keyed by ID, for label/type (#1082).
+	 * @return array{bytes: int, parts: int, by_provider: array<string, array<string, mixed>>}
 	 */
-	private function committed_upload_progress( array $archive_paths, array $destinations, array $upload_state ): array {
+	private function committed_upload_progress( array $archive_paths, array $destinations, array $upload_state, array $providers = [] ): array {
 		$sizes = [];
 		foreach ( $archive_paths as $archive_path ) {
 			$sizes[ $archive_path ] = $this->archive_size( (string) $archive_path );
 		}
+		$archive_total_bytes = array_sum( $sizes );
+		$archive_part_count  = count( $archive_paths );
 
-		$bytes = 0;
-		$parts = 0;
+		$bytes       = 0;
+		$parts       = 0;
+		$by_provider = [];
 		foreach ( $destinations as $provider_id ) {
-			$completed = (array) ( $upload_state[ 'completed_' . $provider_id ] ?? [] );
+			$completed      = (array) ( $upload_state[ 'completed_' . $provider_id ] ?? [] );
+			$provider_bytes = 0;
 			foreach ( $completed as $archive_path ) {
-				$bytes += $sizes[ $archive_path ] ?? 0;
-				++$parts;
+				$provider_bytes += $sizes[ $archive_path ] ?? 0;
 			}
+			$parts_done = count( $completed );
+			$bytes     += $provider_bytes;
+			$parts     += $parts_done;
+
+			$error      = $upload_state[ 'failed_' . $provider_id ] ?? null;
+			$started_at = (int) ( $upload_state[ 'started_' . $provider_id ] ?? 0 );
+
+			if ( null !== $error ) {
+				$state = 'failed';
+			} elseif ( $archive_part_count > 0 && $parts_done >= $archive_part_count ) {
+				$state = 'complete';
+			} elseif ( $started_at > 0 ) {
+				$state = 'active';
+			} else {
+				$state = 'pending';
+			}
+
+			$config = $providers[ $provider_id ] ?? ( 'local' === $provider_id ? [ 'type' => 'local' ] : [] );
+			$name   = is_string( $config['name'] ?? null ) ? \trim( (string) $config['name'] ) : '';
+			$type   = (string) ( $config['type'] ?? '' );
+			$label  = '' !== $name ? $name : ( '' !== $type ? $type : $provider_id );
+
+			// Simple average, not a rolling rate -- good enough to tell "this one is
+			// crawling" from the breakdown without duplicating the phase's rolling-window
+			// throughput machinery (#1078/#1079) per destination.
+			$elapsed = ( 'active' === $state && $started_at > 0 ) ? max( 1, \time() - $started_at ) : 0;
+
+			$by_provider[ $provider_id ] = [
+				'id'               => $provider_id,
+				'label'            => $label,
+				'type'             => $type,
+				'state'            => $state,
+				'parts_done'       => $parts_done,
+				'parts_total'      => $archive_part_count,
+				'bytes_done'       => $provider_bytes,
+				'bytes_total'      => $archive_total_bytes,
+				'started_at'       => $started_at > 0 ? $started_at : null,
+				'bytes_per_second' => $elapsed > 0 ? (int) round( $provider_bytes / $elapsed ) : null,
+				'error'            => null !== $error ? (string) $error : null,
+			];
 		}
 
 		return [
-			'bytes' => $bytes,
-			'parts' => $parts,
+			'bytes'       => $bytes,
+			'parts'       => $parts,
+			'by_provider' => $by_provider,
 		];
 	}
 
@@ -3080,6 +3589,18 @@ class StorageManager {
 				continue;
 			}
 			$entry = $state[ $cp_key ];
+
+			// Skip an entry that is mid-backoff on a multipart completion retry (#1041): every
+			// part is already at the provider and the checkpoint is deliberately being kept so
+			// the next resumption slice retries only the completion call. This method previously
+			// ran unconditionally before every in-slice retry attempt, so it would abort the
+			// upload and force a full re-upload of every chunk on the very next attempt --
+			// exactly the cost #1041 removes.
+			$completion_retry_at = (int) ( $entry['completion_next_retry_at'] ?? 0 );
+			if ( $completion_retry_at > \time() ) {
+				continue;
+			}
+
 			if ( isset( $entry['upload_id'] ) && \is_string( $entry['upload_id'] ) && '' !== $entry['upload_id'] ) {
 				try {
 					$provider->abort_multipart_upload( $remote_key, $entry['upload_id'] );

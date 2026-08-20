@@ -95,7 +95,6 @@
     this.bindWelcomeDismiss();
     this.bindWelcomeOpenSetup();
     this.initOnboardingStepper();
-    this.bindBackupBeforeUnloadWarning();
     this.bindComponentQuickSelect();
     this.injectDestinationCheckboxes();
     this.injectFilterStorageOptions();
@@ -109,31 +108,6 @@
     this.loadDashboardData();
     this.maybeShowOnboardingWizard();
     this.updateSetupChecklistStrip();
-  };
-
-  /**
-   * Bind browser warning when user tries to leave during an active backup.
-   */
-  backupridgeAdmin.Dashboard.bindBackupBeforeUnloadWarning = function() {
-    if (backupridgeAdmin.State && backupridgeAdmin.State._backupBeforeUnloadBound) {
-      return;
-    }
-    window.addEventListener('beforeunload', function(event) {
-      var st = backupridgeAdmin.State;
-      // currentJobId stays set after completion until the panel is dismissed; isPolling is false then.
-      // backupHandled is set when we have processed a terminal status (complete/failed/aborted).
-      var hasActiveBackup = !!(st && (st.isPolling || (st.currentJobId && !st.backupHandled)));
-      if (!hasActiveBackup) {
-        return;
-      }
-      var msg = t('backup_in_progress_leave_warning', 'A backup is currently running. Leaving this page may interrupt monitoring.');
-      event.preventDefault();
-      event.returnValue = msg;
-      return msg;
-    });
-    if (backupridgeAdmin.State) {
-      backupridgeAdmin.State._backupBeforeUnloadBound = true;
-    }
   };
 
   /**
@@ -296,6 +270,7 @@
       this.filters.date_to = typeof prefs.filters.date_to === 'string' ? prefs.filters.date_to : '';
       this.filters.components = Array.isArray(prefs.filters.components) ? prefs.filters.components : [];
       this.filters.storage = typeof prefs.filters.storage === 'string' ? prefs.filters.storage : '';
+      this.filters.show_fileless = !!prefs.filters.show_fileless;
     }
     if (prefs.sort && typeof prefs.sort === 'object') {
       this.sort.column = prefs.sort.column || 'date';
@@ -323,6 +298,8 @@
     }.bind(this));
     const storageSelect = document.getElementById('backupridge-filter-storage');
     if (storageSelect) storageSelect.value = this.filters.storage || '';
+    const showFileless = document.getElementById('backupridge-filter-show-fileless');
+    if (showFileless) showFileless.checked = this.filters.show_fileless;
 
     const perPageSelect = document.getElementById('backupridge-pagination-per-page');
     if (perPageSelect) perPageSelect.value = this.pagination.perPage.toString();
@@ -339,6 +316,7 @@
       date_to: this.filters.date_to,
       components: this.filters.components,
       storage: this.filters.storage,
+      show_fileless: this.filters.show_fileless,
       sort_column: this.sort.column,
       sort_direction: this.sort.direction,
       per_page: this.pagination.perPage
@@ -487,7 +465,8 @@
     date_from: '',
     date_to: '',
     components: [],
-    storage: ''
+    storage: '',
+    show_fileless: false
   };
 
   /**
@@ -2284,6 +2263,9 @@
     if (this.filters.storage) {
       requestData.storage = this.filters.storage;
     }
+    if (this.filters.show_fileless) {
+      requestData.show_fileless = true;
+    }
 
     // Add sort
     requestData.sort_column = this.sort.column;
@@ -2633,10 +2615,17 @@
       var retentionTierBadge = (job.retention_tier && retentionTierLabels[job.retention_tier])
         ? '<span class="backupridge-badge backupridge-badge--retention-tier backupridge-badge--retention-tier-' + job.retention_tier.replace(/_/g, '-') + '"' + retentionTierTitle + '>' + domEscapeHtml(retentionTierLabels[job.retention_tier]) + '</span>'
         : '';
+      // Retention delete marker (#1091): the current effective policy -- count or GFS -- would
+      // remove this run on its next cleanup pass. Muted styling distinguishes it from the keep
+      // badges above; never set on a pinned, protected-baseline, or newest-full row (see
+      // BackupListAjaxHandler::format_job_for_display()).
+      var retentionDeleteBadge = job.retention_will_delete
+        ? '<span class="backupridge-badge backupridge-badge--retention-delete" title="' + domEscapeAttr(t('retention_will_delete_title', 'The current retention policy will remove this backup on its next cleanup pass')) + '">' + domEscapeHtml(t('retention_will_delete', 'Will be pruned next')) + '</span>'
+        : '';
       var sizeTitleAttr = ptsTitle ? ' title="' + domEscapeAttr(ptsTitle) + '"' : '';
       row.innerHTML =
         '<td><input type="checkbox" class="backupridge-history-row-select" data-job-id="' + job.id + '" aria-label="' + t('select_backup_row', 'Select') + '"></td>' +
-        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + (pinnedBadge ? ' ' + pinnedBadge : '') + (retentionTierBadge ? ' ' + retentionTierBadge : '') + '</div></td>' +
+        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + (pinnedBadge ? ' ' + pinnedBadge : '') + (retentionTierBadge ? ' ' + retentionTierBadge : '') + (retentionDeleteBadge ? ' ' + retentionDeleteBadge : '') + '</div></td>' +
         '<td>' + componentsStr + '</td>' +
         '<td class="backupridge-cell-duration">' + durationStr + '</td>' +
         '<td class="backupridge-cell-size"' + sizeTitleAttr + '>' + sizeStr + '</td>' +
@@ -4381,6 +4370,22 @@
   }
 
   /**
+   * Whether a log entry is technical (F10: hide in Simple mode) -- entries logged server-side
+   * at 'debug' (e.g. the in-part upload heartbeat, #1086) are always technical regardless of
+   * message text, on top of the message-pattern check above.
+   *
+   * @param {Object} entry - Log entry with `message` and `level`.
+   * @return {boolean} True if technical.
+   */
+  function isTechnicalLogEntry(entry) {
+    var level = entry && entry.level;
+    if (level && String(level).toUpperCase() === 'DEBUG') {
+      return true;
+    }
+    return isTechnicalLogMessage(entry && entry.message);
+  }
+
+  /**
    * Update log feed.
    * Backend sends last 50 lines each poll. We append only new lines when they overlap with
    * what we already have, so the log grows smoothly and feels connected to real progress.
@@ -4440,7 +4445,7 @@
     toAppend.forEach(function(entry) {
       const logEntry = document.createElement('div');
       var message = entry.message || '';
-      logEntry.className = 'backupridge-log-entry' + (isTechnicalLogMessage(message) ? ' backupridge-log-entry--technical' : '');
+      logEntry.className = 'backupridge-log-entry' + (isTechnicalLogEntry(entry) ? ' backupridge-log-entry--technical' : '');
       const time = entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString() : '';
       const level = entry.level || 'INFO';
       const levelClass = domSanitizeLogLevel(level);
@@ -5329,12 +5334,14 @@
     const dateTo = document.getElementById('backupridge-filter-date-to');
     const componentCheckboxes = document.querySelectorAll('input[name="filter_components[]"]:checked');
     const storageSelect = document.getElementById('backupridge-filter-storage');
+    const showFileless = document.getElementById('backupridge-filter-show-fileless');
 
     this.filters.status = Array.from(statusCheckboxes).map(function(cb) { return cb.value; });
     this.filters.date_from = dateFrom ? dateFrom.value : '';
     this.filters.date_to = dateTo ? dateTo.value : '';
     this.filters.components = Array.from(componentCheckboxes).map(function(cb) { return cb.value; });
     this.filters.storage = storageSelect ? storageSelect.value : '';
+    this.filters.show_fileless = showFileless ? showFileless.checked : false;
 
     // Reset to page 1 and reload
     this.pagination.page = 1;
@@ -5366,6 +5373,10 @@
     const storageSelect = document.getElementById('backupridge-filter-storage');
     if (storageSelect && storageSelect.value) return true;
 
+    // Check show-fileless filter (default is off)
+    const showFileless = document.getElementById('backupridge-filter-show-fileless');
+    if (showFileless && showFileless.checked) return true;
+
     return false;
   };
 
@@ -5379,7 +5390,8 @@
       date_from: '',
       date_to: '',
       components: [],
-      storage: ''
+      storage: '',
+      show_fileless: false
     };
 
     // Reset filter UI
@@ -5392,9 +5404,11 @@
     const dateFrom = document.getElementById('backupridge-filter-date-from');
     const dateTo = document.getElementById('backupridge-filter-date-to');
     const storageSelect = document.getElementById('backupridge-filter-storage');
+    const showFileless = document.getElementById('backupridge-filter-show-fileless');
     if (dateFrom) dateFrom.value = '';
     if (dateTo) dateTo.value = '';
     if (storageSelect) storageSelect.value = '';
+    if (showFileless) showFileless.checked = false;
 
     // Reset to page 1 and reload
     this.pagination.page = 1;
@@ -5420,6 +5434,10 @@
     }
     var storageSelect = document.getElementById('backupridge-filter-storage');
     if (storageSelect && storageSelect.value) {
+      count += 1;
+    }
+    var showFileless = document.getElementById('backupridge-filter-show-fileless');
+    if (showFileless && showFileless.checked) {
       count += 1;
     }
     return count;

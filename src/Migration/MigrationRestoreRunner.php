@@ -159,6 +159,18 @@ class MigrationRestoreRunner {
 			// between burn() and here would otherwise strand the source with a
 			// dead key and no way to retry.
 			MigrationKeyManager::burn();
+
+			// Staged archives (full-site DB dump incl. password hashes, plus files) are no
+			// longer needed once the restore has landed; leaving them in place indefinitely
+			// is both a disk-space leak and an unbounded extension of #933's exposure window.
+			// The restore_failed path is left for MigrationReceiver::purge_stale_jobs() to
+			// sweep after a grace period so a failed restore's archives stay available for
+			// support debugging in the meantime (#934).
+			foreach ( $archives as $path ) {
+				if ( \file_exists( $path ) ) {
+					\wp_delete_file( $path );
+				}
+			}
 		} catch ( \Throwable $e ) {
 			$job                  = is_array( \get_option( $job_option, null ) ) ? \get_option( $job_option ) : $job;
 			$job['status']        = 'restore_failed';

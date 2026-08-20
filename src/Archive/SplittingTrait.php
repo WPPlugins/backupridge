@@ -77,6 +77,12 @@ trait SplittingTrait {
 		$actual_size = ( file_exists( $part_path ) ) ? (int) filesize( $part_path ) : 0;
 
 		if ( $this->should_split_part( $actual_size ) ) {
+			// The part just closed will never be reopened -- the next write goes to a new
+			// part number, never back to this one (#1095). This is the only branch of
+			// end_batch() where that is true: close_current_part() alone (the else branch
+			// below) is routinely followed by reopen_current_part_for_append() for the very
+			// same part, so it must not be mistaken for "this part is finished".
+			do_action( 'backupridge_archive_part_finished', $part_path, $this->part_number, $actual_size, $this->count_entries( $part_path ) );
 			++$this->part_number;
 			$this->open_new_part();
 			$this->size_at_last_check = -1; // New part has no prior measurement.
@@ -98,6 +104,10 @@ trait SplittingTrait {
 	 */
 	public function rotate_part(): void {
 		$this->close_current_part();
+		// Same reasoning as end_batch()'s split branch (#1095): this part is never reopened.
+		$part_path   = $this->get_part_path_for_size_check( $this->part_number );
+		$actual_size = ( file_exists( $part_path ) ) ? (int) filesize( $part_path ) : 0;
+		do_action( 'backupridge_archive_part_finished', $part_path, $this->part_number, $actual_size, $this->count_entries( $part_path ) );
 		++$this->part_number;
 		$this->open_new_part();
 		$this->size_at_last_check = -1;
@@ -253,4 +263,16 @@ trait SplittingTrait {
 	 * @return void
 	 */
 	abstract protected function reopen_current_part_for_append(): void;
+
+	/**
+	 * Count entries in a closed part (its ZIP central directory), or -1 when this host
+	 * cannot verify it. Declared here (rather than left implicit) so end_batch()/
+	 * rotate_part() can report it on the backupridge_archive_part_finished hook (#1095)
+	 * without a separate interface dependency -- every concrete handler already
+	 * implements this for FileBackup's own entry-count verification (#401/#402).
+	 *
+	 * @param string $part_path Path to a closed archive part.
+	 * @return int Entry count, or -1 if this host cannot verify it.
+	 */
+	abstract public function count_entries( string $part_path ): int;
 }

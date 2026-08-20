@@ -65,6 +65,26 @@ class HostCapabilityDetector {
 	public const IO_TIER_SOURCE_PROBE = 'probe';
 
 	/**
+	 * `io_tier_source` value meaning the tier came from the Auto-detect zip-close
+	 * probe's *seed* of the estimator (#666) rather than from real backup runs (#963).
+	 *
+	 * The in-between state #610's two labels had no room for. The seed is a genuine
+	 * ZipArchive close timed on the same basis real samples use -- good enough to tune
+	 * a first job from, which is why it is still consumed as the effective IO figure --
+	 * but it is one synthetic sample, not sustained throughput across real backups.
+	 * Reporting it as `measured` is what let manifests and support bundles describe a
+	 * single probe as backup evidence, and it is exactly the mislabeled provenance that
+	 * produced wrong analyses in #611's history.
+	 *
+	 * Consumers that gate on evidence quality (detect_io_constrained_drift(),
+	 * RestoreEngine::map_io_tier_to_import_overrides()) test for
+	 * IO_TIER_SOURCE_MEASURED specifically, so they correctly decline to act on this.
+	 *
+	 * @since 1.39.1
+	 */
+	public const IO_TIER_SOURCE_PROBE_SEEDED = 'probe_seeded';
+
+	/**
 	 * `io_tier_source` value recorded in environment snapshots when no measurement of
 	 * any kind exists yet — Auto-detect never run, no timed archive-part close (#660).
 	 * A diagnostic record only: nothing tunes from it, and the tier stays null.
@@ -116,7 +136,19 @@ class HostCapabilityDetector {
 			return 'fast';
 		}
 
-		// Restricted/moderate environments: prefer fewer resumptions than default.
+		// Window-based fallback, reached only when nothing above matched (adequate RAM,
+		// IO not constrained, loopback fine, but the window is too short for 'fast').
+		//
+		// The band names read backwards at a glance and are worth stating plainly
+		// (#964 item 5): a *longer* window selects 'slow' (180 s slices) while a
+		// *shorter* one selects 'default' (45 s). That is deliberate, not inverted.
+		// The preset names describe the host's throughput class, not how restricted it
+		// is, and the slice length is bounded by the window regardless: a host that can
+		// only run 40 s per request cannot use 180 s slices, so offering it the 'slow'
+		// preset would just be clamped straight back down by the window clamp in
+		// suggest_settings(). Handing it 'default' instead states the same outcome
+		// without implying a long-slice strategy it cannot execute. Only a host with
+		// room to actually spend 180 s in one request is offered that trade.
 		if ( $window >= 60 ) {
 			return 'slow';
 		}
@@ -147,6 +179,7 @@ class HostCapabilityDetector {
 			'wp_cron_disabled'           => \defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON,
 			'loopback_status'            => $this->test_loopback(),
 			'disk_free_bytes'            => $this->get_disk_free_space(),
+			'backups_dir_bytes'          => $this->get_backups_dir_bytes(),
 			'mysqldump_available'        => $this->test_mysqldump(),
 			'effective_execution_window' => 0,
 		];
@@ -234,8 +267,8 @@ class HostCapabilityDetector {
 		$disk_write_mbps = $capabilities['disk_write_mbps'] ?? null;
 		if ( null !== $disk_write_mbps ) {
 			$lines[] = sprintf(
-				/* translators: %s: burst disk write throughput in MB/s. */
-				__( 'Disk write burst probe: ~%s MB/s (a few MB written in one request -- an upper bound, not sustained throughput).', 'backupridge' ),
+				/* translators: %s: archive-close probe throughput in MB/s. */
+				__( 'Archive close probe: ~%s MB/s (timed while closing two real zip archives during Auto-detect -- the same operation backups spend their time on, but a single short sample rather than sustained throughput).', 'backupridge' ),
 				number_format_i18n( (float) $disk_write_mbps, 2 )
 			);
 		}
@@ -276,10 +309,21 @@ class HostCapabilityDetector {
 		$lines            = [];
 		$measured_io_mbps = $capabilities['measured_io_mbps'] ?? null;
 
-		if ( self::IO_TIER_SOURCE_MEASURED === ( $capabilities['io_tier_source'] ?? null ) && null !== $measured_io_mbps ) {
+		$source = $capabilities['io_tier_source'] ?? null;
+
+		if ( self::IO_TIER_SOURCE_MEASURED === $source && null !== $measured_io_mbps ) {
 			$lines[] = sprintf(
 				/* translators: 1: IO tier id (constrained/moderate/fast), 2: measured sustained throughput in MB/s. */
 				__( 'IO tier: %1$s, from measured archive throughput (~%2$s MB/s) across real backup runs -- this is what the recommendation acts on.', 'backupridge' ),
+				$tier,
+				number_format_i18n( (float) $measured_io_mbps, 2 )
+			);
+		} elseif ( self::IO_TIER_SOURCE_PROBE_SEEDED === $source && null !== $measured_io_mbps ) {
+			// Named distinctly from both neighbours (#963): this figure came from the
+			// Auto-detect close probe, which is the right operation but a single sample.
+			$lines[] = sprintf(
+				/* translators: 1: IO tier id (constrained/moderate/fast), 2: probe-derived throughput in MB/s. */
+				__( 'IO tier: %1$s, from the Auto-detect archive close probe (~%2$s MB/s). This is what the recommendation acts on for now; it will be replaced once real backup runs have measured sustained throughput.', 'backupridge' ),
 				$tier,
 				number_format_i18n( (float) $measured_io_mbps, 2 )
 			);
@@ -342,8 +386,18 @@ class HostCapabilityDetector {
 		);
 
 		// Keep slice within the effective window when the host is restricted.
+		//
+		// Clamped to the window itself, with no 30 s floor under it (#964). The floor
+		// used to keep the suggestion at 30 s even where the window was shorter -- a
+		// host reporting max_execution_time 30 with no working set_time_limit() has a
+		// 15 s window -- so the suggested slice exceeded what the host actually
+		// enforces, guaranteeing a watchdog rescue every slice on precisely the most
+		// restricted hosts. A shorter-than-30 s suggestion is not a problem to protect
+		// against here: the engine's own margin logic (ResumptionManager's
+		// remaining-time gate, and ArchiveOperationEstimator sizing work against the
+		// usable budget) already handles a small budget correctly.
 		if ( $window > 0 && (int) $suggestions['resumption_slice_seconds'] > 0 ) {
-			$suggestions['resumption_slice_seconds'] = min( (int) $suggestions['resumption_slice_seconds'], max( 30, $window ) );
+			$suggestions['resumption_slice_seconds'] = min( (int) $suggestions['resumption_slice_seconds'], $window );
 		}
 
 		// When loopback fails, prefer shorter max interval (WP-Cron can be sluggish).
@@ -363,12 +417,60 @@ class HostCapabilityDetector {
 		// ceiling the runtime cap tightens, not a preset concern). This is the more
 		// precise signal that gap left open -- the actual value a real completed job's
 		// measured close throughput supported (#664/#668), not a preset guess.
-		$measured_archive_cap = HostPerformanceProfile::get_fresh_effective_archive_max_size_mb();
+		$measured_archive_cap = $this->measured_archive_cap_mb( (int) ( $suggestions['resumption_slice_seconds'] ?? 0 ) );
 		if ( null !== $measured_archive_cap ) {
 			$suggestions['archive_max_size_mb'] = min( (int) $suggestions['archive_max_size_mb'], $measured_archive_cap );
 		}
 
 		return $suggestions;
+	}
+
+	/**
+	 * The measured archive part-size ceiling this suggestion should be held to, stated
+	 * for the slice the suggestion itself proposes (#961).
+	 *
+	 * The persisted cap (HostPerformanceProfile) is not an absolute number. When it
+	 * came from the runtime safety cap it is slice-relative -- at 2.0 s/MB a 45 s slice
+	 * supports ~10 MB while a 240 s slice supports ~53 MB -- and this method is called
+	 * from a suggestion that routinely *changes* the slice (the io_constrained baseline
+	 * raises it to 240 s). Replaying the stored number there recommended a value from a
+	 * regime that no longer applies: ~5x more parts than the suggested slice needs, each
+	 * paying #689's per-part fixed overhead.
+	 *
+	 * So a slice-relative cap is re-derived against the suggested slice through the same
+	 * formula the runtime uses (compute_safety_cap_bytes(), which also honours a learned
+	 * kill/tolerated window over the pacing slice, #989). A cap with no slice context is
+	 * a throughput optimum (#739) that no slice produced, and is replayed as-is. When a
+	 * slice-relative cap cannot be re-derived -- no measured close throughput on record,
+	 * or the suggested preset does not slice at all -- there is no defensible number to
+	 * offer and none is: the preset baseline stands on its own.
+	 *
+	 * @since 1.39.1
+	 *
+	 * @param int $suggested_slice_seconds The resumption_slice_seconds this suggestion proposes (0 = no slicing).
+	 * @return int|null Cap in MB, or null when no measured cap applies.
+	 */
+	private function measured_archive_cap_mb( int $suggested_slice_seconds ): ?int {
+		$recorded_mb = HostPerformanceProfile::get_fresh_effective_archive_max_size_mb();
+		if ( null === $recorded_mb ) {
+			return null;
+		}
+
+		$recorded_slice = HostPerformanceProfile::get_fresh_effective_archive_max_size_mb_slice_seconds();
+		if ( null === $recorded_slice ) {
+			return $recorded_mb;
+		}
+
+		if ( $suggested_slice_seconds <= 0 || ! ArchiveOperationEstimator::has_measured_close_throughput() ) {
+			return null;
+		}
+
+		$cap_bytes = ArchiveOperationEstimator::compute_safety_cap_bytes( (float) $suggested_slice_seconds );
+		if ( $cap_bytes <= 0 ) {
+			return null;
+		}
+
+		return max( 1, (int) \floor( $cap_bytes / ( 1024 * 1024 ) ) );
 	}
 
 	/**
@@ -419,10 +521,28 @@ class HostCapabilityDetector {
 				'compression_level'        => 2,
 			],
 			'io_constrained' => [
-				'archive_max_size_mb'      => 750,
+				// Never above the plugin default (#961). The original 750 predates the
+				// #663/#664 close measurements, which established the opposite for
+				// exactly this host class: a ZipArchive-style close rewrites the whole
+				// part on every flush, so total close work grows with part size
+				// (#623's field data confirmed the rewrite amplification). Relaxing the
+				// ceiling 7.5x on the slowest hosts also made "Apply recommended
+				// settings" *loosen* a limit on a probe-classified host, which #623's
+				// exit criterion 2 forbids -- and the runtime safety cap narrowed it
+				// again on the first job, so the recommendation immediately tripped the
+				// plugin's own drift advisory against itself. Measured evidence still
+				// tightens this further at runtime; the preset just no longer guesses
+				// upward.
+				'archive_max_size_mb'      => 100,
 				'db_chunk_size'            => 2000,
 				'db_insert_buffer_kb'      => 16,
-				'file_batch_size'          => 250,
+				// Not above the default (#964). apply_io_constrained_floor() documents
+				// this knob as one where "smaller is safer under both memory pressure and
+				// IO pressure", and it is in that method's tighten set -- a baseline of
+				// 250, larger than default (200), slow (150) and low_ram (100),
+				// contradicted its own stated rationale even though the min() still
+				// behaved.
+				'file_batch_size'          => 200,
 				// More pacing by default on measured/selected IO-constrained hosts (#449/#589):
 				// yields IO to live traffic instead of just accepting the sustained pressure.
 				'backup_intensity'         => 'moderate',
@@ -508,8 +628,11 @@ class HostCapabilityDetector {
 	 *   runtime, because ArchiveOperationEstimator::compute_max_part_bytes() sizes parts
 	 *   against the slice budget it is actually given, using measured close throughput.
 	 * - `archive_max_size_mb` for the same reason -- it is a ceiling the runtime cap
-	 *   tightens, and the IO baseline's value is *higher*, so applying it here would
-	 *   relax rather than constrain.
+	 *   tightens from real close measurements, so a preset constant has no evidence to
+	 *   add here. (Until #961 the IO baseline's value was also *higher* than every
+	 *   other preset's, which would have made applying it here relax rather than
+	 *   constrain; that is fixed, but the knob still stays out of this set, because
+	 *   the measured cap re-derived in suggest_settings() is the better signal.)
 	 * - `compression_level` cuts both ways on a slow disk (less CPU per byte, but more
 	 *   bytes written), so there is no safe direction to take without measuring it.
 	 *
@@ -803,6 +926,40 @@ class HostCapabilityDetector {
 	}
 
 	/**
+	 * Sum the size of every file already stored in the local backups directory
+	 * invisible capacity constraint into an obvious one in the host-capabilities
+	 * table.
+	 *
+	 * @since 1.39.0
+	 *
+	 * @return int|null Total bytes, or null when the directory does not exist or cannot be scanned.
+	 */
+	private function get_backups_dir_bytes(): ?int {
+		$dir = \function_exists( 'backupridge_get_backups_dir' ) ? \backupridge_get_backups_dir() : '';
+		if ( '' === $dir || ! \is_dir( $dir ) ) {
+			return null;
+		}
+
+		$total = 0;
+		try {
+			$iterator = new \RecursiveIteratorIterator(
+				new \RecursiveDirectoryIterator( $dir, \FilesystemIterator::SKIP_DOTS ),
+				\RecursiveIteratorIterator::SELF_FIRST
+			);
+			foreach ( $iterator as $file ) {
+				if ( $file->isFile() ) {
+					$total += $file->getSize();
+				}
+			}
+		} catch ( \Throwable $e ) {
+			// An unreadable subdirectory mid-walk would otherwise under-report a partial
+			// total silently; null ("unknown") is more honest than a wrong small number.
+			return null;
+		}
+		return $total;
+	}
+
+	/**
 	 * Test whether mysqldump binary is available.
 	 *
 	 * @since 1.0.0
@@ -863,8 +1020,10 @@ class HostCapabilityDetector {
 			// realistic starting rate instead of the uncalibrated 2.0 s/MB default
 			// (#664/#665's throughput objective is gated on a rate existing at all).
 			// Never overwrites real evidence: gated on $was_unmeasured, captured before
-			// this probe ran (#666).
-			ArchiveOperationEstimator::record_close_duration( 1024 * 1024, $probe_seconds_per_mb );
+			// this probe ran (#666). Recorded as a seed rather than a sample (#963) so
+			// later reads can still tell this apart from real backup evidence -- the
+			// $was_unmeasured capture only protects the label within *this* call.
+			ArchiveOperationEstimator::seed_close_throughput_from_probe( 1024 * 1024, $probe_seconds_per_mb );
 		}
 
 		if ( null !== $probe_mbps || null !== $result['io_tier'] ) {
@@ -903,7 +1062,12 @@ class HostCapabilityDetector {
 		if ( null === $tier ) {
 			$source = null;
 		} elseif ( null !== $measured_tier ) {
-			$source = self::IO_TIER_SOURCE_MEASURED;
+			// A rate that only the Auto-detect probe seeded is still the best figure to
+			// tune from, but it is not the "sustained throughput across real backups"
+			// claim `measured` makes (#963).
+			$source = ArchiveOperationEstimator::close_throughput_is_probe_seed_only()
+				? self::IO_TIER_SOURCE_PROBE_SEEDED
+				: self::IO_TIER_SOURCE_MEASURED;
 		} else {
 			$source = self::IO_TIER_SOURCE_PROBE;
 		}
@@ -979,15 +1143,26 @@ class HostCapabilityDetector {
 	 *
 	 * Deliberately narrower than suggest_settings(): it never widens a knob, and it
 	 * only reports knobs where the io_constrained baseline is unambiguously the safer
-	 * direction regardless of which preset produced the saved value -- the exact same
+	 * direction regardless of which preset produced the saved value -- almost the same
 	 * knob set apply_io_constrained_floor() tightens, for the reasons documented there
 	 * (resumption_slice_seconds, archive_max_size_mb, and compression_level have no
-	 * evidence-only safe direction and are excluded here for the same reasons).
+	 * evidence-only safe direction and are excluded here for the same reasons; since
+	 * #962 db_insert_buffer_kb is excluded too, for a different reason given below).
+	 *
+	 * Note what these targets are and are not: they are the io_constrained preset's
+	 * fixed constants, identical for every host at or below the 10 MB/s threshold
+	 * whether it measured 0.5 MB/s or 9.9 MB/s. The measurement decides *whether* to
+	 * suggest, never *what* to suggest. Only PerformanceSuggestions' separate
+	 * archive_max_size_mb recommendation is derived from the measured figure itself,
+	 * and the suggestion copy names that distinction rather than presenting all of
+	 * these as measurement-derived (#962).
 	 *
 	 * Only fires when the tier came from sustained archive throughput observed across
-	 * real backups (IO_TIER_SOURCE_MEASURED). A tier from the burst write probe alone
+	 * real backups (IO_TIER_SOURCE_MEASURED). A tier from the Auto-detect probe alone
 	 * is exactly the unreliable signal #610 exists to not act on, and there is no
-	 * evidence yet that would justify nagging the user to tighten anything.
+	 * evidence yet that would justify nagging the user to tighten anything. Since #963
+	 * that correctly excludes a probe *seed* too (IO_TIER_SOURCE_PROBE_SEEDED), which
+	 * previously satisfied this gate by writing the same option a real sample does.
 	 *
 	 * @since 1.0.0
 	 *
@@ -1004,7 +1179,15 @@ class HostCapabilityDetector {
 		$baseline = self::preset_baselines()['io_constrained'];
 		$drift    = [];
 
-		foreach ( [ 'db_chunk_size', 'db_insert_buffer_kb', 'file_batch_size', 'upload_chunk_size_mb' ] as $key ) {
+		// db_insert_buffer_kb is deliberately absent (#962). It is the flush threshold of
+		// a *text buffer* PhpExportHandler fwrite()s to the dump file, so 50 KB vs 16 KB
+		// writes land in the page cache either way -- if anything, smaller flushes mean
+		// more write calls for the same bytes -- and there is no memory argument at this
+		// magnitude either. Recommending it as an IO remedy costs the advisory more
+		// credibility than the knob could ever return: a user who looks up what it does
+		// concludes the recommendation engine does not understand its own settings. It
+		// stays in the preset baselines, where it is harmless.
+		foreach ( [ 'db_chunk_size', 'file_batch_size', 'upload_chunk_size_mb' ] as $key ) {
 			$current = (int) ( $current_settings[ $key ] ?? 0 );
 			$target  = (int) $baseline[ $key ];
 			if ( $current > $target ) {
@@ -1163,6 +1346,25 @@ class HostCapabilityDetector {
 
 	/**
 	 * Classify a write throughput figure into a coarse, user-facing tier.
+	 *
+	 * Known caveat, documented rather than corrected (#962): the "measured IO" figure
+	 * this classifies is archive-*close* throughput, which conflates deflate CPU with
+	 * disk IO -- a close is a rewrite of the whole part plus compression. That makes
+	 * the classification mildly self-referential, because applying the io_constrained
+	 * preset lowers compression_level 3 -> 2, which reduces CPU per byte and so *raises*
+	 * the measured MB/s. A host sitting just under the 10 MB/s threshold can therefore
+	 * measure just over it after its own recommendation is applied, and stop being
+	 * classified constrained.
+	 *
+	 * Not treated as a bug to fix here. The feedback is in the stabilising direction
+	 * (the tier is only re-evaluated from later real backups, which run under the new
+	 * setting, so the figure describes the configuration actually in force), and the
+	 * knobs the tier drives are all safe-direction: nothing is loosened by drifting
+	 * back across the boundary, the suggestion simply stops firing. Normalising the
+	 * figure for compression level would mean measuring deflate cost separately from
+	 * write cost, which no current instrumentation separates -- a larger change than
+	 * the ambiguity justifies. Recorded so a future reader does not mistake the
+	 * oscillation for a measurement bug.
 	 *
 	 * @since 1.0.0
 	 *

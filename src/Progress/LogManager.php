@@ -36,6 +36,12 @@ class LogManager {
 	public const LEVEL_CRITICAL = 'critical';
 
 	/**
+	 * Canonical debug level -- diagnostic detail meant for the Technical log view only,
+	 * hidden from Simple mode client-side (#1086).
+	 */
+	public const LEVEL_DEBUG = 'debug';
+
+	/**
 	 * Allowlist of canonical log levels (case-insensitive at the input boundary).
 	 *
 	 * @var array<int, string>
@@ -45,6 +51,7 @@ class LogManager {
 		self::LEVEL_WARNING,
 		self::LEVEL_ERROR,
 		self::LEVEL_CRITICAL,
+		self::LEVEL_DEBUG,
 	];
 
 	/**
@@ -72,7 +79,7 @@ class LogManager {
 	 * `LEVEL_INFO` so the on-disk log stays within the documented vocabulary.
 	 *
 	 * @param string $job_id  Job ID.
-	 * @param string $level   Log level (info, warning, error, critical).
+	 * @param string $level   Log level (info, warning, error, critical, debug).
 	 * @param string $message Log message.
 	 * @return void
 	 */

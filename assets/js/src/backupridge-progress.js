@@ -20,12 +20,32 @@
   var _lastFileCountProcessed = null;
   var _lastFileCountTotal = null;
 
-  /** Last valid ETA (seconds); keep showing it when backend sends null so we don't flip to "Calculating..." */
+  /** Last valid ETA (seconds); keep showing it when backend sends null so we don't flip to "Calculating..."
+   *  #1080: only a short bridge over gaps -- invalidated on phase change (a files-phase
+   *  projection is not an upload-phase projection) and aged out after ETA_CACHE_MAX_AGE_MS
+   *  without a fresh backend value, so a frozen estimate never renders as live for hours. */
   var _lastValidEtaSeconds = null;
+  var _lastValidEtaPhaseIndex = -1;
+  var _lastValidEtaAtMs = 0;
+
+  /** #1080: how long a cached ETA may keep rendering after the backend stops sending one (ms). */
+  var ETA_CACHE_MAX_AGE_MS = 30000;
 
   /** F17: Last announced phase and progress decile for live region throttling */
   var _lastAnnouncedPhase = null;
   var _lastAnnouncedProgressDecile = -1;
+
+  /** #1083: last known state per destination id, so a destination finishing/failing can be
+   *  announced exactly once (diffed against the previous status poll) rather than re-announced
+   *  on every subsequent poll while it stays complete/failed. */
+  var _lastDestinationStates = {};
+
+  /** #1083: whether the destination breakdown list is currently expanded (user's own choice;
+   *  survives across status polls until resetVisualState()). */
+  var _destinationsExpanded = false;
+
+  /** #1083: whether the show/hide toggle's click handler has been bound yet. */
+  var _destinationsToggleBound = false;
 
   /** Ordered phase list */
   var PHASES = ['init', 'db', 'files', 'archive', 'upload', 'finalize'];
@@ -49,6 +69,21 @@
 
   function fmtDurTwo(template, a, b) {
     return String(template).replace('%1$d', String(a)).replace('%2$d', String(b));
+  }
+
+  /**
+   * Replace %1$d/%1$s..%N$d/%N$s-style placeholders in template with values[0..N-1], in order.
+   * Used where a format string needs more placeholders than the fixed two-arg helpers above
+   * handle (#1083's destination row format has seven).
+   */
+  function fmtMulti(template, values) {
+    var out = String(template);
+    for (var i = 0; i < values.length; i++) {
+      var n = i + 1;
+      out = out.split('%' + n + '$d').join(String(values[i]));
+      out = out.split('%' + n + '$s').join(String(values[i]));
+    }
+    return out;
   }
 
   function phaseLabelFor(phaseKey) {
@@ -320,20 +355,56 @@
     // position.
     var uploadedRow = document.getElementById('backupridge-status-uploaded-row');
     var uploadedEl = document.getElementById('backupridge-status-uploaded');
+    var uploadedPhase = (effectiveIndex >= PHASES.length) ? 'complete' : PHASES[effectiveIndex];
     if (uploadedRow && uploadedEl) {
-      var uploadedPhase = (effectiveIndex >= PHASES.length) ? 'complete' : PHASES[effectiveIndex];
       if (uploadedPhase === 'upload' && status.upload_parts_total) {
         uploadedRow.style.display = '';
-        var uploadedTmpl = pi18n('progress_uploaded_format', '%1$d / %2$d parts \u00b7 %3$s / %4$s');
-        uploadedEl.textContent = String(uploadedTmpl)
-          .replace('%1$d', this.formatNumber(status.upload_parts_done || 0))
-          .replace('%2$d', this.formatNumber(status.upload_parts_total))
-          .replace('%3$s', this.formatBytes(status.upload_bytes_done || 0))
-          .replace('%4$s', this.formatBytes(status.upload_bytes_total || 0));
+
+        // #1082/#1083: with more than one destination, name which one is current and how
+        // far *it* has gotten, alongside the existing phase-wide total -- "610/620" alone
+        // does not say whether that is 4 of 5 destinations done or one destination stuck.
+        // Falls back to the plain phase-wide row for a single destination (redundant to
+        // repeat "Destination 1 of 1") or when no destination is currently active (all
+        // done, or between destinations).
+        var destinations = Array.isArray(status.upload_destinations) ? status.upload_destinations : [];
+        var destinationsTotal = status.upload_destinations_total || 0;
+        var current = null;
+        var currentIndex = -1;
+        for (var di = 0; di < destinations.length; di++) {
+          if (destinations[di] && destinations[di].state === 'active') {
+            current = destinations[di];
+            currentIndex = di + 1;
+            break;
+          }
+        }
+
+        if (destinationsTotal > 1 && current) {
+          var destTmpl = pi18n('progress_uploaded_destination_format', 'Destination %1$d of %2$d (%3$s) \u00b7 %4$d / %5$d parts \u00b7 %6$d / %7$d total');
+          uploadedEl.textContent = fmtMulti(destTmpl, [
+            currentIndex,
+            destinationsTotal,
+            current.label || current.id || '',
+            current.parts_done || 0,
+            current.parts_total || 0,
+            status.upload_parts_done || 0,
+            status.upload_parts_total
+          ]);
+        } else {
+          var uploadedTmpl = pi18n('progress_uploaded_format', '%1$d / %2$d parts \u00b7 %3$s / %4$s');
+          uploadedEl.textContent = String(uploadedTmpl)
+            .replace('%1$d', this.formatNumber(status.upload_parts_done || 0))
+            .replace('%2$d', this.formatNumber(status.upload_parts_total))
+            .replace('%3$s', this.formatBytes(status.upload_bytes_done || 0))
+            .replace('%4$s', this.formatBytes(status.upload_bytes_total || 0));
+        }
       } else {
         uploadedRow.style.display = 'none';
       }
     }
+
+    // #1083: per-destination breakdown table (collapsed by default), shown only for the
+    // duration of the upload phase and only when there is more than one destination.
+    this.updateUploadDestinations(status, uploadedPhase);
 
     // Speed (F13: tooltip)
     var speedEl = document.getElementById('backupridge-status-speed');
@@ -360,22 +431,54 @@
     var etaEl = document.getElementById('backupridge-status-eta');
     if (etaEl) {
       var remaining = status.remaining_time;
+      // #1080: the backend's rolling ETA is the live fallback the sticky cache was
+      // standing in for. It is evidence-guarded and nulled on phase change server-side,
+      // so it can never resurrect another phase's projection.
+      if ((remaining === undefined || remaining === null)
+          && status.rolling_eta_seconds !== undefined && status.rolling_eta_seconds !== null) {
+        remaining = status.rolling_eta_seconds;
+      }
       if (remaining !== undefined && remaining !== null) {
         _lastValidEtaSeconds = remaining;
+        _lastValidEtaPhaseIndex = effectiveIndex;
+        _lastValidEtaAtMs = Date.now();
+      } else if (_lastValidEtaSeconds !== null
+          && (_lastValidEtaPhaseIndex !== effectiveIndex || (Date.now() - _lastValidEtaAtMs) > ETA_CACHE_MAX_AGE_MS)) {
+        _lastValidEtaSeconds = null;
       }
-      var displayEta = _lastValidEtaSeconds !== null ? _lastValidEtaSeconds : remaining;
+      var isCachedEta = (remaining === undefined || remaining === null) && _lastValidEtaSeconds !== null;
+      var displayEta = isCachedEta ? _lastValidEtaSeconds : remaining;
       var isComplete = (effectiveIndex >= PHASES.length) || (status.status === 'complete');
+      var etaPhase = (effectiveIndex >= PHASES.length) ? 'complete' : PHASES[effectiveIndex];
       if (isComplete) {
         etaEl.textContent = pi18n('progress_eta_completed', 'Completed');
         etaEl.removeAttribute('title');
       } else if (displayEta !== undefined && displayEta !== null) {
         if (displayEta > 0) {
-          etaEl.textContent = '~' + this.formatDuration(displayEta);
-          etaEl.setAttribute('title', pi18n('progress_eta_based_on_speed', 'Based on current speed; may vary.'));
+          // #1081: name what is being estimated -- the ETA is always phase-scoped (never
+          // a whole-job total), but a bare "~14m" gave no way to tell. The tooltip also
+          // names its basis so it agrees with what "Speed" is showing.
+          etaEl.textContent = fmtMulti(pi18n('progress_eta_phase_format', '%1$s left in %2$s'), [
+            '~' + this.formatDuration(displayEta),
+            phaseLabelFor(etaPhase)
+          ]);
+          etaEl.setAttribute('title', isCachedEta
+            ? pi18n('progress_eta_last_estimate', 'Last estimate; awaiting fresh data.')
+            : (etaPhase === 'upload'
+              ? pi18n('progress_eta_based_on_upload_speed', 'Based on recent upload throughput to remote destinations; may vary.')
+              : pi18n('progress_eta_based_on_speed', 'Based on file-processing throughput this phase; may vary.')));
         } else {
           etaEl.textContent = pi18n('progress_eta_almost_done', 'Almost done');
           etaEl.removeAttribute('title');
         }
+      } else if (status.degradation_detected || status.health_advisory) {
+        // #1081: a stalled/degraded backup used to render the same "Calculating..."
+        // shrug as ordinary evidence-gathering, even though degradation_detected /
+        // health_advisory were already in the payload unused for this field.
+        etaEl.textContent = pi18n('progress_eta_degraded', 'Running slower than usual');
+        etaEl.setAttribute('title', (typeof status.health_advisory === 'string' && status.health_advisory)
+          ? status.health_advisory
+          : pi18n('progress_eta_degraded_title', 'Throughput has dropped; the backup is continuing but taking longer than typical.'));
       } else {
         etaEl.textContent = pi18n('progress_eta_calculating', 'Calculating...');
         etaEl.setAttribute('title', pi18n('progress_eta_will_appear', 'ETA will appear once enough data is available.'));
@@ -437,6 +540,126 @@
   };
 
   /**
+   * #1082/#1083: per-destination upload breakdown -- an expandable list under the Uploaded
+   * row showing each destination's own state/progress, so a multi-destination job can answer
+   * "is my data offsite anywhere yet", "which destination is slow", and "did any of them
+   * fail" while the backup is still running (not just at completion, via
+   * complete_with_warnings, #597).
+   *
+   * Degrades cleanly: absent upload_destinations (older status option mid-resumption, or a
+   * backend that has not reported one yet this segment) and a single-destination job both
+   * collapse to hiding this whole block, leaving the plain Uploaded row above as the only
+   * upload-phase detail -- exactly today's behaviour.
+   */
+  backupridgeAdmin.Progress.updateUploadDestinations = function(status, uploadedPhase) {
+    var container = document.getElementById('backupridge-upload-destinations');
+    var list = document.getElementById('backupridge-upload-destinations-list');
+    var toggle = document.getElementById('backupridge-upload-destinations-toggle');
+    if (!container || !list || !toggle) {
+      return;
+    }
+
+    var destinations = Array.isArray(status.upload_destinations) ? status.upload_destinations : [];
+    var destinationsTotal = status.upload_destinations_total || 0;
+
+    if (uploadedPhase !== 'upload' || destinationsTotal <= 1 || destinations.length === 0) {
+      container.style.display = 'none';
+      return;
+    }
+
+    if (!_destinationsToggleBound) {
+      _destinationsToggleBound = true;
+      toggle.addEventListener('click', function() {
+        _destinationsExpanded = !_destinationsExpanded;
+        backupridgeAdmin.Progress.applyDestinationsExpandedState();
+      });
+    }
+
+    container.style.display = '';
+    this.applyDestinationsExpandedState();
+
+    var announcerEl = document.getElementById('backupridge-status-announcer');
+
+    var stateIcon = { complete: '✓', failed: '✗', active: '▸', pending: '•' };
+    var html = '';
+    for (var i = 0; i < destinations.length; i++) {
+      var dest = destinations[i] || {};
+      var state = dest.state || 'pending';
+      var label = dest.label || dest.id || '';
+      var partsDone = dest.parts_done || 0;
+      var partsTotal = dest.parts_total || 0;
+      var bytesDone = dest.bytes_done || 0;
+      var bytesTotal = dest.bytes_total || 0;
+      var pct = bytesTotal > 0 ? Math.min(100, Math.round((bytesDone / bytesTotal) * 100)) : 0;
+
+      var statusText;
+      if ('complete' === state) {
+        var doneSeconds = (dest.started_at && status.last_updated) ? Math.max(0, status.last_updated - dest.started_at) : 0;
+        statusText = String(pi18n('progress_destination_done_in', 'done in %s')).replace('%s', this.formatDuration(doneSeconds));
+      } else if ('failed' === state) {
+        statusText = pi18n('progress_destination_failed', 'Failed') + (dest.error ? ' — ' + dest.error : '');
+      } else if ('active' === state) {
+        statusText = dest.bytes_per_second ? this.formatBytes(dest.bytes_per_second) + '/s' : '';
+      } else {
+        statusText = pi18n('progress_destination_pending', 'Waiting…');
+      }
+
+      html += '<li class="backupridge-upload-destination backupridge-upload-destination--' + state + '" data-id="' + this.escapeHtml(dest.id || '') + '">'
+        + '<span class="backupridge-upload-destination__icon" aria-hidden="true">' + (stateIcon[state] || stateIcon.pending) + '</span>'
+        + '<span class="backupridge-upload-destination__label">' + this.escapeHtml(label) + '</span>'
+        + '<span class="backupridge-upload-destination__parts">' + this.formatNumber(partsDone) + ' / ' + this.formatNumber(partsTotal) + '</span>'
+        + '<span class="backupridge-upload-destination__bytes">' + this.formatBytes(bytesDone) + '</span>'
+        + '<span class="backupridge-upload-destination__bar"><span class="backupridge-upload-destination__bar-fill" style="width:' + pct + '%"></span></span>'
+        + '<span class="backupridge-upload-destination__status">' + this.escapeHtml(statusText) + '</span>'
+        + '</li>';
+
+      // A destination reaching complete/failed for the first time is worth announcing --
+      // the only way to know a destination finished before this was to read the log.
+      var prevState = _lastDestinationStates[dest.id];
+      if (prevState !== state && ('complete' === state || 'failed' === state)) {
+        if (announcerEl) {
+          var announceTmpl = 'complete' === state
+            ? pi18n('announcer_destination_complete', '%s destination complete.')
+            : pi18n('announcer_destination_failed', '%s destination failed.');
+          announcerEl.textContent = String(announceTmpl).replace('%s', label);
+        }
+      }
+      _lastDestinationStates[dest.id] = state;
+    }
+    list.innerHTML = html;
+  };
+
+  /**
+   * #1083: apply the current expand/collapse choice to the toggle button and list. Split out
+   * from updateUploadDestinations so the click handler can re-apply it without waiting for
+   * the next status poll.
+   */
+  backupridgeAdmin.Progress.applyDestinationsExpandedState = function() {
+    var list = document.getElementById('backupridge-upload-destinations-list');
+    var toggle = document.getElementById('backupridge-upload-destinations-toggle');
+    if (!list || !toggle) {
+      return;
+    }
+    list.hidden = !_destinationsExpanded;
+    toggle.setAttribute('aria-expanded', _destinationsExpanded ? 'true' : 'false');
+    toggle.textContent = _destinationsExpanded
+      ? pi18n('progress_destinations_hide', 'Hide destination breakdown')
+      : pi18n('progress_destinations_show', 'Show destination breakdown');
+  };
+
+  /**
+   * Minimal HTML-escape for text interpolated into innerHTML (destination labels/ids are
+   * user-configured provider names).
+   */
+  backupridgeAdmin.Progress.escapeHtml = function(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  };
+
+  /**
    * Reset monotonic guards and file-count cache (call when starting a new backup)
    */
   backupridgeAdmin.Progress.resetPhaseIndex = function() {
@@ -445,8 +668,12 @@
     _lastFileCountProcessed = null;
     _lastFileCountTotal = null;
     _lastValidEtaSeconds = null;
+    _lastValidEtaPhaseIndex = -1;
+    _lastValidEtaAtMs = 0;
     _lastAnnouncedPhase = null;
     _lastAnnouncedProgressDecile = -1;
+    _lastDestinationStates = {};
+    _destinationsExpanded = false;
     var pausedEl = document.getElementById('backupridge-status-paused');
     if (pausedEl) {
       pausedEl.style.display = 'none';
@@ -455,6 +682,15 @@
     var uploadedRowReset = document.getElementById('backupridge-status-uploaded-row');
     if (uploadedRowReset) {
       uploadedRowReset.style.display = 'none';
+    }
+    var destinationsReset = document.getElementById('backupridge-upload-destinations');
+    if (destinationsReset) {
+      destinationsReset.style.display = 'none';
+    }
+    var destinationsListReset = document.getElementById('backupridge-upload-destinations-list');
+    if (destinationsListReset) {
+      destinationsListReset.innerHTML = '';
+      destinationsListReset.hidden = true;
     }
     var announcerEl = document.getElementById('backupridge-status-announcer');
     if (announcerEl) {

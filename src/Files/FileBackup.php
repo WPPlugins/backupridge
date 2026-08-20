@@ -417,14 +417,19 @@ class FileBackup {
 				// Persisted onto effective_limits too (#1027) so a later render (the
 				// Settings-page disclosure) can name it without re-deriving a guess
 				// from a since-changed slice budget.
+				// close_fit_seconds is the budget the cap was actually derived against
+				// (#961): the effective value is slice-relative, so a later consumer that
+				// changes the slice (HostCapabilityDetector::suggest_settings()) must
+				// re-derive rather than replay it as an absolute ceiling.
 				$close_fit_basis                         = ArchiveOperationEstimator::close_fit_tolerance_basis( $this->resumption->get_slice_budget_seconds() );
 				$effective_limits['archive_max_size_mb'] = [
-					'configured'      => $max_size_mb,
-					'effective'       => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
-					'bound_by'        => $part_size_bound_by ?? ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
-					'close_fit_basis' => $close_fit_basis,
+					'configured'        => $max_size_mb,
+					'effective'         => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
+					'bound_by'          => $part_size_bound_by ?? ArchiveOperationEstimator::part_size_bound_by( $this->resumption->get_slice_budget_seconds(), $max_size_mb * 1024 * 1024 ),
+					'close_fit_basis'   => $close_fit_basis,
+					'close_fit_seconds' => ArchiveOperationEstimator::close_fit_tolerance_seconds( $this->resumption->get_slice_budget_seconds() ),
 				];
-				$basis_phrase = ArchiveOperationEstimator::close_fit_basis_phrase( $close_fit_basis );
+				$basis_phrase                            = ArchiveOperationEstimator::close_fit_basis_phrase( $close_fit_basis );
 				$this->status->log(
 					$job_id,
 					'info',
@@ -1401,6 +1406,17 @@ class FileBackup {
 			$total_size = $handler->get_size();
 			$this->status->log( $job_id, 'info', sprintf( 'Closing archive. Parts: %d, Total size: %s', $part_count, size_format( $total_size, 2 ) ) );
 
+			// Handlers support get_all_part_paths() for single or multi-part archives. Fetched
+			// here (moved up from just before the rename loop below, #1095) and reused for
+			// both: the part-finished hook needs the last-closed part's *pre-rename* path (its
+			// consumer, e.g. rolling upload, is responsible for its own rename/use of it), and
+			// re-fetching after firing the hook would see nothing where rolling mode has
+			// already deleted the part.
+			$building_paths = $handler->get_all_part_paths();
+			if ( ! empty( $building_paths ) ) {
+				$this->fire_part_finished_hook_for_current_part( $handler, (string) end( $building_paths ), $part_count );
+			}
+
 			// Clean up scan manifest files; no longer needed after successful archive.
 			if ( \file_exists( $manifest_path ) ) {
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
@@ -1416,8 +1432,6 @@ class FileBackup {
 				}
 			}
 
-			// Handlers support get_all_part_paths() for single or multi-part archives.
-			$building_paths = $handler->get_all_part_paths();
 			// Rename .building files to final paths so the zip is on disk atomically (avoids 0-byte file on some hosts).
 			$archive_dir  = \dirname( $archive_path );
 			$archive_stem = \pathinfo( $archive_path, \PATHINFO_FILENAME );
@@ -1532,6 +1546,17 @@ class FileBackup {
 	 *                          specific tracked file is not present in the archive by name (#885).
 	 */
 	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, string $archive_path, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0, int $rearchive_allowance = 0, int $files_skipped = 0, array $job = [], array $components = [], array $identity_entry_names = [] ): void {
+		// Rolling upload mode (#1095): every part was already uploaded and deleted locally
+		// as it closed, so there is nothing left on disk to re-open, re-scan, or run the
+		// identity check (#885) against. The count-only half of this verification is still
+		// possible: RollingUploadCoordinator read each part's own entry count and
+		// accumulated it (job['rolling_verified_entries']) right before deleting that part,
+		// while it still existed locally.
+		if ( ! empty( $job['rolling_upload_active'] ) ) {
+			$this->verify_rolling_archive_entry_count( $job_id, $job, $files_added_total, $embedded_files, $db_entries_added, $rearchive_allowance, $identity_entry_names );
+			return;
+		}
+
 		if ( empty( $paths ) ) {
 			// Nothing to verify against; a real handler with files_added_total > 0 always
 			// yields at least one part path here (guaranteed by the empty-archive guard above).
@@ -1681,6 +1706,115 @@ class FileBackup {
 				$verified_entries,
 				$expected_entries,
 				count( $paths ),
+				$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
+			)
+		);
+	}
+
+	/**
+	 * Count-only entry verification for a rolling-upload backup (#1095) -- the identity
+	 * check (#885) is a disclosed, known gap for this mode (see #1103's follow-up issue),
+	 * since it needs the parts still present locally to compare entry names against.
+	 *
+	 * Mirrors verify_archive_entry_count()'s deficit/surplus/exact-match comparison and
+	 * messaging, sourced from RollingUploadCoordinator's running total
+	 * (job['rolling_verified_entries']) instead of re-reading parts that no longer exist,
+	 * against the same $expected_entries this method's non-rolling counterpart computes.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string               $job_id              Job ID.
+	 * @param array<string, mixed> $job          Job data.
+	 * @param int                  $files_added_total   Total files added across the whole job.
+	 * @param mixed                $embedded_files      Extra embedded files (name => content) or not an array.
+	 * @param int                  $db_entries_added    Database entries added.
+	 * @param int                  $rearchive_allowance Entries a killed slice re-archived (accounting tolerance).
+	 * @param array<int, string>   $identity_entry_names Identity manifest entry names embedded.
+	 * @return void
+	 * @throws \RuntimeException When the shortfall exceeds the rearchive allowance.
+	 */
+	private function verify_rolling_archive_entry_count( string $job_id, array $job, int $files_added_total, $embedded_files, int $db_entries_added, int $rearchive_allowance, array $identity_entry_names ): void {
+		if ( ! empty( $job['rolling_verification_inconclusive'] ) ) {
+			$this->status->log( $job_id, LogManager::LEVEL_INFO, 'Archive verification: skipped for this rolling-upload backup -- entry count could not be verified for at least one part on this host.' );
+			return;
+		}
+
+		$part_count = (int) ( $job['rolling_part_count'] ?? 0 );
+		if ( $part_count < 1 ) {
+			// No parts were ever reported as finished -- nothing to verify against.
+			return;
+		}
+
+		$metadata_entries = 1 + count( $identity_entry_names );
+		if ( is_array( $embedded_files ) ) {
+			$metadata_entries += count( $embedded_files );
+		}
+		$expected_entries = $this->implied_entry_count( $files_added_total, $rearchive_allowance ) + $metadata_entries;
+		$verified_entries = (int) ( $job['rolling_verified_entries'] ?? 0 );
+
+		if ( $verified_entries < $expected_entries ) {
+			$deficit = $expected_entries - $verified_entries;
+			if ( $deficit <= $rearchive_allowance ) {
+				$this->status->log(
+					$job_id,
+					LogManager::LEVEL_WARNING,
+					sprintf(
+						/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: shortfall, 5: entries a killed slice re-archived, 6: named entries or a note that none could be named, 7: breakdown of what the expected entries are */
+						__( 'Archive verification (rolling upload): found %1$d/%2$d archive entries across %3$d part(s) -- %4$d fewer than expected (%7$s). A slice was killed mid-close after writing %5$d entries it never accounted for, and re-archiving them replaced those entries instead of adding new ones, so the shortfall is accounting rather than missing data: %6$s. The backup is complete and is being kept.', 'backupridge' ),
+						$verified_entries,
+						$expected_entries,
+						$part_count,
+						$deficit,
+						$rearchive_allowance,
+						$this->describe_replaced_entries(),
+						$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
+					)
+				);
+				return;
+			}
+
+			$message = sprintf(
+				/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: number of missing entries, 5: how much of it re-archiving explains, 6: breakdown of what the expected entries are */
+				__( 'Archive verification failed (rolling upload): found %1$d of %2$d expected archive entries across %3$d part(s) (%4$d missing, of which re-archiving after an interrupted hand-off explains at most %5$d; %6$s). Every part was already uploaded and deleted locally, so this cannot be re-checked or retried from local disk.', 'backupridge' ),
+				$verified_entries,
+				$expected_entries,
+				$part_count,
+				$deficit,
+				$rearchive_allowance,
+				$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
+			);
+			$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+			throw new \RuntimeException( $message );
+		}
+
+		if ( $verified_entries > $expected_entries ) {
+			$this->status->log(
+				$job_id,
+				LogManager::LEVEL_WARNING,
+				sprintf(
+					/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: surplus entry count, 5: entries a killed slice re-archived, 6: breakdown of what the expected entries are */
+					__( 'Archive verification (rolling upload): found %1$d/%2$d archive entries across %3$d part(s) -- %4$d more than expected (%6$s). This usually means a resumption slice was killed and its entries were re-archived on retry (%5$d such entries were recorded for this backup); restore is not expected to be affected (duplicate ZIP entries extract to the same path), but the surplus was not otherwise investigated.', 'backupridge' ),
+					$verified_entries,
+					$expected_entries,
+					$part_count,
+					$verified_entries - $expected_entries,
+					$rearchive_allowance,
+					$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
+				)
+			);
+			return;
+		}
+
+		$this->status->log(
+			$job_id,
+			LogManager::LEVEL_INFO,
+			sprintf(
+				/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: breakdown of what those entries are */
+				__( 'Archive verification (rolling upload): %1$d/%2$d archive entries confirmed across %3$d part(s) (%4$s).', 'backupridge' ),
+				$verified_entries,
+				$expected_entries,
+				$part_count,
 				$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
 			)
 		);
@@ -2248,10 +2382,22 @@ class FileBackup {
 					$this->resumption->set_work_remaining_fraction( 1.0 - ( ( $processed_before_batch + $count ) / max( 1, $total_file_count ) ) );
 				}
 				if ( null !== $abort_check && $abort_check() ) {
+					// No backupridge_archive_part_finished here (#1095): this is a user-cancelled
+					// job, and a rolling-mode listener uploading a part from an abandoned backup
+					// would leave a partial, unusable archive sitting on remote storage.
 					$handler->close();
 					return [ $count, true, 0, true, $written, $skipped ];
 				}
 				if ( $this->resumption->should_resume() ) {
+					$this->close_and_record( $handler, $bytes_since_flush, (string) ( $job['id'] ?? '' ) );
+					return [ $count, true, 0, false, $written, $skipped ];
+				}
+
+				// Part-close boundary is the natural yield point for the disk-space reserve
+				// (#1102): checking here, rather than adding a new check elsewhere, means
+				// every hand-off still lands right after a durable, checkpointed part close.
+				if ( $this->resumption->disk_reserve_exceeded( $this->resolve_temp_dir( $job ) ) ) {
+					$this->log_disk_reserve_stop( (string) ( $job['id'] ?? '' ) );
 					$this->close_and_record( $handler, $bytes_since_flush, (string) ( $job['id'] ?? '' ) );
 					return [ $count, true, 0, false, $written, $skipped ];
 				}
@@ -2342,6 +2488,7 @@ class FileBackup {
 			$this->mark_close_started( $job_id );
 			$handler->close();
 			$this->mark_close_finished( $job_id );
+			$this->fire_part_finished_hook_for_last_closed_part( $handler );
 			return;
 		}
 		$basis_bytes = $handler->get_current_part_disk_size() + $bytes;
@@ -2350,6 +2497,81 @@ class FileBackup {
 		$handler->close();
 		$this->mark_close_finished( $job_id );
 		$this->record_close_sample( $basis_bytes, \microtime( true ) - $started, $job_id, $bytes );
+		$this->fire_part_finished_hook_for_last_closed_part( $handler );
+	}
+
+	/**
+	 * Fire backupridge_archive_part_finished for the part a direct $handler->close() call
+	 * (i.e. one that bypassed end_batch()/rotate_part(), such as a slice hand-off) just
+	 * permanently closed (#1095). Looks the path up itself via get_all_part_paths() /
+	 * get_part_count() -- unlike fire_part_finished_hook_for_current_part(), no caller
+	 * already has these values in hand at this call site, so there is no double-call risk
+	 * to avoid by threading them through as parameters.
+	 *
+	 * This close() is always a genuine finalization, never followed by a reopen of the
+	 * same part: resumption always continues on a brand-new part number
+	 * (resume_with_new_part(), #724's "the completed part is never opened"). So unlike
+	 * close_current_part() alone -- which end_batch()'s non-split branch routinely follows
+	 * with reopen_current_part_for_append() -- every call to close() (direct or via this
+	 * helper) is safe to treat as "this part will not grow further."
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param ArchiveHandlerInterface $handler Archive handler instance, just closed.
+	 * @return void
+	 */
+	private function fire_part_finished_hook_for_last_closed_part( ArchiveHandlerInterface $handler ): void {
+		$paths = $handler->get_all_part_paths();
+		if ( empty( $paths ) ) {
+			return;
+		}
+		$this->fire_part_finished_hook_for_current_part( $handler, (string) end( $paths ), $handler->get_part_count() );
+	}
+
+	/**
+	 * Fire backupridge_archive_part_finished for one already-closed archive part (#1095).
+	 *
+	 * Safe to call even when nothing changed since the last time this part was reported:
+	 * rolling-upload's consumer is idempotent per part path (checked before acting), so a
+	 * duplicate dispatch here is a no-op there, not a double-upload.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param ArchiveHandlerInterface $handler    Archive handler instance (for count_entries()).
+	 * @param string                  $part_path  The closed part's path.
+	 * @param int                     $part_number Part number (1-based) that just closed.
+	 * @return void
+	 */
+	private function fire_part_finished_hook_for_current_part( ArchiveHandlerInterface $handler, string $part_path, int $part_number ): void {
+		if ( '' === $part_path || ! file_exists( $part_path ) ) {
+			return;
+		}
+		$size        = (int) filesize( $part_path );
+		$entry_count = $handler->count_entries( $part_path );
+		do_action( 'backupridge_archive_part_finished', $part_path, $part_number, $size, $entry_count );
+	}
+
+	/**
+	 * Log a distinct outcome for a disk-space-reserve hand-off (#1102), so an
+	 * operator reading the job log can tell it apart from a generic time-budget
+	 * resumption or the disk-full condition in #1096.
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 */
+	private function log_disk_reserve_stop( string $job_id ): void {
+		$reserve_status = $this->resumption->get_last_disk_reserve_status();
+		$free_bytes     = $reserve_status['free_bytes'] ?? null;
+		$this->status->log(
+			$job_id,
+			LogManager::LEVEL_WARNING,
+			sprintf(
+				/* translators: 1: reserved amount (e.g. "1 GB"), 2: free space remaining (e.g. "850 MB" or "unknown") */
+				__( 'Stopped to protect %1$s of reserved disk space (%2$s free); will resume once space is available.', 'backupridge' ),
+				size_format( (int) ( $reserve_status['reserve_bytes'] ?? 0 ), 1 ),
+				null === $free_bytes ? __( 'unknown', 'backupridge' ) : size_format( $free_bytes, 1 )
+			)
+		);
 	}
 
 	/**
@@ -2777,10 +2999,15 @@ class FileBackup {
 		);
 
 		if ( $max_size_bytes < $max_size_mb * 1024 * 1024 ) {
+			// Same provenance the job-start narrowing records (#1027/#961): a mid-run
+			// recompute replaces that entry wholesale, so omitting the evidence basis
+			// and the slice it was derived against here would silently drop both.
 			$checkpoints['effective_limits']['archive_max_size_mb'] = [
-				'configured' => $max_size_mb,
-				'effective'  => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
-				'bound_by'   => $part_size_bound_by,
+				'configured'        => $max_size_mb,
+				'effective'         => (int) round( $max_size_bytes / ( 1024 * 1024 ) ),
+				'bound_by'          => $part_size_bound_by,
+				'close_fit_basis'   => ArchiveOperationEstimator::close_fit_tolerance_basis( $this->resumption->get_slice_budget_seconds() ),
+				'close_fit_seconds' => ArchiveOperationEstimator::close_fit_tolerance_seconds( $this->resumption->get_slice_budget_seconds() ),
 			];
 		}
 
@@ -2842,7 +3069,16 @@ class FileBackup {
 		$part_suffix    = sprintf( '%03d', $part_index );
 		$part_name      = 'database/' . $base_name . '_database.sql.part' . $part_suffix;
 		$part_temp_path = $temp_dir . '/' . $base_name . '_database.sql.part' . $part_suffix . '.tmp';
-		\file_put_contents( $part_temp_path, $chunk );
+		$bytes_written  = \file_put_contents( $part_temp_path, $chunk );
+		if ( false === $bytes_written || $bytes_written < \strlen( $chunk ) ) {
+			// A short write (disk full/quota) leaves a truncated scratch file; discard it
+			// rather than embedding a corrupt database chunk into the archive (#1097).
+			if ( \file_exists( $part_temp_path ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Scratch part file cleanup.
+				\unlink( $part_temp_path );
+			}
+			return [ false, 0 ];
+		}
 
 		// Basis is the rewrite cost end_batch() actually pays: the part's pre-close
 		// on-disk size plus what this chunk commits, not the chunk alone. end_batch()

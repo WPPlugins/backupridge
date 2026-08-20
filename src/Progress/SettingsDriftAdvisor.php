@@ -148,7 +148,11 @@ class SettingsDriftAdvisor {
 		}
 
 		$basis = (string) ( $limits['close_fit_basis'] ?? '' );
-		HostPerformanceProfile::record_effective_archive_max_size_mb( $effective, $basis );
+		// The budget that cap was derived against travels with it (#961): the value is
+		// slice-relative, and suggest_settings() -- which may itself propose a longer
+		// slice -- has to re-derive rather than replay a number from another regime.
+		$close_fit_seconds = (float) ( $limits['close_fit_seconds'] ?? 0.0 );
+		HostPerformanceProfile::record_effective_archive_max_size_mb( $effective, $basis, $close_fit_seconds );
 
 		$saved = (int) ( $settings['archive_max_size_mb'] ?? $configured );
 		if ( $saved <= $effective ) {

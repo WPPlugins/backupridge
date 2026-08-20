@@ -1256,6 +1256,60 @@ class Scheduler {
 	 * @return void
 	 */
 	public function cleanup_old_backups(): void {
+		[
+			'candidate_delete' => $candidate_delete,
+			'jobs_by_id'       => $jobs_by_id,
+			'runs'             => $runs,
+			'evaluated'        => $evaluated,
+		] = $this->compute_retention_delete_candidates();
+
+		$dry_run       = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
+		$delete_lookup = array_fill_keys( $candidate_delete, true );
+
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			foreach ( $runs as $run ) {
+				$key = $run['key'];
+				if ( isset( $evaluated['keep'][ $key ] ) ) {
+					\backupridge_debug_log( \sprintf( 'retention: keep %s (%s)', $key, $evaluated['keep'][ $key ] ) );
+				} elseif ( isset( $delete_lookup[ $key ] ) ) {
+					\backupridge_debug_log( \sprintf( 'retention: %sdelete %s', $dry_run ? 'dry-run ' : '', $key ) );
+				} else {
+					\backupridge_debug_log( \sprintf( 'retention: keep %s (protected)', $key ) );
+				}
+			}
+		}
+
+		if ( $dry_run ) {
+			return;
+		}
+
+		foreach ( $candidate_delete as $job_id ) {
+			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
+		}
+	}
+
+	/**
+	 * Compute which completed jobs currently sit outside the effective retention policy,
+	 * without deleting anything.
+	 *
+	 * Shared by {@see cleanup_old_backups()} (full deletion: job record + local + remote,
+	 * driven by the daily `backupridge_cleanup` cron) and
+	 * {@see prune_surplus_local_files_at_job_start()} (#1101: local-files-only backstop run
+	 * at the start of every job). Both must agree on exactly which jobs are outside the
+	 * current policy — the pool filter (excluding in-flight/import/pre_update/scheduled
+	 * jobs), the protected-stem set (pinned/newest-full/protected-baseline), and the 50%
+	 * deletion cap (#1055) all live here exactly once so the two call sites cannot diverge.
+	 *
+	 * @since 1.39.0
+	 *
+	 * @return array{
+	 *     candidate_delete: array<int, string>,
+	 *     jobs_by_id: array<string, array<string, mixed>>,
+	 *     runs: array<int, array{key: string, ts: int, is_full: bool}>,
+	 *     evaluated: array{keep: array<string, string>, delete: array<int, string>}
+	 * }
+	 */
+	private function compute_retention_delete_candidates(): array {
 		$result    = $this->task_manager->list_jobs( 1, 1000 );
 		$completed = \array_filter(
 			$result['jobs'],
@@ -1357,7 +1411,7 @@ class Scheduler {
 				\do_action(
 					'backupridge_retention_error',
 					\sprintf(
-						'Retention cleanup: deletion cap reached (%d of %d runs planned); deleting oldest %d this pass, remainder deferred to next run',
+						'deletion cap: %d of %d runs were due for deletion; capping this pass to the oldest %d (half the partition), remainder deferred to the next run',
 						$planned,
 						$partition_size,
 						\count( $candidate_delete )
@@ -1366,29 +1420,108 @@ class Scheduler {
 			}
 		}
 
-		$dry_run       = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
-		$delete_lookup = array_fill_keys( $candidate_delete, true );
+		return [
+			'candidate_delete' => $candidate_delete,
+			'jobs_by_id'       => $jobs_by_id,
+			'runs'             => $runs,
+			'evaluated'        => $evaluated,
+		];
+	}
 
-		if ( \function_exists( 'backupridge_debug_log' ) ) {
-			foreach ( $runs as $run ) {
-				$key = $run['key'];
-				if ( isset( $evaluated['keep'][ $key ] ) ) {
-					\backupridge_debug_log( \sprintf( 'retention: keep %s (%s)', $key, $evaluated['keep'][ $key ] ) );
-				} elseif ( isset( $delete_lookup[ $key ] ) ) {
-					\backupridge_debug_log( \sprintf( 'retention: %sdelete %s', $dry_run ? 'dry-run ' : '', $key ) );
-				} else {
-					\backupridge_debug_log( \sprintf( 'retention: keep %s (protected)', $key ) );
+	/**
+	 * Prune surplus completed backups down to the current retention policy at job start,
+	 * deleting only their local archive/manifest files (#1101).
+	 *
+	 * This is the backstop for #1090 (apply a stricter policy at save time): it drains a
+	 * surplus left by a retention_count reduction applied via WP-CLI or a filter, an import,
+	 * or a save whose async enforcement never ran — at the moment the reclaimed space actually
+	 * matters (the start of a job that is about to need it), instead of waiting up to 24h for
+	 * the next `backupridge_cleanup` cron. With this in place peak local disk for a run becomes
+	 * a deterministic N+1 (the incoming archive plus the N already-kept backups) rather than
+	 * `old_count + 1`.
+	 *
+	 * Deliberately local-files-only: it never deletes the job record or remote copies.
+	 * `cleanup_old_backups()` still owns full deletion (job record + remote archives, #409 item
+	 * 4) for the same jobs the next time it runs — deleting a remote archive is live provider
+	 * network I/O, and #232 exists precisely because an inline remote call like that stalled a
+	 * pipeline on a slow/hung endpoint. A job whose local files this pass already removed is
+	 * unaffected when that later pass reaches it: `delete_job_with_files()` already guards each
+	 * unlink with `file_exists()`, so re-deleting an already-missing local file is a no-op, and
+	 * in the meantime the job stays visible in Backup History as "fileless" (#1106) rather than
+	 * orphaned, since its remote `storage_status` is untouched.
+	 *
+	 * Reuses {@see compute_retention_delete_candidates()} — the same pool filter that excludes
+	 * incomplete jobs (no terminal status yet) is what keeps the in-flight job this method runs
+	 * ahead of out of its own candidate list; there is no separate "in-flight job id" parameter
+	 * to get wrong.
+	 *
+	 * Non-fatal by design: the caller (`BackupEngine::phase_init()`) already wraps this call in
+	 * a try/catch so a retention failure never turns a backup that would otherwise succeed into
+	 * a failed job, but local filesystem errors are swallowed here too rather than thrown.
+	 *
+	 * @since 1.39.0
+	 *
+	 * @return int Number of jobs whose local files were pruned.
+	 */
+	public function prune_surplus_local_files_at_job_start(): int {
+		if ( (bool) \apply_filters( 'backupridge_retention_dry_run', false ) ) {
+			return 0;
+		}
+
+		$candidates = $this->compute_retention_delete_candidates();
+		$pruned     = 0;
+
+		foreach ( $candidates['candidate_delete'] as $job_id ) {
+			$job = $candidates['jobs_by_id'][ $job_id ] ?? null;
+			if ( null === $job ) {
+				continue;
+			}
+			if ( $this->delete_local_archive_files_only( $job ) ) {
+				++$pruned;
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log(
+						\sprintf( 'Retention: pruned surplus local files for job %s at job start (#1101)', (string) ( $job['id'] ?? '' ) )
+					);
 				}
 			}
 		}
 
-		if ( $dry_run ) {
-			return;
+		return $pruned;
+	}
+
+	/**
+	 * Delete a job's local archive and manifest files without touching its job record, log,
+	 * temp dir, or remote copies (#1101).
+	 *
+	 * Mirrors only the local-archive-file portion of {@see delete_job_with_files()}; the job
+	 * record, remote archives, log file, and temp dir are left exactly as they are.
+	 *
+	 * @since 1.39.0
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return bool True if at least one local archive file existed and was removed.
+	 */
+	private function delete_local_archive_files_only( array $job ): bool {
+		$archives = $job['archives'] ?? [];
+		if ( empty( $archives ) && ! empty( $job['archive_path'] ) && \is_string( $job['archive_path'] ) ) {
+			$archives = [ $job['archive_path'] ];
 		}
 
-		foreach ( $candidate_delete as $job_id ) {
-			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
+		$deleted = false;
+		foreach ( $archives as $archive_path ) {
+			if ( \is_string( $archive_path ) && \file_exists( $archive_path ) ) {
+				if ( @\unlink( $archive_path ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; matches delete_job_with_files().
+					$deleted = true;
+				}
+			}
 		}
+
+		$manifest_path = $job['manifest_path'] ?? '';
+		if ( \is_string( $manifest_path ) && \file_exists( $manifest_path ) ) {
+			@\unlink( $manifest_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Best-effort cleanup; matches delete_job_with_files().
+		}
+
+		return $deleted;
 	}
 
 	/**
@@ -1536,8 +1669,9 @@ class Scheduler {
 			}
 			$jobs_by_id[ $job_id ] = $job_row;
 			$runs[]                = [
-				'key' => $job_id,
-				'ts'  => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+				'key'     => $job_id,
+				'ts'      => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+				'is_full' => ! TaskManager::is_differential_job( $job_row ),
 			];
 		}
 
@@ -1581,7 +1715,7 @@ class Scheduler {
 				\do_action(
 					'backupridge_retention_error',
 					\sprintf(
-						'Per-schedule retention cleanup (%s): deletion cap reached (%d of %d runs planned); deleting oldest %d this pass, remainder deferred to next run',
+						'deletion cap for schedule "%s": %d of %d runs were due for deletion; capping this pass to the oldest %d (half the partition), remainder deferred to the next run',
 						$schedule_id,
 						$planned,
 						$partition_size,

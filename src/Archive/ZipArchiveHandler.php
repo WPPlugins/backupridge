@@ -15,6 +15,8 @@ defined( 'ABSPATH' ) || exit;
 // phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception messages are not HTML output.
 
 use BackupRidge\Contracts\ArchiveHandlerInterface;
+use BackupRidge\Utils\DiskFullException;
+use BackupRidge\Utils\DiskSpaceReserve;
 
 /**
  * ZIP archive handler using PHP ZipArchive class
@@ -173,13 +175,7 @@ class ZipArchiveHandler implements ArchiveHandlerInterface {
 			if ( ! $ok ) {
 				$msg       = $this->zip->getStatusString();
 				$this->zip = null;
-				throw new \RuntimeException(
-					\sprintf(
-						/* translators: %s: Error message */
-						\__( 'Failed to close ZIP archive: %s', 'backupridge' ),
-						$msg
-					)
-				);
+				$this->throw_close_failure( $msg );
 			}
 			$this->zip = null;
 		}
@@ -215,16 +211,49 @@ class ZipArchiveHandler implements ArchiveHandlerInterface {
 			if ( ! $ok ) {
 				$msg       = $this->zip->getStatusString();
 				$this->zip = null;
-				throw new \RuntimeException(
-					\sprintf(
-						/* translators: %s: Error message */
-						\__( 'Failed to close ZIP archive: %s', 'backupridge' ),
-						$msg
-					)
-				);
+				$this->throw_close_failure( $msg );
 			}
 			$this->zip = null;
 		}
+	}
+
+	/**
+	 * Turn a ZipArchive::close() failure into either a DiskFullException (#1096) --
+	 * libzip returns (e.g. "Write error") is uninformative and the failure is not
+	 * worth retrying -- or the original generic RuntimeException for any other cause
+	 * (permissions, corrupt state, etc.), where the libzip status string is the best
+	 * diagnostic available.
+	 *
+	 * @since 1.39.0
+	 *
+	 * @param string $status_string ZipArchive::getStatusString() at the time of failure.
+	 * @return void
+	 * @throws \RuntimeException For any other close failure.
+	 */
+	private function throw_close_failure( string $status_string ): void {
+		$dir   = '' !== $this->current_path ? \dirname( $this->current_path ) : \sys_get_temp_dir();
+		$check = DiskSpaceReserve::is_near_full( $dir );
+
+		if ( $check['near_full'] ) {
+			throw new DiskFullException(
+				\sprintf(
+					/* translators: 1: directory being written to, 2: free space remaining on that volume */
+					\__( 'Failed to close ZIP archive: the disk holding %1$s is full (%2$s free).', 'backupridge' ),
+					$dir,
+					null === $check['free_bytes'] ? \__( 'unknown', 'backupridge' ) : \size_format( $check['free_bytes'], 1 )
+				),
+				$dir,
+				$check['free_bytes']
+			);
+		}
+
+		throw new \RuntimeException(
+			\sprintf(
+				/* translators: %s: Error message */
+				\__( 'Failed to close ZIP archive: %s', 'backupridge' ),
+				$status_string
+			)
+		);
 	}
 
 	/**

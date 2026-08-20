@@ -25,9 +25,16 @@ class ErrorHandler {
 	 *
 	 * @param string          $message   Error message.
 	 * @param \Throwable|null $exception Optional exception.
-	 * @return string Category: 'info', 'warning', 'error', or 'critical'.
+	 * @return string Category: 'info', 'warning', 'error', 'disk', or 'critical'.
 	 */
 	public function categorize( string $message, ?\Throwable $exception = null ): string {
+		// Checked ahead of the generic \RuntimeException branch below (DiskFullException
+		// extends it) so a disk-full failure is greppable in logs and support bundles as
+		// its own category rather than folded into generic 'error' (#1096).
+		if ( $exception instanceof \BackupRidge\Utils\DiskFullException ) {
+			return 'disk';
+		}
+
 		if ( null !== $exception ) {
 			if ( $exception instanceof \Error ) {
 				return 'critical';
@@ -38,6 +45,9 @@ class ErrorHandler {
 		}
 
 		$lower_message = strtolower( $message );
+		if ( strpos( $lower_message, 'disk is full' ) !== false || strpos( $lower_message, 'disk holding' ) !== false ) {
+			return 'disk';
+		}
 		if ( strpos( $lower_message, 'fatal' ) !== false || strpos( $lower_message, 'critical' ) !== false ) {
 			return 'critical';
 		}

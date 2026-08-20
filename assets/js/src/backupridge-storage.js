@@ -513,6 +513,15 @@
       var isError = status === 'unavailable' || status === 'key_mismatch';
       var statusClass = status === 'available' ? 'backupridge-badge--success' : (isError ? 'backupridge-badge--error' : 'backupridge-badge--secondary');
       var statusText = status === 'available' ? t('connected', 'Connected') : (status === 'unavailable' ? t('unavailable', 'Unavailable') : (status === 'key_mismatch' ? t('keyMismatch', 'Key mismatch — re-enter credentials') : t('notTested', 'Not tested')));
+      var quota = p && p.quota && typeof p.quota.used === 'number' && typeof p.quota.total === 'number' && p.quota.total > 0 ? p.quota : null;
+      var quotaHtml = '';
+      if (quota) {
+        var pct = Math.round((quota.used / quota.total) * 100);
+        var pctBadgeClass = pct >= 90 ? 'backupridge-badge--error' : (pct >= 75 ? 'backupridge-badge--warning' : 'backupridge-badge--secondary');
+        quotaHtml = '<div class="backupridge-storage-card__detail"><strong>' + t('quotaLabel', 'Storage:') + '</strong> ' +
+          '<span>' + escapeHtmlBr(formatBytes(quota.used)) + ' ' + t('quotaOf', 'of') + ' ' + escapeHtmlBr(formatBytes(quota.total)) + '</span> ' +
+          '<span class="backupridge-badge ' + pctBadgeClass + '">' + pct + '%</span></div>';
+      }
       var card = document.createElement('div');
       card.className = 'backupridge-storage-card';
       card.setAttribute('data-provider-id', id);
@@ -525,7 +534,7 @@
         '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-storage-delete" aria-label="' + t('delete', 'Delete') + '" data-provider-id="' + idAttr + '"><span class="dashicons dashicons-trash" aria-hidden="true"></span></button></div></div>' +
         '<div class="backupridge-storage-card__body">' +
         '<div class="backupridge-storage-card__detail"><strong>' + t('typeLabel', 'Type:') + '</strong> <span>' + typeEsc + '</span></div>' +
-        '<div class="backupridge-storage-card__detail"><strong>' + t('pathLabel', 'Path:') + '</strong> <span>' + pathEsc + '</span></div></div>' +
+        '<div class="backupridge-storage-card__detail"><strong>' + t('pathLabel', 'Path:') + '</strong> <span>' + pathEsc + '</span></div>' + quotaHtml + '</div>' +
         '<div class="backupridge-storage-card__footer">' +
         '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-scan-orphans" data-provider-id="' + idAttr + '">' + t('scanForOrphans', 'Find backups in this storage') + '</button>' +
         '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-test" data-provider-id="' + idAttr + '">' + t('testConnection', 'Test Connection') + '</button></div>' +
@@ -619,6 +628,9 @@
       var locked = !res.success && res.data && res.data.code === 409;
       if (!locked && window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers && window.backupridgeAdmin.settings.storage_providers[id]) {
         window.backupridgeAdmin.settings.storage_providers[id].status = res.success ? 'available' : 'unavailable';
+        // Surface get_quota() (#1098) if the test returned it -- most providers
+        // return null (no quota concept), in which case the card shows nothing extra.
+        window.backupridgeAdmin.settings.storage_providers[id].quota = (res.success && res.data && res.data.quota) ? res.data.quota : null;
       }
       refreshGrid();
       if (res.success && backupridgeAdmin.Toast) {

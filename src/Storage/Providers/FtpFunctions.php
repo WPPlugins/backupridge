@@ -140,6 +140,21 @@ class FtpFunctions {
 	}
 
 	/**
+	 * Get the size of a remote file.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param \FTP\Connection $conn        Connection resource.
+	 * @param string          $remote_path Remote file path.
+	 * @return int File size in bytes, or -1 if the file doesn't exist or the server
+	 *             doesn't support the SIZE command.
+	 */
+	public function size( $conn, string $remote_path ): int {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions -- FTP operations required.
+		return \ftp_size( $conn, $remote_path );
+	}
+
+	/**
 	 * Get a detailed list of files in a directory.
 	 *
 	 * @since 1.0.0

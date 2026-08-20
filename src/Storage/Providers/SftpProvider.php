@@ -125,17 +125,34 @@ class SftpProvider extends AbstractProvider {
 	/**
 	 * Delete a file via SFTP.
 	 *
+	 * `ssh2_sftp_unlink()` gives no error detail, only a bool -- a failed delete followed by
+	 * `stat()` also failing (the one signal the protocol exposes for "doesn't exist") is
+	 * treated as success rather than failure, same reasoning as
+	 * {@see \BackupRidge\Storage\Providers\OneDriveProvider::delete_file()} (#1150/#1161):
+	 * without this, a group that lost its first part on a prior (partially failed) retention
+	 * pass wedges permanently.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $remote_path Remote file path.
-	 * @return bool True on success.
+	 * @return bool True on success (including "already gone").
 	 */
 	public function delete_file( string $remote_path ): bool {
+		$this->last_delete_error = '';
+
 		try {
 			$sftp        = $this->connect();
 			$full_remote = $this->build_remote_path( $remote_path );
-			return $this->sftp_fn->unlink( $sftp, $full_remote );
+			if ( $this->sftp_fn->unlink( $sftp, $full_remote ) ) {
+				return true;
+			}
+			if ( false === $this->sftp_fn->stat( $sftp, $full_remote ) ) {
+				return true;
+			}
+			$this->last_delete_error = 'SFTP delete failed (file still present or server error).';
+			return false;
 		} catch ( \RuntimeException $e ) {
+			$this->last_delete_error = $e->getMessage();
 			return false;
 		}
 	}

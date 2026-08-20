@@ -478,7 +478,8 @@ function backupridge_harden_data_dirs(): void {
 	}
 
 	// Deny-all: sensitive leaf dirs (archives, temp working files, logs, lock files,
-	// restore-upload staging — see ChunkedUploadHandler, #935).
+	// restore-upload staging — see ChunkedUploadHandler, #935; migration assembly/staging
+	// — see MigrationReceiver::get_assembly_dir(), #933).
 	$deny_dirs = array_filter(
 		[
 			\backupridge_get_backups_dir(),
@@ -486,6 +487,7 @@ function backupridge_harden_data_dirs(): void {
 			'' !== $local ? $local . '/logs' : '',
 			'' !== $local ? $local . '/locks' : '',
 			'' !== $local ? $local . '/uploads' : '',
+			'' !== $uploads ? $uploads . '/migrations' : '',
 		]
 	);
 	foreach ( $deny_dirs as $deny_dir ) {

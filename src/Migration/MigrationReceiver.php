@@ -357,6 +357,63 @@ class MigrationReceiver {
 		return [ 'status' => 'cancelled', 'migration_id' => $migration_id ];
 	}
 
+	/**
+	 * Sweep terminal-state migration jobs older than the retention window.
+	 *
+	 * MigrationRestoreRunner::run() already deletes a job's staged archives immediately
+	 * once a restore lands successfully; this is the backstop for the `restore_failed`
+	 * path (kept briefly so a failed restore's archives stay available for support
+	 * debugging) and for any archive a request that died mid-run left behind. Also removes
+	 * the job option itself so `backupridge_migration_job_*` rows do not accumulate forever
+	 * (#934). Driven from the `backupridge_cleanup` daily cron.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param int $max_age_days Age in days after which a terminal job is purged. 0 disables the sweep.
+	 * @return int Number of jobs purged.
+	 */
+	public function purge_stale_jobs( int $max_age_days = 7 ): int {
+		if ( $max_age_days < 1 ) {
+			return 0;
+		}
+
+		global $wpdb;
+
+		$cutoff = \time() - ( $max_age_days * \DAY_IN_SECONDS );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Prefix scan on wp_options has no WP API equivalent.
+		$results = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s",
+				$wpdb->esc_like( self::JOB_OPTION_PREFIX ) . '%'
+			),
+			ARRAY_A
+		);
+
+		$purged = 0;
+		foreach ( (array) $results as $row ) {
+			$migration_id = \str_replace( self::JOB_OPTION_PREFIX, '', (string) ( $row['option_name'] ?? '' ) );
+			$job          = $this->load_job( $migration_id );
+			if ( null === $job || ! in_array( $job['status'] ?? '', [ 'restored', 'restore_failed' ], true ) ) {
+				continue;
+			}
+			$reference_ts = (int) ( $job['restored_at'] ?? $job['finalized_at'] ?? 0 );
+			if ( 0 === $reference_ts || $reference_ts >= $cutoff ) {
+				continue;
+			}
+
+			foreach ( (array) ( $job['restore_archives'] ?? [] ) as $path ) {
+				if ( is_string( $path ) && file_exists( $path ) ) {
+					\wp_delete_file( $path );
+				}
+			}
+			\delete_option( self::JOB_OPTION_PREFIX . $migration_id );
+			++$purged;
+		}
+
+		return $purged;
+	}
+
 	// -------------------------------------------------------------------------
 	// Private helpers
 	// -------------------------------------------------------------------------
@@ -385,15 +442,27 @@ class MigrationReceiver {
 	/**
 	 * Return the directory used for chunk assembly temp files.
 	 *
+	 * Runs backupridge_harden_directory() on every call (idempotent), matching
+	 * ChunkedUploadHandler::get_upload_dir() (#935): full-site archives with DB dumps and
+	 * secrets are staged here, so it gets deny-all .htaccess/web.config/index.php the same
+	 * as every other archive-holding directory, rather than relying on filename secrecy (#933).
+	 *
 	 * @return string
 	 */
 	private function get_assembly_dir(): string {
 		if ( \function_exists( 'backupridge_get_uploads_basedir' ) ) {
-			return \backupridge_get_uploads_basedir() . '/migrations';
+			$dir = \backupridge_get_uploads_basedir() . '/migrations';
+		} else {
+			$uploads = \function_exists( 'wp_upload_dir' ) ? \wp_upload_dir() : [];
+			$base    = (string) ( $uploads['basedir'] ?? sys_get_temp_dir() );
+			$dir     = $base . '/backupridge/migrations';
 		}
-		$uploads = \function_exists( 'wp_upload_dir' ) ? \wp_upload_dir() : [];
-		$base    = (string) ( $uploads['basedir'] ?? sys_get_temp_dir() );
-		return $base . '/backupridge/migrations';
+
+		if ( \function_exists( 'backupridge_harden_directory' ) ) {
+			\backupridge_harden_directory( $dir, true );
+		}
+
+		return $dir;
 	}
 
 	/**

@@ -230,6 +230,10 @@ class Plugin {
 		// from WP-Cron, not just wp-admin requests.
 		\BackupRidge\Storage\RetentionErrorNotifier::register_hooks();
 
+		// Captures the most recent capped-but-converging retention pass for its own actionable
+		// admin notice (#1060), separate from the generic failure notice above.
+		\BackupRidge\Storage\RetentionCappedNotifier::register_hooks();
+
 		if ( is_admin() ) {
 			$admin_page = new \BackupRidge\Admin\AdminPage();
 			$admin_page->register_menu();
@@ -309,6 +313,16 @@ class Plugin {
 		// completed job record is still present, is the only way to catch that case. Priority is
 		// explicit rather than left to same-priority registration-order ties, per #423.
 		\add_action( 'backupridge_cleanup', [ $this, 'run_enforce_remote_retention' ], 5 );
+
+		// Sweep terminal-state migration jobs (restored/restore_failed) whose staged
+		// archives or wp_options row have outlived the retention window (#934).
+		\add_action( 'backupridge_cleanup', [ $this, 'run_purge_stale_migration_jobs' ] );
+
+		// Watchdog re-entry for a post-completion retention pass killed mid-flight (#1146): the
+		// pass persists its own remaining-destinations checkpoint and re-arms this event before
+		// each destination, so a kill-prone host still drains the pass across re-entries instead
+		// of silently losing whatever wasn't reached yet.
+		\add_action( \BackupRidge\Storage\RetentionPassRunner::RESUME_HOOK, [ $this, 'run_retention_pass_resume' ] );
 
 		if ( wp_doing_ajax() ) {
 			// Initialize global dependencies for AjaxHandler.
@@ -929,6 +943,34 @@ class Plugin {
 		$manager = $this->create_storage_manager_for_check();
 		if ( $manager ) {
 			$manager->enforce_retention_for_configured_providers();
+		}
+	}
+
+	/**
+	 * Cron callback: sweep terminal-state migration jobs older than the retention window
+	 * (callback for `backupridge_cleanup`, #934).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return void
+	 */
+	public function run_purge_stale_migration_jobs(): void {
+		( new \BackupRidge\Migration\MigrationReceiver() )->purge_stale_jobs();
+	}
+
+	/**
+	 * Watchdog re-entry for a post-completion retention pass that may have been killed mid-flight
+	 * (callback for {@see \BackupRidge\Storage\RetentionPassRunner::RESUME_HOOK}, #1146).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string $job_id Job ID the pass belongs to.
+	 * @return void
+	 */
+	public function run_retention_pass_resume( string $job_id ): void {
+		$runner = \BackupRidge\Storage\RetentionPassRunner::create_minimal();
+		if ( null !== $runner ) {
+			$runner->resume( $job_id );
 		}
 	}
 

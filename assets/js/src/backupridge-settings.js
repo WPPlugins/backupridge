@@ -812,6 +812,10 @@
       el = document.getElementById('backupridge-upload-delete-local');
       if (el) el.checked = !!s.upload_delete_local;
     }
+    if (s.rolling_upload_enabled !== undefined) {
+      el = document.getElementById('backupridge-rolling-upload-enabled');
+      if (el) el.checked = !!s.rolling_upload_enabled;
+    }
     if (s.performance_preset !== undefined) {
       var presetSelect = document.getElementById('backupridge-performance-preset');
       if (presetSelect) {
@@ -1024,6 +1028,256 @@
     this.handleFormChange();
   };
 
+  /**
+   * Read the five GFS tier inputs' current (possibly unsaved) values.
+   *
+   * @since 1.35.0
+   *
+   * @return {{last:number, daily:number, weekly:number, monthly:number, yearly:number}}
+   */
+  backupridgeAdmin.Settings.readRetentionGfsSpec = function() {
+    function readGfsTierInput(id) {
+      var el = document.getElementById(id);
+      var n = el ? parseInt(el.value, 10) : NaN;
+      return isNaN(n) ? 0 : n;
+    }
+    return {
+      last: readGfsTierInput('backupridge-retention-gfs-last'),
+      daily: readGfsTierInput('backupridge-retention-gfs-daily'),
+      weekly: readGfsTierInput('backupridge-retention-gfs-weekly'),
+      monthly: readGfsTierInput('backupridge-retention-gfs-monthly'),
+      yearly: readGfsTierInput('backupridge-retention-gfs-yearly')
+    };
+  };
+
+
+  /**
+   * Show the "Keep recent backups" or "Tiered retention (GFS)" controls to match the selected
+   * retention_mode radio, and refresh the live summary when GFS becomes visible (#414).
+   *
+   * @since 1.35.0
+   *
+   * @return void
+   */
+  backupridgeAdmin.Settings.updateRetentionModeVisibility = function() {
+    var gfsRadio = document.getElementById('backupridge-retention-mode-gfs');
+    var countSetting = document.getElementById('backupridge-retention-count-setting');
+    var gfsSetting = document.getElementById('backupridge-retention-gfs-setting');
+    var isGfs = !!(gfsRadio && gfsRadio.checked);
+
+    if (countSetting) countSetting.style.display = isGfs ? 'none' : '';
+    if (gfsSetting) gfsSetting.style.display = isGfs ? '' : 'none';
+
+    if (isGfs) {
+      backupridgeAdmin.Settings.updateRetentionGfsSummary();
+    }
+  };
+
+  /**
+   * Render the retention_preview AJAX response as a kept/deleted table with a reclaimed-bytes
+   * footer (#414).
+   *
+   * @since 1.35.0
+   * @since 1.40.0 Accepts an optional containerId (#1090).
+   *
+   * @param {Object} data Response data: { runs, kept_count, deleted_count, reclaimed_bytes }.
+   * @param {string} [containerId] Element id to render into. Defaults to the Preview button's
+   *   own results panel; the save-time confirmation modal (#1090) passes its own container so
+   *   the two renders never clobber each other.
+   * @return void
+   */
+  /**
+   * Prefix of the distinct reason label for a transitively-retained baseline (#416) -- must
+   * match RetentionPreviewBuilder::REASON_PROTECTED_BASELINE_PREFIX exactly, since these reason
+   * strings are shared, untranslated identifiers between PHP and this rendering.
+   *
+   * @since 1.36.0
+   */
+  var RETENTION_PROTECTED_BASELINE_PREFIX = 'Protected baseline (required by ';
+
+  backupridgeAdmin.Settings.renderRetentionPreview = function(data, containerId) {
+    var resultsEl = document.getElementById(containerId || 'backupridge-retention-preview-results');
+    if (!resultsEl) return;
+
+    var runs = (data && Array.isArray(data.runs)) ? data.runs : [];
+    if (runs.length === 0) {
+      resultsEl.innerHTML = '<p>' + escapeHtmlCell(settingsTr('retentionPreviewEmpty', 'No backup history yet -- nothing to preview.')) + '</p>';
+      return;
+    }
+
+    var rowsHtml = runs.map(function(run) {
+      var dateStr = run.date ? new Date(run.date * 1000).toLocaleString() : '';
+      var sizeStr = formatRetentionBytes(run.size);
+      var isDeleted = run.status === 'delete';
+      var reason = run.reason || '';
+      var isProtectedBaseline = reason.indexOf(RETENTION_PROTECTED_BASELINE_PREFIX) === 0;
+      var dateCell = isDeleted ? '<s>' + escapeHtmlCell(dateStr) + '</s>' : escapeHtmlCell(dateStr);
+      var reasonText = escapeHtmlCell(reason);
+      var reasonCell = isDeleted
+        ? reasonText
+        : '<span class="backupridge-badge backupridge-badge--role' + (isProtectedBaseline ? ' backupridge-badge--protected-baseline' : '') + '">' + reasonText + '</span>';
+      var rowClass = 'backupridge-retention-preview-row' +
+        (isDeleted ? ' backupridge-retention-preview-row--deleted' : '') +
+        (isProtectedBaseline ? ' backupridge-retention-preview-row--protected-baseline' : '');
+      return '<tr class="' + rowClass + '">' +
+        '<td>' + dateCell + '</td>' +
+        '<td>' + escapeHtmlCell(sizeStr) + '</td>' +
+        '<td>' + reasonCell + '</td>' +
+        '</tr>';
+    }).join('');
+
+    var footer = settingsTrFmt(
+      'retentionPreviewFooter',
+      '%1$d kept, %2$d would be deleted -- reclaiming about %3$s.',
+      data.kept_count || 0,
+      data.deleted_count || 0,
+      formatRetentionBytes(data.reclaimed_bytes || 0)
+    );
+
+    // Transitively-retained baselines (#416) are called out as an addendum, with their own
+    // byte total, rather than folded into "kept" -- storage from these is a consequence of a
+    // differential the policy chose to keep, not something the policy itself asked for.
+    var protectedBaselineCount = data.protected_baseline_count || 0;
+    if (protectedBaselineCount > 0) {
+      footer += ' ' + settingsTrFmt(
+        'retentionPreviewProtectedBaselineFooter',
+        '%1$d additional baseline(s) retained (about %2$s) because a kept differential still depends on them.',
+        protectedBaselineCount,
+        formatRetentionBytes(data.protected_baseline_bytes || 0)
+      );
+    }
+
+    resultsEl.innerHTML =
+      '<table class="backupridge-table backupridge-retention-preview-table">' +
+        '<thead><tr>' +
+          '<th>' + escapeHtmlCell(settingsTr('retentionPreviewDate', 'Date')) + '</th>' +
+          '<th>' + escapeHtmlCell(settingsTr('retentionPreviewSize', 'Size')) + '</th>' +
+          '<th>' + escapeHtmlCell(settingsTr('retentionPreviewStatus', 'Status')) + '</th>' +
+        '</tr></thead>' +
+        '<tbody>' + rowsHtml + '</tbody>' +
+      '</table>' +
+      '<p class="backupridge-retention-preview-footer">' + escapeHtmlCell(footer) + '</p>';
+  };
+
+  /**
+   * Show the save-time retention confirmation modal (#1090): a settings save that would make
+   * retention strictly stricter is turned back by the server with a preview of what would be
+   * deleted instead of being saved (see handle_save_settings()'s requires_retention_confirmation
+   * response). This renders that preview into the modal and wires the Confirm button to invoke
+   * onConfirm() -- the caller's job is to re-submit the save with retention_confirmed set.
+   * Cancel/close/Esc/backdrop all just close the modal (generic Modal behavior); nothing has
+   * been saved yet, so no explicit "undo" is needed for those paths.
+   *
+   * @since 1.40.0
+   *
+   * @param {Object} previewData Retention preview payload from the server (same shape as the
+   *   backupridge_retention_preview response).
+   * @param {Function} onConfirm Called once, with no arguments, when the user clicks Confirm.
+   * @return void
+   */
+  backupridgeAdmin.Settings.showRetentionConfirmModal = function(previewData, onConfirm) {
+    backupridgeAdmin.Settings.renderRetentionPreview(previewData, 'backupridge-retention-confirm-preview');
+
+    var confirmBtn = document.getElementById('backupridge-retention-confirm-btn');
+    if (!confirmBtn) {
+      return;
+    }
+
+    var handleConfirmClick = function() {
+      confirmBtn.removeEventListener('click', handleConfirmClick);
+      if (backupridgeAdmin.Modal && backupridgeAdmin.Modal.close) {
+        backupridgeAdmin.Modal.close('backupridge-retention-confirm-modal');
+      }
+      onConfirm();
+    };
+    confirmBtn.addEventListener('click', handleConfirmClick);
+
+    if (backupridgeAdmin.Modal && backupridgeAdmin.Modal.open) {
+      backupridgeAdmin.Modal.open('backupridge-retention-confirm-modal');
+    }
+  };
+
+  /**
+   * Handle the Preview button: run a server-side, read-only dry run of the *unsaved* retention
+   * form values against the site's real backup history (#414 -- "the single most important risk
+   * control in the epic").
+   *
+   * @since 1.35.0
+   *
+   * @return void
+   */
+  backupridgeAdmin.Settings.handleRetentionPreview = function() {
+    var resultsEl = document.getElementById('backupridge-retention-preview-results');
+    if (!resultsEl || !window.backupridgeAdmin || !backupridgeAdmin.Core || typeof backupridgeAdmin.Core.ajax !== 'function') {
+      return;
+    }
+
+    var btn = document.getElementById('backupridge-retention-preview-btn');
+    var modeRadio = document.querySelector('input[name="retention_mode"]:checked');
+    var mode = modeRadio ? modeRadio.value : 'count';
+    var spec = backupridgeAdmin.Settings.readRetentionGfsSpec();
+    var countEl = document.getElementById('backupridge-retention-count');
+    var count = countEl ? (parseInt(countEl.value, 10) || 3) : 3;
+
+    if (btn) btn.disabled = true;
+    resultsEl.style.display = '';
+    resultsEl.innerHTML = '<p>' + escapeHtmlCell(settingsTr('loading', 'Loading…')) + '</p>';
+
+    backupridgeAdmin.Core.ajax(
+      'backupridge_retention_preview',
+      {
+        retention_mode: mode,
+        retention_count: String(count),
+        'retention_gfs[last]': String(spec.last),
+        'retention_gfs[daily]': String(spec.daily),
+        'retention_gfs[weekly]': String(spec.weekly),
+        'retention_gfs[monthly]': String(spec.monthly),
+        'retention_gfs[yearly]': String(spec.yearly)
+      },
+      function(response) {
+        if (btn) btn.disabled = false;
+        if (!response || !response.success) {
+          var message = (response && response.data && response.data.message) || settingsTr('retentionPreviewFailed', 'Preview failed.');
+          resultsEl.innerHTML = '<p class="backupridge-form-group__help--error">' + escapeHtmlCell(message) + '</p>';
+          return;
+        }
+        backupridgeAdmin.Settings.renderRetentionPreview(response.data);
+      },
+      { suppressSlowFeedback: true }
+    );
+  };
+
+  /**
+   * Bind mode toggle, live-summary, clamp, and Preview events for the GFS retention block (#414).
+   *
+   * @since 1.35.0
+   *
+   * @return void
+   */
+  backupridgeAdmin.Settings.bindRetentionGfs = function() {
+    var modeRadios = document.querySelectorAll('input[name="retention_mode"]');
+    modeRadios.forEach(function(radio) {
+      radio.addEventListener('change', backupridgeAdmin.Settings.updateRetentionModeVisibility);
+    });
+
+    ['last', 'daily', 'weekly', 'monthly', 'yearly'].forEach(function(tierKey) {
+      var input = document.getElementById('backupridge-retention-gfs-' + tierKey);
+      if (!input) return;
+      input.addEventListener('input', backupridgeAdmin.Settings.updateRetentionGfsSummary);
+      input.addEventListener('blur', function() {
+        backupridgeAdmin.Settings.clampRetentionGfsInput(input);
+        backupridgeAdmin.Settings.updateRetentionGfsSummary();
+      });
+    });
+
+    var previewBtn = document.getElementById('backupridge-retention-preview-btn');
+    if (previewBtn) {
+      previewBtn.addEventListener('click', backupridgeAdmin.Settings.handleRetentionPreview);
+    }
+
+    backupridgeAdmin.Settings.updateRetentionModeVisibility();
+  };
+
 
   /**
    * Bind event listeners
@@ -1126,6 +1380,7 @@
     this.bindExclusionPresetButtons();
     this.bindSkipCompressionPresets();
     this.bindLocalBackupPathValidation();
+    this.bindRetentionGfs();
   };
 
   /**
@@ -2125,6 +2380,18 @@
     function onSaveResponse(response) {
       backupridgeAdmin.Settings.setButtonLoading(saveBtn, false);
 
+      if (response.success && response.data && response.data.requires_retention_confirmation) {
+        backupridgeAdmin.Settings.showRetentionConfirmModal(response.data.retention_preview, function() {
+          backupridgeAdmin.Settings.setButtonLoading(saveBtn, true);
+          backupridgeAdmin.Core.ajax(
+            'backupridge_save_settings',
+            { settings: formData, retention_confirmed: 1 },
+            onSaveResponse
+          );
+        });
+        return;
+      }
+
       if (response.success) {
         backupridgeAdmin.State.settingsDirty = false;
         var saveBar = document.getElementById('backupridge-settings-save-bar');
@@ -2591,6 +2858,9 @@
     if (caps.disk_free_bytes !== null && caps.disk_free_bytes !== undefined) {
       html += this.capRow(settingsTr('hostCapFreeDisk', 'Free disk space'), this.formatBytes(caps.disk_free_bytes));
     }
+    if (caps.backups_dir_bytes !== null && caps.backups_dir_bytes !== undefined) {
+      html += this.capRow(settingsTr('hostCapBackupsDirSize', 'Local backups folder size'), this.formatBytes(caps.backups_dir_bytes));
+    }
     const exts = caps.php_extensions || {};
     const extList = Object.keys(exts).map(function(e) { return (exts[e] ? '✅' : '❌') + ' ' + e; }).join(', ');
     html += this.capRow(settingsTr('hostCapPhpExtensions', 'PHP extensions'), extList);
@@ -3041,6 +3311,11 @@
         feature: 'reporting',
         contentIds: ['backupridge-webhooks-content'],
         promptId: 'backupridge-webhooks-license-prompt'
+      },
+      {
+        feature: 'mysqldump_export',
+        contentIds: ['backupridge-db-method-setting'],
+        promptId: 'backupridge-db-method-license-prompt'
       }
     ];
     groups.forEach(function(group) {
@@ -3055,6 +3330,14 @@
       });
       if (!hasFeature) applyTierGatedPromptCopy(group.promptId, group.feature);
       prompt.style.display = hasFeature ? 'none' : '';
+      if (!hasFeature && group.feature === 'mysqldump_export') {
+        // Unlike the checkbox-based gates above (naturally omitted from FormData when
+        // unchecked), the hidden <select> here would otherwise keep submitting a stale
+        // mysqldump/auto value restored from before a license lapse (#1000). The server
+        // coerces this too, but resetting it here keeps the DOM state honest.
+        var dbMethodEl = document.getElementById('backupridge-db-method');
+        if (dbMethodEl) dbMethodEl.value = 'php';
+      }
     });
   };
 

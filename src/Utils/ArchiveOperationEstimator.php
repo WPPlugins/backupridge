@@ -341,11 +341,52 @@ class ArchiveOperationEstimator {
 	/**
 	 * Number of accepted close-duration samples ever recorded on this host.
 	 *
+	 * Counts real timed closes only. The Auto-detect probe seed
+	 * (seed_close_throughput_from_probe()) deliberately does not advance this, which
+	 * is what lets every consumer tell a synthetic starting point apart from backup
+	 * evidence (#963).
+	 *
 	 * @since 1.0.0
 	 * @return int Sample count.
 	 */
 	public static function get_close_sample_count(): int {
 		return (int) \get_option( self::CLOSE_SAMPLE_COUNT_OPTION_KEY, 0 );
+	}
+
+	/**
+	 * Seed the learned close rate from the Auto-detect zip-close probe (#666), without
+	 * claiming a real observation for it (#963).
+	 *
+	 * The seeding itself is good: it starts a host's very first job from a realistic
+	 * rate instead of the uncalibrated DEFAULT_SECONDS_PER_MB, and the #666 probe times
+	 * a genuine ZipArchive close on the same basis record_close_duration() uses, so it
+	 * is far better evidence than the burst-write probe it replaced. What it is *not*
+	 * is sustained throughput observed across real backups -- the specific claim #610
+	 * reserves the `measured` label for. Recording no sample keeps the two
+	 * distinguishable: a positive rate with a zero sample count is, uniquely, a seed.
+	 *
+	 * @since 1.39.1
+	 *
+	 * @param int   $bytes   Basis bytes the probe's close rewrote.
+	 * @param float $seconds Wall-clock seconds that close took.
+	 * @return bool True when the seed was accepted and the rate updated.
+	 */
+	public static function seed_close_throughput_from_probe( int $bytes, float $seconds ): bool {
+		return self::record_duration( self::CLOSE_OPTION_KEY, $bytes, $seconds );
+	}
+
+	/**
+	 * Whether this host's learned close rate came only from the Auto-detect probe seed,
+	 * with no real timed close behind it yet (#963).
+	 *
+	 * False when no rate exists at all -- "nothing measured" and "seeded" are different
+	 * claims, and only the latter should be labelled `probe_seeded`.
+	 *
+	 * @since 1.39.1
+	 * @return bool True when a rate exists but no real close sample does.
+	 */
+	public static function close_throughput_is_probe_seed_only(): bool {
+		return self::has_measured_close_throughput() && 0 === self::get_close_sample_count();
 	}
 
 	/**
@@ -465,12 +506,18 @@ class ArchiveOperationEstimator {
 	 * a recommendation a human reviews, but a value silently widening every
 	 * slice's safety cap should not rest on it.
 	 *
+	 * Public since #961 for the same reason close_fit_tolerance_basis() is: a cap
+	 * derived here is only valid for the number of seconds it was derived against, so
+	 * the surfaces that persist the cap (FileBackup's effective_limits, and through it
+	 * HostPerformanceProfile) have to persist that number with it -- otherwise a later
+	 * consumer that changes the slice replays a value from a different regime.
+	 *
 	 * @since 1.36.3
 	 *
 	 * @param float $slice_budget_seconds Current slice's pacing budget in seconds.
 	 * @return float Seconds to budget the close-fit safety question against.
 	 */
-	private static function close_fit_tolerance_seconds( float $slice_budget_seconds ): float {
+	public static function close_fit_tolerance_seconds( float $slice_budget_seconds ): float {
 		return self::describe_close_fit_tolerance( $slice_budget_seconds )['seconds'];
 	}
 

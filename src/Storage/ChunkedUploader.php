@@ -43,6 +43,66 @@ class ChunkedUploader {
 	private const PART_PROGRESS_LOG_INTERVAL = 15;
 
 	/**
+	 * Maximum number of times a single part's multipart completion call is retried before the
+	 * upload is aborted for good (#1041).
+	 *
+	 * Combined with the backoff schedule below this covers a little over 3 hours of retrying --
+	 * enough to ride out a transient provider-side condition (rate limiting, a token hiccup)
+	 * without looping at full speed forever, and without silently retrying for so long that a
+	 * genuinely permanent condition (destination full) goes unreported for a whole day.
+	 *
+	 * @since 1.40.0
+	 * @var int
+	 */
+	private const MAX_COMPLETION_ATTEMPTS = 10;
+
+	/**
+	 * Base delay, in seconds, before the first completion retry. Doubles on each subsequent
+	 * attempt (capped by {@see COMPLETION_BACKOFF_CAP_SECONDS}) -- the same shape as
+	 * {@see \BackupRidge\Storage\StorageManager}'s cross-slice round backoff and
+	 *
+	 * @since 1.40.0
+	 * @var int
+	 */
+	private const COMPLETION_BACKOFF_BASE_SECONDS = 60;
+
+	/**
+	 * Upper bound on the per-attempt completion backoff delay.
+	 *
+	 * @since 1.40.0
+	 * @var int
+	 */
+	private const COMPLETION_BACKOFF_CAP_SECONDS = 1800;
+
+	/**
+	 * Case-insensitive substrings that identify a completion failure as destination-full
+	 * rather than transient (#1130).
+	 *
+	 * Matched against the provider's raw error detail (HTTP status/body or WP_Error
+	 * message from {@see \BackupRidge\Storage\AbstractProvider::get_last_multipart_error()}).
+	 * Covers Dropbox (`path/insufficient_space`), Google Drive (`storageQuotaExceeded`),
+	 * OneDrive/Graph (`quotaLimitReached`, HTTP 507 "Insufficient Storage"), and the
+	 * generic S3-family `QuotaExceeded` error code some S3-compatible services return.
+	 * A destination reporting one of these is doomed for every remaining part of this
+	 * payload -- the condition doesn't clear between retries -- so it isn't worth
+	 * spending the transient-failure backoff budget above rediscovering that (the field
+	 * case this fixes spent ~8h48m and re-uploaded 30-40GB overnight before a human
+	 * noticed).
+	 *
+	 * @since 1.40.0
+	 * @var array<int, string>
+	 */
+	private const QUOTA_EXHAUSTED_ERROR_MARKERS = [
+		'insufficient_space',
+		'insufficient storage',
+		'quotaexceeded',
+		'quota_exceeded',
+		'quotalimitreached',
+		'quota exceeded',
+		'not enough storage',
+	];
+
+	/**
 	 * Unix timestamp of the last in-part progress line, or 0.0 if none has been written
 	 * in this request yet.
 	 *
@@ -155,6 +215,9 @@ class ChunkedUploader {
 	 *
 	 * @throws \RuntimeException If upload fails after all retries.
 	 * @throws BackupAbortedException When abort is requested via $abort_check.
+	 * @throws ChunkedUploadCompletionDeferredException When a multipart completion call has
+	 *         failed but has not yet exhausted its retry budget (#1041); this is not a hard
+	 *         failure -- see the exception's own docblock.
 	 */
 	public function upload(
 		string $job_id,
@@ -227,6 +290,23 @@ class ChunkedUploader {
 		$upload_state = \get_option( $state_option, [] );
 		$offset       = (int) ( $upload_state[ $cp_key ]['offset'] ?? 0 );
 
+		// A prior slice's multipart completion call failed and this part is backing off
+		// (#1041): skip the whole attempt -- no fopen, no HTTP calls -- until the backoff
+		// expires, so other parts/destinations in this slice are not held up behind it and
+		// the provider is not hammered with a completion retry every resumption cycle.
+		$completion_retry_at = (int) ( $upload_state[ $cp_key ]['completion_next_retry_at'] ?? 0 );
+		if ( $completion_retry_at > \time() ) {
+			$deferred_message = sprintf(
+				'Completion retry for %s is backing off (attempt %d/%d) until %s.',
+				$remote_path,
+				(int) ( $upload_state[ $cp_key ]['completion_attempts'] ?? 0 ),
+				self::MAX_COMPLETION_ATTEMPTS,
+				gmdate( 'c', $completion_retry_at )
+			);
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
+			throw new ChunkedUploadCompletionDeferredException( $deferred_message );
+		}
+
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Required for chunked reading.
 		$handle = fopen( $local_file, 'rb' );
 		if ( false === $handle ) {
@@ -244,8 +324,8 @@ class ChunkedUploader {
 		if ( $provider instanceof MultipartUploadInterface ) {
 			$upload_id = $upload_state[ $cp_key ]['upload_id'] ?? null;
 			if ( ! $upload_id ) {
-				$upload_id                              = $provider->initiate_multipart_upload( $remote_path );
-				$upload_state[ $cp_key ]['upload_id']   = $upload_id;
+				$upload_id                            = $provider->initiate_multipart_upload( $remote_path );
+				$upload_state[ $cp_key ]['upload_id'] = $upload_id;
 				// Remember which destination and remote path this upload_id belongs to. The cp_key
 				// is a one-way hash of provider_key + remote_path, so anything that later needs to
 				// abort this upload_id from outside this call (TaskManager::delete_job(), the
@@ -340,7 +420,7 @@ class ChunkedUploader {
 			// 19 minutes over 5 slices with only resumption boilerplate to show for it, and
 			// a mid-run failure could not be placed (#607). Mirror the finalize phase's
 			// `Embedding database: X / Y` heartbeat, throttled so it stays readable.
-			$this->maybe_log_part_progress( $job_id, $remote_path, $provider_key, $offset, (int) $file_size );
+			$this->maybe_log_part_progress( $job_id, $remote_path, $provider->get_display_name(), $offset, (int) $file_size );
 
 			// Step 5f: Record activity.
 			$this->resumption->record_activity();
@@ -365,11 +445,77 @@ class ChunkedUploader {
 				// layer) is what would have actually diagnosed this the last time it happened:
 				// the job log carried nothing past "Failed to complete multipart upload for:
 				// ...", so an R2 completion failure was undiagnosable from the field (#598).
-				$error_detail = $provider->get_last_multipart_error();
+				$error_detail        = $provider->get_last_multipart_error();
+				$completion_attempts = (int) ( $upload_state[ $cp_key ]['completion_attempts'] ?? 0 ) + 1;
 
-				// Completion failed after all parts were uploaded; nothing else ever aborts this
-				// upload_id (the caller sees a thrown exception, not a "retry" it can hook into
-				// here), so it would otherwise dangle as a billed, invisible multipart upload (#428).
+				// #1130 cheap variant: a destination-full error is deterministic for the rest
+				// of this payload, unlike the transient conditions (rate limiting, a token
+				// hiccup) the backoff schedule below exists for. Skip straight to giving up
+				// rather than burning the ~3h backoff budget rediscovering the same wall on
+				// every retry.
+				$quota_exhausted = '' !== $error_detail && $this->is_quota_exhausted_error( $error_detail );
+
+				if ( ! $quota_exhausted && $completion_attempts < self::MAX_COMPLETION_ATTEMPTS ) {
+					// Retry the completion call itself on a later slice instead of aborting
+					// immediately (#1041): every part is already at the provider, so aborting now
+					// would force a full re-upload of all of them just to retry one failed commit.
+					// Keep upload_id/parts/offset in the checkpoint so the next resumption slice
+					// (gated by the cooldown check near the top of this method) skips straight back
+					// to this step. Exponential backoff keeps a stuck destination from being
+					// hammered every cron cycle -- the field case this fixes was ~85 completion
+					// attempts in 82 minutes, each re-uploading the whole part first.
+					$backoff_seconds                                     = min(
+						self::COMPLETION_BACKOFF_BASE_SECONDS * ( 2 ** ( $completion_attempts - 1 ) ),
+						self::COMPLETION_BACKOFF_CAP_SECONDS
+					);
+					$upload_state[ $cp_key ]['completion_attempts']      = $completion_attempts;
+					$upload_state[ $cp_key ]['completion_next_retry_at'] = \time() + $backoff_seconds;
+					$upload_state[ $cp_key ]['offset']                   = $offset;
+					$upload_state[ $cp_key ]['parts']                    = $parts;
+					OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
+
+					// Only the first failure logs at 'warning' -- later retries within the same
+					// backoff schedule log at 'info', so a multi-hour retry run does not repeat the
+					// same WARNING every cycle the way the pre-#1041 unbounded retry loop did
+					// (~680 duplicate WARNING lines in the field case this fixes).
+					$this->status->log(
+						$job_id,
+						1 === $completion_attempts ? 'warning' : 'info',
+						'' !== $error_detail
+							? \sprintf(
+								/* translators: 1: remote path of the archive part, 2: provider-reported error detail, 3: attempt number, 4: max attempts, 5: seconds until the next retry */
+								\__( 'Upload: failed to complete multipart upload for %1$s -- %2$s (attempt %3$d/%4$d, retrying in %5$ds)', 'backupridge' ),
+								$remote_path,
+								$error_detail,
+								$completion_attempts,
+								self::MAX_COMPLETION_ATTEMPTS,
+								$backoff_seconds
+							)
+							: \sprintf(
+								/* translators: 1: remote path of the archive part, 2: attempt number, 3: max attempts, 4: seconds until the next retry */
+								\__( 'Upload: failed to complete multipart upload for %1$s -- no error detail available from provider (attempt %2$d/%3$d, retrying in %4$ds)', 'backupridge' ),
+								$remote_path,
+								$completion_attempts,
+								self::MAX_COMPLETION_ATTEMPTS,
+								$backoff_seconds
+							)
+					);
+
+					$deferred_message = sprintf(
+						'Completion of %s deferred (attempt %d/%d)%s',
+						$remote_path,
+						$completion_attempts,
+						self::MAX_COMPLETION_ATTEMPTS,
+						'' !== $error_detail ? " -- {$error_detail}" : ''
+					);
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
+					throw new ChunkedUploadCompletionDeferredException( $deferred_message );
+				}
+
+				// Completion failed after all parts were uploaded, and the retry budget above is
+				// exhausted; nothing else ever aborts this upload_id (the caller sees a thrown
+				// exception, not a "retry" it can hook into here), so it would otherwise dangle as
+				// a billed, invisible multipart upload (#428).
 				try {
 					$provider->abort_multipart_upload( $remote_path, $upload_id );
 				} catch ( \Throwable $abort_ex ) {
@@ -384,6 +530,22 @@ class ChunkedUploader {
 				// here on, and StorageManager's reaper re-aborts what it can from its own bookkeeping.
 				$this->clear_checkpoint( $state_option, $upload_state, $cp_key );
 
+				// #1130: a destination-full error is reported after however many attempts it
+				// took to recognize it (often just 1), so "giving up after N attempts" would
+				// misleadingly read like the full retry budget was spent. Say plainly that
+				// retrying was skipped because the destination is full instead.
+				$giveup_reason = $quota_exhausted
+					? \sprintf(
+						/* translators: %d: number of completion attempts made before recognizing a destination-full error */
+						\__( 'destination appears full, not retrying further (after %d attempt(s))', 'backupridge' ),
+						$completion_attempts
+					)
+					: \sprintf(
+						/* translators: %d: number of completion attempts made */
+						\__( 'giving up after %d attempts', 'backupridge' ),
+						$completion_attempts
+					);
+
 				// Write the detail to the job log, not just the (opt-in, PHP-error-log) debug
 				// log a provider may already write to -- this is what a downloaded or pasted
 				// job log needs to diagnose a recurrence without another multi-day field wait.
@@ -392,21 +554,23 @@ class ChunkedUploader {
 					'warning',
 					'' !== $error_detail
 						? \sprintf(
-							/* translators: 1: remote path of the archive part, 2: provider-reported error detail */
-							\__( 'Upload: failed to complete multipart upload for %1$s -- %2$s', 'backupridge' ),
+							/* translators: 1: remote path of the archive part, 2: provider-reported error detail, 3: reason retrying stopped */
+							\__( 'Upload: failed to complete multipart upload for %1$s -- %2$s (%3$s)', 'backupridge' ),
 							$remote_path,
-							$error_detail
+							$error_detail,
+							$giveup_reason
 						)
 						: \sprintf(
-							/* translators: %s: remote path of the archive part */
-							\__( 'Upload: failed to complete multipart upload for %s -- no error detail available from provider', 'backupridge' ),
-							$remote_path
+							/* translators: 1: remote path of the archive part, 2: reason retrying stopped */
+							\__( 'Upload: failed to complete multipart upload for %1$s -- no error detail available from provider (%2$s)', 'backupridge' ),
+							$remote_path,
+							$giveup_reason
 						)
 				);
 
 				$exception_message = '' !== $error_detail
-					? "Failed to complete multipart upload for: {$remote_path} -- {$error_detail}"
-					: "Failed to complete multipart upload for: {$remote_path}";
+					? "Failed to complete multipart upload for: {$remote_path} -- {$error_detail} ({$giveup_reason})"
+					: "Failed to complete multipart upload for: {$remote_path} ({$giveup_reason})";
 				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not user output.
 				throw new \RuntimeException( $exception_message );
 			}
@@ -427,6 +591,24 @@ class ChunkedUploader {
 				$phase_parts_total
 			);
 		}
+	}
+
+	/**
+	 * Whether a completion-failure error detail identifies the destination as full (#1130).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param string $error_detail Provider-reported error detail, already known non-empty.
+	 * @return bool
+	 */
+	private function is_quota_exhausted_error( string $error_detail ): bool {
+		$haystack = \strtolower( $error_detail );
+		foreach ( self::QUOTA_EXHAUSTED_ERROR_MARKERS as $marker ) {
+			if ( false !== \strpos( $haystack, $marker ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -456,14 +638,14 @@ class ChunkedUploader {
 	 *
 	 * @since 1.33.0
 	 *
-	 * @param string $job_id       Job identifier.
-	 * @param string $remote_path  Remote destination path (its basename names the archive part).
-	 * @param string $provider_key Destination identifier, or '' when unscoped.
-	 * @param int    $offset       Bytes uploaded so far.
-	 * @param int    $file_size    Total size of this part in bytes.
+	 * @param string $job_id         Job identifier.
+	 * @param string $remote_path    Remote destination path (its basename names the archive part).
+	 * @param string $provider_label Destination display name, or '' when unscoped.
+	 * @param int    $offset         Bytes uploaded so far.
+	 * @param int    $file_size      Total size of this part in bytes.
 	 * @return void
 	 */
-	private function maybe_log_part_progress( string $job_id, string $remote_path, string $provider_key, int $offset, int $file_size ): void {
+	private function maybe_log_part_progress( string $job_id, string $remote_path, string $provider_label, int $offset, int $file_size ): void {
 		$now = \microtime( true );
 		if ( $this->last_part_log_at > 0.0 && ( $now - $this->last_part_log_at ) < self::PART_PROGRESS_LOG_INTERVAL ) {
 			return;
@@ -471,13 +653,16 @@ class ChunkedUploader {
 		$this->last_part_log_at = $now;
 
 		$label = \basename( $remote_path );
-		if ( '' !== $provider_key ) {
-			$label .= ' -> ' . $provider_key;
+		if ( '' !== $provider_label ) {
+			$label .= ' -> ' . $provider_label;
 		}
 
 		$this->status->log(
 			$job_id,
-			'info',
+			// 'debug', not 'info': this line is a near-duplicate of the per-part completion
+			// line BackupEngine logs seconds later, so Simple log mode hides it and only
+			// Technical mode -- useful when diagnosing a stalled single large part -- sees it (#1086).
+			'debug',
 			\sprintf(
 				/* translators: 1: archive part name and destination, 2: bytes uploaded so far, 3: total size of the part */
 				\__( 'Upload: %1$s -- %2$s / %3$s', 'backupridge' ),

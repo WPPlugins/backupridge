@@ -683,18 +683,29 @@ defined( 'ABSPATH' ) || exit;
 					<span class="backupridge-collapsible__icon dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
 				</button>
 				<div id="backupridge-section-database" class="backupridge-collapsible__content" role="region">
-					<div class="backupridge-form-group">
-						<label for="backupridge-db-method" class="backupridge-form-group__label">
-							<?php esc_html_e( 'Export method:', 'backupridge' ); ?>
-						</label>
-						<select id="backupridge-db-method" name="db_method" class="backupridge-input backupridge-input--medium">
-							<option value="auto" selected><?php esc_html_e( 'Auto (recommended)', 'backupridge' ); ?></option>
-							<option value="mysqldump"><?php esc_html_e( 'mysqldump', 'backupridge' ); ?></option>
-							<option value="php"><?php esc_html_e( 'PHP', 'backupridge' ); ?></option>
-						</select>
+					<div class="backupridge-form-group" id="backupridge-db-method-php-only-setting">
+						<input type="hidden" name="db_method" value="php">
+						<span class="backupridge-form-group__label"><?php esc_html_e( 'Export method:', 'backupridge' ); ?></span>
 						<p class="backupridge-form-group__help">
-							<?php esc_html_e( 'Auto tries mysqldump first, falls back to PHP if unavailable.', 'backupridge' ); ?>
+							<?php esc_html_e( 'This build always exports the database using PHP (no shell access required).', 'backupridge' ); ?>
 						</p>
+						<?php
+						backupridge_render_feature_offer(
+							array(
+								'id'          => 'backupridge-mysqldump-feature-offer',
+								'class'       => 'backupridge-offer--mysqldump',
+								'icon'        => 'dashicons-database-export',
+								'label'       => __( 'mysqldump export', 'backupridge' ),
+								'description' => __( 'Export the database with the native mysqldump binary instead of the PHP exporter -- faster on large databases.', 'backupridge' ),
+								'features'    => array(
+									__( 'Shells out to mysqldump for large-database exports.', 'backupridge' ),
+									__( 'Falls back to PHP export automatically if mysqldump is unavailable.', 'backupridge' ),
+									__( 'Complements Pro-only advanced scheduling and incremental backups.', 'backupridge' ),
+								),
+								'campaign'    => 'offer-mysqldump',
+							)
+						);
+						?>
 					</div>
 
 					<div class="backupridge-collapsible backupridge-collapsible--nested backupridge-collapsible--db-advanced" data-default="closed">
@@ -891,7 +902,7 @@ defined( 'ABSPATH' ) || exit;
 						<details class="backupridge-help-details">
 							<summary><?php esc_html_e( 'Time-slice details', 'backupridge' ); ?></summary>
 							<p>
-								<?php esc_html_e( 'Each request gets a fresh time limit. Recommended 60 seconds on shared hosting when using a time-slice.', 'backupridge' ); ?>
+								<?php esc_html_e( 'Each request gets a fresh time limit. The default of 45 seconds suits most shared hosting; slower hosts do better with longer segments (90-240 seconds), which the performance presets and "Auto-detect host capabilities" will suggest when your server\'s measurements call for one.', 'backupridge' ); ?>
 							</p>
 						</details>
 					</div>
@@ -1091,6 +1102,19 @@ defined( 'ABSPATH' ) || exit;
 							<?php esc_html_e( 'Removes the local archive once every remote destination has confirmed the upload. The local copy is kept if any destination fails, or if local storage is itself one of the destinations. Enable only if you have reliable remote storage.', 'backupridge' ); ?>
 						</p>
 					</div>
+
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-rolling-upload-enabled">
+							<input type="checkbox" id="backupridge-rolling-upload-enabled" name="rolling_upload_enabled" class="backupridge-toggle__input">
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Low-disk mode: stream to remote when a backup would not fit locally', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help backupridge-form-group__help--warning">
+							<?php esc_html_e( 'When the pre-backup disk check finds too little free space to build the whole archive locally, upload and delete each part as soon as it is ready instead of failing the backup -- only when every destination is remote (no local destination configured). This makes an otherwise-impossible backup possible on a small host, but trades away the usual safety net: if an upload fails partway through, the already-deleted earlier parts cannot be recovered locally, so this run leaves no usable backup at all rather than a complete local archive you can retry uploading. Leave off unless a backup has actually failed for lack of disk space.', 'backupridge' ); ?>
+						</p>
+					</div>
 				</div>
 			</div>
 			</div>
@@ -1133,6 +1157,13 @@ defined( 'ABSPATH' ) || exit;
 							)
 						);
 						?>
+
+					<div class="backupridge-form-group">
+						<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-retention-preview-btn">
+							<?php esc_html_e( 'Preview', 'backupridge' ); ?>
+						</button>
+						<div id="backupridge-retention-preview-results" class="backupridge-retention-preview-results" style="display: none;" aria-live="polite"></div>
+					</div>
 
 					<div class="backupridge-form-group">
 						<label for="backupridge-log-retention" class="backupridge-form-group__label">
@@ -1431,6 +1462,36 @@ defined( 'ABSPATH' ) || exit;
 			<div class="backupridge-modal__footer">
 				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-modal-cancel-btn"><?php esc_html_e( 'Cancel', 'backupridge' ); ?></button>
 				<button type="button" class="backupridge-btn backupridge-btn--danger" id="backupridge-reset-confirm-btn"><?php esc_html_e( 'Reset to Defaults', 'backupridge' ); ?></button>
+			</div>
+		</div>
+	</div>
+
+	<!-- Retention reduction confirmation modal (#1090): shown when a settings save would make
+		retention strictly stricter -- deleting real, existing backups. Filled in by
+		backupridgeAdmin.Settings.showRetentionConfirmModal() from the save response's
+		retention_preview payload; nothing is saved or deleted until Confirm is clicked. -->
+	<div class="backupridge-modal" id="backupridge-retention-confirm-modal" aria-hidden="true" aria-modal="false" role="dialog">
+		<div class="backupridge-modal__backdrop"></div>
+		<div class="backupridge-modal__container">
+			<div class="backupridge-modal__header">
+				<h2 class="backupridge-modal__title">
+					<span class="dashicons dashicons-warning backupridge-modal__title-icon--warning" aria-hidden="true"></span>
+					<?php esc_html_e( 'Confirm stricter backup retention', 'backupridge' ); ?>
+				</h2>
+				<button type="button" class="backupridge-modal__close" aria-label="<?php esc_attr_e( 'Close', 'backupridge' ); ?>">
+					<span class="dashicons dashicons-no-alt" aria-hidden="true"></span>
+				</button>
+			</div>
+			<div class="backupridge-modal__body backupridge-modal__body--warning">
+				<p class="backupridge-modal__warning-intro">
+					<span class="dashicons dashicons-warning" aria-hidden="true"></span>
+					<?php esc_html_e( 'This retention change deletes backups that fall outside the new policy. This cannot be undone.', 'backupridge' ); ?>
+				</p>
+				<div id="backupridge-retention-confirm-preview"></div>
+			</div>
+			<div class="backupridge-modal__footer">
+				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-modal-cancel-btn"><?php esc_html_e( 'Cancel', 'backupridge' ); ?></button>
+				<button type="button" class="backupridge-btn backupridge-btn--danger" id="backupridge-retention-confirm-btn"><?php esc_html_e( 'Delete and Save', 'backupridge' ); ?></button>
 			</div>
 		</div>
 	</div>

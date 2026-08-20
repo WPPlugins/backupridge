@@ -113,19 +113,37 @@ class FtpProvider extends AbstractProvider {
 	/**
 	 * Delete a file via FTP.
 	 *
+	 * `ftp_delete()` gives no error detail, only a bool -- a failed delete followed by
+	 * `ftp_size()` reporting -1 ("doesn't exist") is the one signal the protocol exposes for
+	 * "already gone", so that's treated as success rather than failure, same reasoning as
+	 * {@see \BackupRidge\Storage\Providers\OneDriveProvider::delete_file()} (#1150/#1161):
+	 * without this, a group that lost its first part on a prior (partially failed) retention
+	 * pass wedges permanently. (A server that doesn't support the SIZE command also reports -1
+	 * for a file that does exist; this is a best-effort signal given what ftp_delete() exposes,
+	 * not a guarantee.)
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $remote_path Remote file path.
-	 * @return bool True on success.
+	 * @return bool True on success (including "already gone").
 	 */
 	public function delete_file( string $remote_path ): bool {
+		$this->last_delete_error = '';
+
 		try {
 			$conn        = $this->connect();
 			$full_remote = $this->build_remote_path( $remote_path );
 			$result      = $this->ftp->delete( $conn, $full_remote );
+			if ( ! $result ) {
+				$result = -1 === $this->ftp->size( $conn, $full_remote );
+				if ( ! $result ) {
+					$this->last_delete_error = 'FTP delete failed (file still present or server error).';
+				}
+			}
 			$this->ftp->close( $conn );
 			return $result;
 		} catch ( \RuntimeException $e ) {
+			$this->last_delete_error = $e->getMessage();
 			return false;
 		}
 	}

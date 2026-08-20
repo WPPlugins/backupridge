@@ -23,12 +23,15 @@ use BackupRidge\Database\DatabaseBackup;
 use BackupRidge\Files\FileBackup;
 use BackupRidge\Files\ExclusionManager;
 use BackupRidge\Archive\ArchiveManager;
-use BackupRidge\Storage\AbstractProvider;
 use BackupRidge\Storage\ParallelUploadCoordinator;
+use BackupRidge\Storage\RetentionPassRunner;
+use BackupRidge\Storage\RollingUploadCoordinator;
 use BackupRidge\Storage\StorageManager;
 use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Utils\HostEnvironmentSnapshot;
 use BackupRidge\Utils\DurationFormatter;
+use BackupRidge\Utils\DiskFullException;
+use BackupRidge\Utils\DiskSpaceReserve;
 
 // phpcs:disable WordPress.WP.AlternativeFunctions -- Backup staging dir and temp file cleanup require direct mkdir/unlink/rmdir.
 
@@ -58,6 +61,16 @@ class BackupEngine {
 	];
 
 	/**
+	 * Cap on the destination-count multiplier applied to the upload weight (#1087).
+	 *
+	 * Past this many destinations the bar would be nearly all upload phase, which
+	 * stops being informative about the rest of the job.
+	 *
+	 * @var int
+	 */
+	private const UPLOAD_WEIGHT_DESTINATION_CAP = 8;
+
+	/**
 	 * Max retries for archive part transfer (move/copy) with verification.
 	 *
 	 * @var int
@@ -81,6 +94,15 @@ class BackupEngine {
 	 * @var int
 	 */
 	private const ARCHIVE_TRANSFER_RETRY_DELAY_SEC = 2;
+
+	/**
+	 * Multiplier applied to the disk-preflight estimate (#1094) for the "warn but
+	 * advisory (#1098) but lets the backup start. 1.5x mirrors the precedent already
+	 * set by the migration path's HandshakeValidator::check_disk_space().
+	 *
+	 * @var float
+	 */
+	private const DISK_PREFLIGHT_WARN_MULTIPLIER = 1.5;
 
 	/**
 	 * Task manager instance
@@ -319,6 +341,23 @@ class BackupEngine {
 		// and anything written recently (#605).
 		\do_action( 'backupridge_sweep_orphaned_temp_dirs' );
 
+		// Prune surplus completed backups down to the current retention policy before this job
+		// claims disk space (#1101) -- the backstop for #1090 (save-time enforcement) that
+		// drains a surplus left by a retention_count reduction applied via WP-CLI/filter, an
+		// import, or a save whose async enforcement never ran. Local-files-only (see
+		// Scheduler::prune_surplus_local_files_at_job_start() for why) and never fatal: a
+		// retention failure here must not turn a backup that would otherwise succeed into a
+		// failed job. Must run before run_disk_preflight() below so any space it reclaims is
+		// reflected in that check.
+		try {
+			$scheduler = \BackupRidge\Core\Plugin::get_scheduler();
+			if ( null !== $scheduler ) {
+				$scheduler->prune_surplus_local_files_at_job_start();
+			}
+		} catch ( \Throwable $e ) {
+			\do_action( 'backupridge_retention_error', $e->getMessage() );
+		}
+
 		// Create temp directory.
 		$temp_dir = self::get_temp_dir( $job );
 		if ( ! is_dir( $temp_dir ) ) {
@@ -374,7 +413,124 @@ class BackupEngine {
 
 		$this->status->log( $job['id'], 'info', sprintf( 'Archive format: zip, Max size: %d MB', $max_size_mb ) );
 
-		// Skip size estimate at init; real total is set from the file scan at the start of the files phase.
+		// Real progress total is still set from the file scan at the start of the files phase
+		// (that scan is authoritative); this estimate exists only to decide, before a single
+		// byte is written, whether the backup can possibly fit (#1094). Accepting a second,
+		// coarser directory walk here is a deliberate tradeoff: the alternative is starting a
+		// backup that fills the disk and cannot be undone.
+		$this->run_disk_preflight( $job, $temp_dir );
+	}
+
+	/**
+	 * will need, before phase_db/phase_files write a single byte (#1094).
+	 *
+	 * backup that cannot possibly fit just fills the disk and can wedge WordPress
+	 * itself (uploads, other plugins' caches, and on shared hosting where the DB
+	 * shares the quota, MySQL writes). Warns and proceeds between the estimate and
+	 * DISK_PREFLIGHT_WARN_MULTIPLIER x the estimate. This is a one-shot check at
+	 * job start; #1102's DiskSpaceReserve is the complementary, continuously
+	 * enforced floor that protects the rest of the run against a passed preflight
+	 * turning out wrong (compression ratio, site growth, other processes on the host).
+	 *
+	 * @since 1.39.0
+	 *
+	 * @param array<string, mixed> $job      Job data.
+	 * @param string               $temp_dir Job's temp directory (already created; lives on the volume being checked).
+	 * @return void
+	 */
+	private function run_disk_preflight( array $job, string $temp_dir ): void {
+		$job_id = (string) ( $job['id'] ?? '' );
+
+		$estimated_bytes = $this->estimate_total_bytes( $job );
+		$required_bytes  = (int) \apply_filters( 'backupridge_disk_preflight_required_bytes', $estimated_bytes, $job );
+		if ( $required_bytes <= 0 ) {
+			return;
+		}
+
+		$status     = DiskSpaceReserve::check_path( $temp_dir, DiskSpaceReserve::MODE_ABSOLUTE, $required_bytes / ( 1024 * 1024 ), 0.0 );
+		$free_bytes = $status['free_bytes'];
+
+		if ( null === $free_bytes ) {
+			// rather than blocking every backup on a host where this signal is unavailable.
+			$this->status->log( $job_id, 'info', __( 'Could not determine free disk space; skipping the pre-backup disk-space check.', 'backupridge' ) );
+			return;
+		}
+
+		if ( ! $status['ok'] ) {
+			// Rolling (low-disk) upload mode (#1095): when it's already turned on and this
+			// job's destinations qualify (remote-only, no local destination -- see
+			// RollingUploadCoordinator::applies_to()), switch instead of failing. This is the
+			// "remember" half of the issue's inform -> offer -> remember design: the switch
+			// only ever happens because an admin deliberately turned the setting on ahead of
+			// time, never silently on a first encounter (see the else-branch message below).
+			if ( RollingUploadCoordinator::applies_to( $job ) ) {
+				$this->task_manager->update_job( $job_id, [ 'rolling_upload_active' => true ] );
+				$this->status->log(
+					$job_id,
+					'warning',
+					sprintf(
+						/* translators: 1: free disk space, 2: estimated space required */
+						__( 'Not enough free disk space to build this backup normally (%1$s free, ~%2$s required). Switching to low-disk mode: each archive part will be uploaded and deleted locally as soon as it is ready, instead of building the whole archive on disk first. A failed upload partway through this run cannot be recovered locally -- see the "Low-disk mode" setting for the full trade-off.', 'backupridge' ),
+						size_format( $free_bytes, 1 ),
+						size_format( $required_bytes, 1 )
+					)
+				);
+				return;
+			}
+
+			$bypass = (bool) \apply_filters( 'backupridge_disk_preflight_bypass', false, $job, $free_bytes, $required_bytes );
+			if ( ! $bypass ) {
+				// Local-only destinations can never use rolling mode (RollingUploadCoordinator's
+				// own eligibility check) -- surfacing "turn on low-disk mode" for a host that
+				// cannot actually use it would be a dead end, not an offer.
+				$destinations         = is_array( $job['remote_destinations'] ?? null ) ? $job['remote_destinations'] : [];
+				$has_local_dest       = in_array( 'local', $destinations, true );
+				$has_remote_dest      = ! empty( array_diff( $destinations, [ 'local' ] ) );
+				$rolling_would_help   = $has_remote_dest && ! $has_local_dest && ! RollingUploadCoordinator::is_enabled();
+				if ( $rolling_would_help ) {
+					throw new \RuntimeException(
+						sprintf(
+							/* translators: 1: free disk space, 2: estimated space required */
+							\esc_html__( 'Not enough free disk space to start this backup: %1$s free, approximately %2$s required. This backup only uses remote destinations, so turning on "Low-disk mode" in Settings would let it build without holding the whole archive locally -- read the trade-off there before enabling it, since a failed upload partway through cannot be recovered locally. Otherwise, exclude large components (e.g. uploads), free up space, or raise your host quota, then try again.', 'backupridge' ),
+							\esc_html( size_format( $free_bytes, 1 ) ),
+							\esc_html( size_format( $required_bytes, 1 ) )
+						)
+					);
+				}
+				throw new \RuntimeException(
+					sprintf(
+						/* translators: 1: free disk space, 2: estimated space required */
+						\esc_html__( 'Not enough free disk space to start this backup: %1$s free, approximately %2$s required. Exclude large components (e.g. uploads), free up space, or raise your host quota, then try again.', 'backupridge' ),
+						\esc_html( size_format( $free_bytes, 1 ) ),
+						\esc_html( size_format( $required_bytes, 1 ) )
+					)
+				);
+			}
+			$this->status->log(
+				$job_id,
+				'warning',
+				sprintf(
+					/* translators: 1: free disk space, 2: estimated space required */
+					__( 'Disk-space preflight failed (%1$s free, ~%2$s required) but was bypassed via the backupridge_disk_preflight_bypass filter.', 'backupridge' ),
+					size_format( $free_bytes, 1 ),
+					size_format( $required_bytes, 1 )
+				)
+			);
+			return;
+		}
+
+		if ( $free_bytes < (int) ( $required_bytes * self::DISK_PREFLIGHT_WARN_MULTIPLIER ) ) {
+			$message = sprintf(
+				/* translators: 1: free disk space, 2: estimated space required */
+				__( 'Low disk space before starting this backup: %1$s free, approximately %2$s required. The backup may fail partway through if the estimate is off.', 'backupridge' ),
+				size_format( $free_bytes, 1 ),
+				size_format( $required_bytes, 1 )
+			);
+			$this->status->log( $job_id, 'warning', $message );
+			// Reuse the existing health-advisory channel (admin notice + optional email,
+			// #1098) rather than building a second notification path for the same concern.
+			\do_action( 'backupridge_health_advisory_triggered', $job_id, $message );
+		}
 	}
 
 	/**
@@ -684,8 +840,23 @@ class BackupEngine {
 	 * @return array<string, float> Phase weights (sum = 100).
 	 */
 	private function get_effective_weights( array $job, array $phases ): array {
-		// Apply filter hook (allows override).
-		$base_weights = apply_filters( 'backupridge_phase_weights', self::DEFAULT_WEIGHTS );
+		$base_weights = self::DEFAULT_WEIGHTS;
+
+		// #1087: the default upload weight is calibrated for a single destination, but the
+		// upload phase moves the whole archive once per destination -- at 5 destinations it
+		// owned ~85% of a field run's wall clock while holding 12% of the bar. Scale by the
+		// configured destination count and let the normalisation below bring the total back
+		// to 100. remote_destinations is fixed at job creation, so every resumption slice
+		// computes the same weights -- overall progress stays monotonic (never adjust this
+		// mid-flight from runtime upload state).
+		$destination_count = \is_array( $job['remote_destinations'] ?? null ) ? \count( $job['remote_destinations'] ) : 0;
+		if ( $destination_count > 1 ) {
+			$base_weights['upload'] *= \min( $destination_count, self::UPLOAD_WEIGHT_DESTINATION_CAP );
+		}
+
+		// Apply filter hook (allows override; runs after destination scaling so it stays
+		// the final escape hatch for unusual setups).
+		$base_weights = apply_filters( 'backupridge_phase_weights', $base_weights, $job );
 
 		// Sum active phase weights.
 		$active_sum = 0;
@@ -888,8 +1059,13 @@ class BackupEngine {
 			// cleanup_pre_update_snapshots()'s re-query of list_jobs() never counted the job
 			// that had just triggered it. That left the bucket steady-stating at N+1 instead of
 			// converging to keep-last-N.
+			//
+			// RetentionPassRunner (not StorageManager::enforce_retention_for_job() directly)
+			// drives the retention pass so it survives the process being killed mid-flight
+			// (#1146): it checkpoints progress per destination and arms a WP-Cron watchdog that
+			// re-enters and drains whatever's left if this request never gets to release it.
 			try {
-				$this->log_retention_events_for_job( $job );
+				( new RetentionPassRunner( $this->storage_manager, $this->status ) )->start( $job );
 				$post_completion_scheduler = \BackupRidge\Core\Plugin::get_scheduler();
 				if ( null !== $post_completion_scheduler ) {
 					$post_completion_scheduler->cleanup_old_backups();
@@ -935,7 +1111,7 @@ class BackupEngine {
 			}
 			// Step 10: Failed.
 			$this->errors->log(
-				'critical',
+				$this->errors->categorize( $e->getMessage(), $e ),
 				sprintf(
 					'Backup failed: %s in %s:%d',
 					$e->getMessage(),
@@ -1092,6 +1268,14 @@ class BackupEngine {
 	 */
 	private function format_failure_message( \Throwable $e, string $current_phase = '' ): string {
 		$msg = $e->getMessage();
+		if ( $e instanceof DiskFullException ) {
+			return sprintf(
+				/* translators: 1: free space on the volume, 2: directory that ran out of space */
+				__( 'Backup stopped: the disk is full. %1$s free on %2$s. Free up space, exclude large components (e.g. uploads), or raise your host\'s disk quota, then try again.', 'backupridge' ),
+				null === $e->get_free_bytes() ? __( 'Unknown', 'backupridge' ) : size_format( $e->get_free_bytes(), 1 ),
+				$e->get_volume_path()
+			);
+		}
 		if ( $e instanceof \Error && ( strpos( $msg, 'memory' ) !== false || strpos( $msg, 'exhausted' ) !== false ) ) {
 			if ( 'upload' === $current_phase ) {
 				return \__( 'Backup ran out of memory during upload. Try reducing the maximum archive size (Settings > Archive) so each part fits within the PHP memory limit.', 'backupridge' );
@@ -1236,8 +1420,26 @@ class BackupEngine {
 		$abort_check = function () use ( $job ): bool {
 			return $this->lock->is_abort_requested( $job['id'] );
 		};
-		$paths       = $this->file_backup->backup( $job, $abort_check );
-		if ( ! empty( $paths ) ) {
+
+		if ( ! empty( $job['rolling_upload_active'] ) ) {
+			$coordinator = new RollingUploadCoordinator( $this->task_manager, $this->storage_manager, $this->status, $this->lock, $this->resumption );
+			// Finish anything a previous slice closed but did not manage to fully upload
+			// and release before it was reset (#1095 constraint 4) -- e.g. a mid-upload
+			// resumption yield, or a host kill during the upload -- before any new part is
+			// even opened, so an interrupted upload is never left behind an ever-growing
+			// pile of newly-written ones.
+			$coordinator->resume_pending_uploads( $job['id'] );
+			$coordinator->register_for_job( $job['id'] );
+		}
+
+		$paths = $this->file_backup->backup( $job, $abort_check );
+		// Rolling mode already persisted job['archives'] incrementally as the complete,
+		// historical list of every part ever created (RollingUploadCoordinator keeps
+		// uploaded-and-deleted parts in that list deliberately, for checksums/manifest/
+		// reporting) -- get_all_part_paths() here only reflects parts still on disk, which
+		// for a rolling job is the last still-open one at most. Overwriting with that would
+		// throw away every part rolling mode already released.
+		if ( ! empty( $paths ) && empty( $job['rolling_upload_active'] ) ) {
 			$this->task_manager->update_job( $job['id'], [ 'archives' => $paths ] );
 		}
 	}
@@ -1258,6 +1460,18 @@ class BackupEngine {
 		// Reload job so we have the archives paths set by phase_files (in-memory $job may be stale).
 		$job      = $this->task_manager->get_job( $job['id'] ) ?? $job;
 		$archives = $job['archives'] ?? [];
+
+		// Rolling mode (#1095) already uploaded and deleted every part as it was written --
+		// there is nothing left locally to move to backups/, and archive_total_bytes is set
+		// from rolling_total_bytes (accumulated as each part was released) instead.
+		if ( ! empty( $job['rolling_upload_active'] ) ) {
+			$this->task_manager->update_job(
+				$job['id'],
+				[ 'archive_total_bytes' => (int) ( $job['rolling_total_bytes'] ?? 0 ) ]
+			);
+			$this->status->log( $job['id'], 'info', 'Archive phase: skipped -- rolling upload mode already uploaded and released every part.' );
+			return;
+		}
 
 		// Archive creation is handled by FileBackup in the files phase.
 		// This phase moves (or copies) archives from tmp to backups/ with verify-and-retry, then updates job.
@@ -1440,6 +1654,26 @@ class BackupEngine {
 			}
 		}
 
+		// Every attempt failed. The caller's default response is to schedule a resumption
+		// and retry the whole phase later -- correct for a transient failure, but a disk
+		// that is genuinely full will not un-fill itself between resumption slices, and
+		// retrying it burns through resume_max_attempts while the host sits pinned at 100%
+		// disk (#1096). Classify against the destination volume and fail the job outright
+		// instead of returning null (which the caller reads as "retry via resumption").
+		$check = DiskSpaceReserve::is_near_full( \dirname( $dest_path ) );
+		if ( $check['near_full'] ) {
+			$dest_dir = \dirname( $dest_path );
+			$message  = sprintf(
+				/* translators: 1: archive part number, 2: directory being written to, 3: free space remaining on that volume */
+				__( 'Archive part %1$d transfer failed: the disk holding %2$s is full (%3$s free).', 'backupridge' ),
+				$part_num,
+				$dest_dir,
+				null === $check['free_bytes'] ? __( 'unknown', 'backupridge' ) : size_format( $check['free_bytes'], 1 )
+			);
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+			throw new DiskFullException( $message, $dest_dir, $check['free_bytes'] );
+		}
+
 		return null;
 	}
 
@@ -1504,80 +1738,6 @@ class BackupEngine {
 	}
 
 	/**
-	 * Run {@see StorageManager::enforce_retention_for_job()}, writing every
-	 * `backupridge_retention_error` / `_orphan_files` / `_baseline_protected` event raised
-	 * during the pass to this job's own log unconditionally (#424). Previously these events
-	 * only reached {@see \backupridge_debug_log()}, gated behind BACKUPRIDGE_DEBUG, so an
-	 * admin who never enabled that constant had no record of them anywhere an admin would
-	 * actually look (the job's View Log). A retention pass that fails on every run, or that
-	 * finds orphaned remote archives, or that protects a baseline from deletion, is now
-	 * always visible there.
-	 *
-	 * Listeners are added immediately before the call and removed immediately after so they
-	 * never fire for a retention pass belonging to a different job — in particular,
-	 * {@see StorageManager::enforce_retention_for_configured_providers()}'s daily-cron sweep
-	 * runs independent of any job and has no job log to write to; it relies on the
-	 * {@see \BackupRidge\Storage\RetentionErrorNotifier} admin notice instead.
-	 *
-	 * @since 1.35.2
-	 *
-	 * @param array<string, mixed> $job Completed job data.
-	 * @return void
-	 */
-	private function log_retention_events_for_job( array $job ): void {
-		$job_id = (string) ( $job['id'] ?? '' );
-
-		$log_error              = function ( string $message, ?AbstractProvider $provider = null ) use ( $job_id ): void {
-			$label = null !== $provider ? $provider->get_display_name() : '';
-			$this->status->log(
-				$job_id,
-				'warning',
-				'' !== $label ? \sprintf( 'Retention (%s): %s', $label, $message ) : \sprintf( 'Retention: %s', $message )
-			);
-		};
-		$log_orphans            = function ( array $orphan_groups, AbstractProvider $provider ) use ( $job_id ): void {
-			$scoped = StorageManager::scope_orphan_groups_for_log( $orphan_groups );
-			$detail = $scoped['keys'];
-			if ( $scoped['ignored_count'] > 0 ) {
-				$detail[] = \sprintf( '%d unrelated entries ignored', $scoped['ignored_count'] );
-			}
-			$this->status->log(
-				$job_id,
-				'info',
-				\sprintf(
-					'Retention (%s): %d orphan archive group(s) not counted or deleted (review under Remote Storage): %s',
-					$provider->get_display_name(),
-					\count( $scoped['keys'] ),
-					\implode( ', ', $detail )
-				)
-			);
-		};
-		$log_baseline_protected = function ( array $group, AbstractProvider $provider ) use ( $job_id ): void {
-			$this->status->log(
-				$job_id,
-				'info',
-				\sprintf(
-					'Retention (%s): kept protected baseline %s -- a differential backup still depends on it',
-					$provider->get_display_name(),
-					(string) ( $group['key'] ?? '' )
-				)
-			);
-		};
-
-		\add_action( 'backupridge_retention_error', $log_error, 10, 2 );
-		\add_action( 'backupridge_retention_orphan_files', $log_orphans, 10, 2 );
-		\add_action( 'backupridge_retention_baseline_protected', $log_baseline_protected, 10, 2 );
-
-		try {
-			$this->storage_manager->enforce_retention_for_job( $job );
-		} finally {
-			\remove_action( 'backupridge_retention_error', $log_error, 10 );
-			\remove_action( 'backupridge_retention_orphan_files', $log_orphans, 10 );
-			\remove_action( 'backupridge_retention_baseline_protected', $log_baseline_protected, 10 );
-		}
-	}
-
-	/**
 	 * Execute upload phase
 	 *
 	 *
@@ -1592,6 +1752,15 @@ class BackupEngine {
 		if ( empty( $job['remote_destinations'] ) ) {
 			$this->status->log( $job['id'], 'info', 'Upload phase: No remote destinations configured, skipping upload' );
 			return; // Shouldn't reach here, but defensive.
+		}
+
+		// Rolling mode (#1095) already uploaded every part to every destination as it was
+		// written, via RollingUploadCoordinator -- job['remote_archives'] is already
+		// complete. Re-running the normal upload path here would try to upload archive
+		// paths that no longer exist locally.
+		if ( ! empty( $job['rolling_upload_active'] ) ) {
+			$this->status->log( $job['id'], 'info', 'Upload phase: skipped -- rolling upload mode already uploaded every part.' );
+			return;
 		}
 
 		// Phase boilerplate goes through log_if_changed (#539): the 2026-08-04 field run
@@ -1659,13 +1828,21 @@ class BackupEngine {
 			static function ( string $provider_id, string $archive_name, int $index, int $total, array $meta = [] ) use ( $status ): void {
 				$status->set_current_item(
 					sprintf(
-						/* translators: 1: part number, 2: total parts, 3: destination label */
-						__( 'Part %1$d/%2$d -> %3$s', 'backupridge' ),
+						/* translators: 1: part number, 2: total parts (phase-wide, across every destination), 3: destination label */
+						__( 'Part %1$d/%2$d (all destinations) -> %3$s', 'backupridge' ),
 						$index,
 						$total,
 						(string) ( $meta['provider_label'] ?? $provider_id )
 					)
 				);
+				// Per-destination breakdown (#1082): StorageManager recomputes the whole map
+				// fresh on every archive_started/completed call, so any single event -- for
+				// whichever destination is currently active -- carries an up-to-date view of
+				// every destination, including ones that finished or failed earlier this
+				// segment.
+				if ( isset( $meta['destinations'] ) && is_array( $meta['destinations'] ) ) {
+					$status->update_upload_destinations( $meta['destinations'] );
+				}
 			},
 			10,
 			5
@@ -1682,16 +1859,19 @@ class BackupEngine {
 					$job_id,
 					'info',
 					sprintf(
-						/* translators: 1: part number, 2: total parts, 3: archive part name, 4: destination id, 5: size, 6: duration */
-						__( 'Upload: part %1$d/%2$d %3$s -> %4$s (%5$s, %6$s)', 'backupridge' ),
+						/* translators: 1: destination label, 2: part number (scoped to this destination), 3: total parts for this destination, 4: archive part name, 5: size, 6: duration */
+						__( 'Upload: %1$s part %2$d/%3$d %4$s (%5$s, %6$s)', 'backupridge' ),
+						(string) ( $meta['provider_label'] ?? $provider_id ),
 						$index,
 						$total,
 						$archive_name,
-						$provider_id,
 						size_format( (int) ( $meta['bytes'] ?? 0 ), 2 ),
 						DurationFormatter::format_seconds( (int) ( $meta['seconds'] ?? 0 ) )
 					)
 				);
+				if ( isset( $meta['destinations'] ) && is_array( $meta['destinations'] ) ) {
+					$status->update_upload_destinations( $meta['destinations'] );
+				}
 			},
 			10,
 			5
@@ -1703,9 +1883,9 @@ class BackupEngine {
 					$job_id,
 					'info',
 					sprintf(
-						/* translators: 1: destination id, 2: parts uploaded, 3: total parts, 4: total size, 5: duration */
+						/* translators: 1: destination label, 2: parts uploaded, 3: total parts, 4: total size, 5: duration */
 						__( 'Upload: %1$s completed -- %2$d/%3$d parts, %4$s in %5$s', 'backupridge' ),
-						$provider_id,
+						(string) ( $meta['provider_label'] ?? $provider_id ),
 						$uploaded,
 						$total,
 						size_format( $bytes, 2 ),
@@ -1726,18 +1906,33 @@ class BackupEngine {
 					$job_id,
 					'warning',
 					sprintf(
-						/* translators: 1: part number, 2: total parts, 3: archive part name, 4: destination id, 5: error message */
-						__( 'Upload: part %1$d/%2$d %3$s -> %4$s failed, continuing with remaining parts -- %5$s', 'backupridge' ),
+						/* translators: 1: destination label, 2: part number (scoped to this destination), 3: total parts for this destination, 4: archive part name, 5: error message */
+						__( 'Upload: %1$s part %2$d/%3$d %4$s failed, continuing with remaining parts -- %5$s', 'backupridge' ),
+						(string) ( $meta['provider_label'] ?? $provider_id ),
 						$index,
 						$total,
 						$archive_name,
-						$provider_id,
 						(string) ( $meta['message'] ?? '' )
 					)
 				);
 			},
 			10,
 			5
+		);
+
+		// A destination that gave up terminally should read as failed in the per-destination
+		// breakdown right away (#1082/#1083 point 3), not wait for the next part event on some
+		// other destination to refresh the map -- and not wait until the job completes, which
+		// is when complete_with_warnings (#597) surfaced it before.
+		\add_action(
+			'backupridge_upload_provider_failed',
+			static function ( string $provider_id, ?\Throwable $exception, array $failed_job = [], array $destinations = [] ) use ( $status ): void {
+				if ( ! empty( $destinations ) ) {
+					$status->update_upload_destinations( $destinations );
+				}
+			},
+			10,
+			4
 		);
 
 		// A destination that failed but still has rounds left is announced as a scheduled retry,

@@ -46,10 +46,11 @@ abstract class AbstractProvider {
 	/**
 	 * Get the detail behind the most recent multipart-upload failure.
 	 *
-	 * Empty string when the provider does not capture this (most providers' completion step
-	 * has no HTTP response to report -- see {@see \BackupRidge\Storage\Providers\GDriveProvider}
-	 * and {@see \BackupRidge\Storage\Providers\OneDriveProvider}) or when the last attempt
-	 * succeeded.
+	 * Empty string when the last attempt succeeded or none has been made yet. Every provider
+	 * (S3, Dropbox, B2, GDrive, OneDrive) captures this on failure as of #1040; for GDrive and
+	 * OneDrive the real completion/finalize call is the last {@see \BackupRidge\Contracts\MultipartUploadInterface::upload_part()}
+	 * PUT rather than {@see \BackupRidge\Contracts\MultipartUploadInterface::complete_multipart_upload()}
+	 * itself, so it is set there instead.
 	 *
 	 * @since 1.34.0
 	 *
@@ -57,6 +58,33 @@ abstract class AbstractProvider {
 	 */
 	public function get_last_multipart_error(): string {
 		return $this->last_multipart_error;
+	}
+
+	/**
+	 * Detail behind the most recent delete_file() failure, for diagnostics.
+	 *
+	 * `delete_file()` returns bool per this class's abstract contract, which loses the HTTP
+	 * status/body or WP_Error that explains *why* a deletion failed -- the same gap #1040
+	 * closed for multipart uploads via {@see self::$last_multipart_error}, on the deletion
+	 * path this time (#1150).
+	 *
+	 * @since 1.40.0
+	 * @var string
+	 */
+	protected string $last_delete_error = '';
+
+	/**
+	 * Get the detail behind the most recent delete_file() failure.
+	 *
+	 * Empty string when the last delete_file() call succeeded, none has been made yet, or
+	 * the provider does not capture this detail.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return string Error detail, or '' if none captured.
+	 */
+	public function get_last_delete_error(): string {
+		return $this->last_delete_error;
 	}
 
 	/**
@@ -110,10 +138,16 @@ abstract class AbstractProvider {
 	/**
 	 * Delete a file from the remote storage.
 	 *
+	 * A part already absent on the remote (a 404 on delete, or an equivalent "not found" on a
+	 * provider that has to resolve a name to an ID first) should count as success, not failure
+	 * -- {@see \BackupRidge\Storage\StorageManager::enforce_retention()} aborts the rest of a
+	 * split backup's group the first time a part fails to delete, so treating "already gone" as
+	 * a failure turns one interrupted pass into a permanent wedge on every later pass (#1150).
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string $remote_path Remote file path.
-	 * @return bool True on success.
+	 * @return bool True on success, including when the file was already gone.
 	 */
 	abstract public function delete_file( string $remote_path ): bool;
 
@@ -135,6 +169,34 @@ abstract class AbstractProvider {
 	 * @throws \RuntimeException If the listing request fails.
 	 */
 	abstract public function list_files( string $path = '' ): array;
+
+	/**
+	 * List files at this provider's legacy pre-scoped-folder location, if the provider has one.
+	 *
+	 * Most providers have always resolved uploads/listing from `remote_path` directly and have no
+	 * such thing. GDrive/OneDrive are the exception: before #990 they hardcoded uploads to the
+	 * account root regardless of `remote_path`, so a site that configured a named folder only
+	 * after #990 shipped can have archives stranded at the root that {@see list_files()}'s
+	 * scoped listing will never see again (#1032). Overridden by
+	 * {@see \BackupRidge\Storage\Providers\GDriveProvider} and
+	 * {@see \BackupRidge\Storage\Providers\OneDriveProvider}; every other provider keeps this
+	 * no-op default.
+	 *
+	 * Deliberately separate from {@see list_files()} rather than folded into it: this is a slow,
+	 * whole-account listing callers must opt into explicitly (StorageManager's orphan-review path
+	 * only, never the automatic per-job/per-cron retention pass), not something that should run on
+	 * every retention check.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @return array<int, array<string, mixed>> Array of file info arrays; empty if the provider
+	 *                                           has no separate legacy location, or none is found.
+	 *
+	 * @throws \RuntimeException If the listing request fails.
+	 */
+	public function list_legacy_root_files(): array {
+		return [];
+	}
 
 	/**
 	 * Get storage quota information.
