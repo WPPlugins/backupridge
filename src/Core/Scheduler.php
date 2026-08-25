@@ -1541,6 +1541,12 @@ class Scheduler {
 	 * Pinned stems ({@see PinManager}) are protected here exactly as in
 	 * cleanup_old_backups() — a user can pin a pre-update snapshot to keep it past either cap.
 	 *
+	 * A pre-update snapshot can also be promoted to an incremental stream's baseline (see
+	 * so this must consult {@see TaskManager::get_protected_baseline_stems()} exactly as
+	 * cleanup_old_backups() / cleanup_schedule_retention() / StorageManager::enforce_retention()
+	 * do — otherwise a snapshot outside either cap is deleted out from under a surviving
+	 * differential that still depends on it, leaving that differential unrestorable (#1191).
+	 *
 	 * @since 1.34.0
 	 *
 	 * @return void
@@ -1565,7 +1571,11 @@ class Scheduler {
 			}
 		);
 
-		$protected_stems = array_fill_keys( PinManager::get_pinned_stems(), true );
+		$protected_stems = array_fill_keys( $this->task_manager->get_protected_baseline_stems(), true );
+
+		foreach ( PinManager::get_pinned_stems() as $pinned_stem ) {
+			$protected_stems[ $pinned_stem ] = true;
+		}
 
 		$keep_count   = \max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_count', 3 ) );
 		$max_age_days = \max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_max_age_days', 30 ) );

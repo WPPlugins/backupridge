@@ -196,13 +196,13 @@ class RestoreAjaxHandler extends AjaxHandler {
 		array $source_options,
 		?array $job_override
 	): void {
-		try {
-			$engine = $this->create_restore_engine();
-			$engine->run( $job_id, $components, $source_options, $job_override );
-		} catch ( \Throwable $e ) {
-			RestoreEngine::set_failed_restore_status( $job_id, $e->getMessage() );
-			unset( $e );
-		}
+		\BackupRidge\Restore\RestoreOrchestrator::run_safely(
+			$this->create_restore_engine(),
+			$job_id,
+			$components,
+			$source_options,
+			$job_override
+		);
 	}
 
 	/**

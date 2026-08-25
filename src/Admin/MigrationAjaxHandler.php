@@ -244,10 +244,81 @@ class MigrationAjaxHandler {
 	/**
 	 * Send an error JSON response and exit.
 	 *
-	 * @param string $message Error message.
-	 * @param int    $status  HTTP status code.
+	 * @param string               $message Error message.
+	 * @param int                  $status  HTTP status code.
+	 * @param array<string, mixed> $extra   Additional fields to merge into the error payload.
 	 */
-	private function send_error( string $message, int $status = 400 ): void {
-		\wp_send_json_error( [ 'message' => $message ], $status );
+	private function send_error( string $message, int $status = 400, array $extra = [] ): void {
+		\wp_send_json_error( array_merge( [ 'message' => $message ], $extra ), $status );
+	}
+
+	/**
+	 * Whether a plain-http push-migration destination still needs the user's explicit
+	 * confirmation before the migration key and full site archive are sent to it (#936).
+	 *
+	 * Only http destinations are gated — https already protects the transfer in transit — and
+	 * only non-local ones, since blocking (or nagging on) our own two-site drill stacks and
+	 * other local/dev targets would just train users to click through the warning.
+	 *
+	 * Checked server-side, not just in the wizard's JS, so a request built directly against the
+	 * AJAX endpoint cannot skip the warning.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $url       Destination URL.
+	 * @param bool   $confirmed Whether the caller already passed `http_confirmed=1`.
+	 * @return bool True when confirmation is still required.
+	 */
+	private function requires_http_confirmation( string $url, bool $confirmed ): bool {
+		if ( $confirmed ) {
+			return false;
+		}
+		$scheme = strtolower( (string) ( \wp_parse_url( $url, PHP_URL_SCHEME ) ?? '' ) );
+		if ( 'http' !== $scheme ) {
+			return false;
+		}
+		return ! $this->is_local_migration_destination( $url );
+	}
+
+	/**
+	 * Whether a destination host is "obviously local" (#936): localhost, a `.test`/`.local`
+	 * dev TLD, or a private/loopback/reserved IP address (RFC 1918, loopback, link-local, etc.
+	 * via PHP's own private+reserved filter ranges).
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $url Destination URL.
+	 * @return bool
+	 */
+	private function is_local_migration_destination( string $url ): bool {
+		$host = strtolower( (string) ( \wp_parse_url( $url, PHP_URL_HOST ) ?? '' ) );
+		if ( '' === $host ) {
+			return false;
+		}
+		if ( 'localhost' === $host || str_ends_with( $host, '.test' ) || str_ends_with( $host, '.local' ) ) {
+			return true;
+		}
+		if ( false !== \filter_var( $host, \FILTER_VALIDATE_IP ) ) {
+			return false === \filter_var(
+				$host,
+				\FILTER_VALIDATE_IP,
+				\FILTER_FLAG_NO_PRIV_RANGE | \FILTER_FLAG_NO_RES_RANGE
+			);
+		}
+		return false;
+	}
+
+	/**
+	 * Warning shown/returned when a push-migration destination needs http confirmation (#936).
+	 *
+	 * @since 1.41.0
+	 *
+	 * @return string
+	 */
+	private function http_confirmation_message(): string {
+		return \__(
+			'This destination uses plain HTTP: the migration key and your full site archive (including database passwords and other secrets) would travel unencrypted. Confirm to proceed anyway.',
+			'backupridge'
+		);
 	}
 }

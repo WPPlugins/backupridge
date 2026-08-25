@@ -348,10 +348,16 @@
     var isOAuth = oauthButtonLabels[type];
     var html = '';
     if (isOAuth) {
+      // On edit, default the radio to how this destination was actually connected (#971) --
+      // otherwise the modal always shows Quick Connect selected regardless of provenance,
+      // risking the user clobbering working credentials by switching modes unknowingly.
+      // existingConfig.is_quick_connect is absent on destinations saved before this field
+      // existed, which correctly falls back to the prior always-Quick-Connect default.
+      var defaultToOwn = !!(isEdit && existingConfig && existingConfig.is_quick_connect === false);
       html += '<div class="backupridge-form-group backupridge-storage-oauth-mode"><label class="backupridge-form-group__label">Connection method</label>' +
         '<div class="backupridge-form-group__radio-group">' +
-        '<label class="backupridge-radio"><input type="radio" name="backupridge_oauth_mode" value="quick" checked> Quick connect (sign in with your account)</label>' +
-        '<label class="backupridge-radio"><input type="radio" name="backupridge_oauth_mode" value="own"> Use your own app (Client ID and secret)</label>' +
+        '<label class="backupridge-radio"><input type="radio" name="backupridge_oauth_mode" value="quick"' + (defaultToOwn ? '' : ' checked') + '> Quick connect (sign in with your account)</label>' +
+        '<label class="backupridge-radio"><input type="radio" name="backupridge_oauth_mode" value="own"' + (defaultToOwn ? ' checked' : '') + '> Use your own app (Client ID and secret)</label>' +
         '</div></div>' +
         '<div class="backupridge-storage-oauth-own-fields" style="display:none;">';
     }
@@ -582,10 +588,23 @@
     }, 100);
   }
 
+  // Providers with a real OAuth revoke endpoint (#972) -- kept in sync with
+  // RevocableProviderInterface implementers that actually revoke (OneDrive
+  // implements the interface too but always reports unsupported, so it's
+  // left out here rather than offering a checkbox that can't do anything).
+  var REVOCABLE_PROVIDER_TYPES = ['gdrive', 'dropbox'];
+
   function handleDeleteClick(e) {
     var id = e.currentTarget.getAttribute('data-provider-id');
     if (!id) return;
     state.pendingDeleteId = id;
+    var providers = (window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers) || {};
+    var p = providers[id];
+    var revokeWrap = document.getElementById('backupridge-delete-storage-modal-revoke-wrap');
+    var revokeCheckbox = document.getElementById('backupridge-delete-storage-modal-revoke');
+    var showRevoke = !!(p && REVOCABLE_PROVIDER_TYPES.indexOf(p.type) !== -1);
+    if (revokeWrap) revokeWrap.style.display = showRevoke ? '' : 'none';
+    if (revokeCheckbox) revokeCheckbox.checked = showRevoke;
     if (backupridgeAdmin.Modal && backupridgeAdmin.Modal.open) {
       backupridgeAdmin.Modal.open('backupridge-delete-storage-modal');
     }
@@ -594,11 +613,13 @@
   function performDeleteAndCloseModal() {
     var id = state.pendingDeleteId;
     state.pendingDeleteId = null;
+    var revokeCheckbox = document.getElementById('backupridge-delete-storage-modal-revoke');
+    var revoke = (revokeCheckbox && revokeCheckbox.checked) ? '1' : '0';
     if (backupridgeAdmin.Modal && backupridgeAdmin.Modal.close) {
       backupridgeAdmin.Modal.close('backupridge-delete-storage-modal');
     }
     if (!id) return;
-    backupridgeAdmin.Core.ajax('backupridge_delete_storage', { provider_id: id }, function(res) {
+    backupridgeAdmin.Core.ajax('backupridge_delete_storage', { provider_id: id, revoke: revoke }, function(res) {
       if (res.success) {
         if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('success', res.data && res.data.message ? res.data.message : t('storage_provider_removed', 'Provider removed.'));
         if (window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers) {

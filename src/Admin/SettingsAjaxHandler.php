@@ -127,7 +127,12 @@ class SettingsAjaxHandler extends AjaxHandler {
 			}
 		}
 
+		$dropin_warning = $this->maybe_sync_dropin( $previous_settings, $result['sanitized'] );
+
 		$extras = $this->save_schedule_and_get_response_extras( $result['sanitized'], $previous_settings );
+		if ( null !== $dropin_warning ) {
+			$extras['dropin_warning'] = $dropin_warning;
+		}
 
 		$this->send_success(
 			\array_merge(
@@ -138,6 +143,40 @@ class SettingsAjaxHandler extends AjaxHandler {
 				$extras
 			)
 		);
+	}
+
+	/**
+	 * Install or remove the fatal-error-handler.php drop-in (#1012) when
+	 * self_healing_dropin_enabled changed in this save. A no-op when it didn't change,
+	 * so every unrelated settings save doesn't touch the filesystem.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param array<string, mixed> $previous_settings Settings before this save.
+	 * @param array<string, mixed> $sanitized         Settings just persisted.
+	 * @return string|null A user-facing warning if the requested state could not be reached, else null.
+	 */
+	private function maybe_sync_dropin( array $previous_settings, array $sanitized ): ?string {
+		$was_enabled = ! empty( $previous_settings['self_healing_dropin_enabled'] );
+		$now_enabled = ! empty( $sanitized['self_healing_dropin_enabled'] );
+		if ( $was_enabled === $now_enabled ) {
+			return null;
+		}
+
+		if ( $now_enabled ) {
+			$plugin_basename = \basename( \rtrim( \BACKUPRIDGE_PLUGIN_DIR, '/' ) );
+			if ( \BackupRidge\Core\DropInFatalHandler::install( $plugin_basename ) ) {
+				return null;
+			}
+			return \BackupRidge\Core\DropInFatalHandler::is_foreign_dropin_present()
+				? \__( 'A different fatal-error-handler.php already exists in wp-content -- BackupRidge left it in place and did not enable this option.', 'backupridge' )
+				: \__( 'BackupRidge could not write wp-content/fatal-error-handler.php (directory not writable).', 'backupridge' );
+		}
+
+		if ( \BackupRidge\Core\DropInFatalHandler::remove() ) {
+			return null;
+		}
+		return \__( 'BackupRidge could not remove wp-content/fatal-error-handler.php -- it may belong to another plugin.', 'backupridge' );
 	}
 
 	/**

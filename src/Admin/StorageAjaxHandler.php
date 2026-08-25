@@ -343,10 +343,30 @@ class StorageAjaxHandler extends AjaxHandler {
 		$storage_manager = new StorageManager( $uploader, $security );
 		$storage_manager->abort_and_strip_provider_from_all_jobs( $provider_id, $provider_config );
 
+		// Optionally revoke BackupRidge's OAuth grant on the remote account (#972) before the
+		// config that carries its credentials is gone. Best-effort: local cleanup must never be
+		// blocked by a remote API hiccup, so a failed/unsupported revoke only downgrades the
+		// success message, never the outcome.
+		$revoke_requested = ! empty( $_POST['revoke'] ) && '0' !== \sanitize_text_field( \wp_unslash( $_POST['revoke'] ) );
+		$message          = \__( 'Storage provider deleted', 'backupridge' );
+		if ( $revoke_requested ) {
+			try {
+				$provider = $storage_manager->instantiate_provider( $provider_config );
+				if ( $provider instanceof \BackupRidge\Contracts\RevocableProviderInterface && $provider->revoke() ) {
+					$message = \__( 'Storage provider deleted and access revoked', 'backupridge' );
+				} else {
+					$message = \__( 'Storage provider deleted. Access could not be revoked automatically — remove it from your account settings if needed.', 'backupridge' );
+				}
+			} catch ( \Throwable $e ) {
+				\backupridge_debug_log( 'BUR-DEBUG handle_delete_storage revoke: unexpected ' . get_class( $e ) . ': ' . $e->getMessage() );
+				$message = \__( 'Storage provider deleted. Access could not be revoked automatically — remove it from your account settings if needed.', 'backupridge' );
+			}
+		}
+
 		unset( $settings['storage_providers'][ $provider_id ] );
 		$settings_manager->save( $settings );
 
-		$this->send_success( [ 'message' => \__( 'Storage provider deleted', 'backupridge' ) ] );
+		$this->send_success( [ 'message' => $message ] );
 	}
 
 	/**

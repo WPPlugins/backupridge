@@ -23,6 +23,11 @@
  * double-counting, because the part's local file is deleted only after every destination
  * confirms it, and a missing local file is the "already handled" signal on retry.
  *
+ * {@see \BackupRidge\Files\FileBackup::register_rolling_identity_verification()} listens
+ * on the same backupridge_archive_part_finished hook at a lower priority (5, vs. this
+ * class's 10), so it always verifies a part's contents by name before this class ever
+ * uploads or deletes it (#1131).
+ *
  * @package BackupRidge
  * @since   1.40.0
  */

@@ -1498,6 +1498,14 @@ class BackupListAjaxHandler extends AjaxHandler {
 				continue;
 			}
 
+			// Unguessable archive-filename component (#973), matching the random suffix
+			// plugin-generated backups already carry (see TaskManager::create_job()). Imported
+			// archives otherwise keep the uploader's original (site/date-derived) filename,
+			// which is guessable — the only defense on nginx, where the deny-all rules that
+			// protect this dir on Apache/IIS do nothing. One suffix per group so all parts of a
+			// split archive keep sharing a stem (derive_import_backup_stem() below).
+			$import_suffix = \bin2hex( \random_bytes( 8 ) );
+
 			$archive_paths = [];
 			foreach ( $group as $name ) {
 				if ( ! is_string( $name ) || '' === $name ) {
@@ -1512,7 +1520,8 @@ class BackupListAjaxHandler extends AjaxHandler {
 					continue;
 				}
 
-				$dest = rtrim( $backups_dir, '/\\' ) . '/' . $name;
+				$dest_name = $this->apply_import_filename_suffix( $name, $import_suffix );
+				$dest      = rtrim( $backups_dir, '/\\' ) . '/' . $dest_name;
 				if ( ! file_exists( $dest ) ) {
 					// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Moving local uploaded archives into backups directory.
 					@rename( $src, $dest );
@@ -2070,6 +2079,41 @@ class BackupListAjaxHandler extends AjaxHandler {
 		}
 		$stem = preg_replace( '/\.zip$/i', '', $filename );
 		return is_string( $stem ) ? $stem : '';
+	}
+
+	/**
+	 * Insert a random suffix into an uploaded archive's filename before moving it into the
+	 * backups directory (#973).
+	 *
+	 * Preserves the two grouping conventions {@see UploadFinalizer::normalize_backup_set_key()}
+	 * understands so the suffixed name still groups and stems correctly downstream (this class's
+	 * own {@see derive_import_backup_stem()} and {@see StorageManager::derive_retention_run_key()}
+	 * both key on the `{stem}_NNN.zip` / `{stem}.zip` shapes):
+	 *
+	 * - split parts `{stem}_NNN.zip`   -> `{stem}-{suffix}_NNN.zip`
+	 * - legacy split parts `{stem}.partN(_).zip` -> `{stem}-{suffix}.partN(_).zip`
+	 * - unsplit `{stem}.zip`           -> `{stem}-{suffix}.zip`
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $filename Original uploaded basename.
+	 * @param string $suffix   Random suffix shared by every file in the dataset's group.
+	 * @return string Suffixed basename.
+	 */
+	private function apply_import_filename_suffix( string $filename, string $suffix ): string {
+		if ( preg_match( '/^(?P<stem>.+)_(?P<idx>\d{3})\.(?P<ext>zip)$/i', $filename, $m ) ) {
+			return $m['stem'] . '-' . $suffix . '_' . $m['idx'] . '.' . $m['ext'];
+		}
+
+		if ( preg_match( '/^(?P<stem>.+)(?P<part>\.part\d+_?)\.(?P<ext>zip)$/i', $filename, $m ) ) {
+			return $m['stem'] . '-' . $suffix . $m['part'] . '.' . $m['ext'];
+		}
+
+		if ( preg_match( '/^(?P<stem>.+)\.(?P<ext>zip)$/i', $filename, $m ) ) {
+			return $m['stem'] . '-' . $suffix . '.' . $m['ext'];
+		}
+
+		return $filename . '-' . $suffix;
 	}
 
 	/**

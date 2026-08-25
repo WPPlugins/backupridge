@@ -399,29 +399,12 @@ class AjaxHandler {
 	 * @return RestoreEngine
 	 */
 	protected function create_restore_engine(): RestoreEngine {
-		$backupridge_dir = \wp_upload_dir()['basedir'] . '/backupridge';
-		$clock           = new SystemClock();
-		$timeout         = new TimeoutManager( $clock );
-		$resumption      = new ResumptionManager( $clock, $timeout, $this->lock_manager, false );
-		$status_manager  = new \BackupRidge\Progress\StatusManager( $this->log_manager );
-		$table_prefix    = isset( $GLOBALS['wpdb'] ) ? $GLOBALS['wpdb']->prefix : 'wp_';
-		$db_creds        = [
-			'host'     => \defined( 'DB_HOST' ) ? \DB_HOST : 'localhost',
-			'user'     => \defined( 'DB_USER' ) ? \DB_USER : '',
-			'password' => \defined( 'DB_PASSWORD' ) ? \DB_PASSWORD : '',
-			'name'     => \defined( 'DB_NAME' ) ? \DB_NAME : '',
-		];
-		$mysqldump       = new MysqldumpHandler( $db_creds, null, null, null, null, [], $table_prefix );
-		$settings        = $this->settings_manager->get_all();
-		$db_chunk        = \max( 1, (int) ( $settings['db_chunk_size'] ?? 10000 ) );
-		$db_buffer       = \max( 1, (int) ( $settings['db_insert_buffer_kb'] ?? 50 ) );
-		$php_export      = new PhpExportHandler( $resumption, $db_chunk, $db_buffer, null, $table_prefix, null, null, [], [], $this->log_manager );
-		$db_backup       = new DatabaseBackup( $mysqldump, $php_export, $status_manager );
-
-		$chunked_uploader  = new \BackupRidge\Storage\ChunkedUploader( $resumption, $status_manager );
-		$storage_manager   = new \BackupRidge\Storage\StorageManager( $chunked_uploader, new \BackupRidge\Utils\Security() );
-		$remote_downloader = new RemoteArchiveDownloader( $storage_manager, $this->log_manager, $backupridge_dir );
-		return new RestoreEngine( $this->task_manager, $db_backup, $this->log_manager, $this->lock_manager, $backupridge_dir, $remote_downloader );
+		return \BackupRidge\Restore\RestoreOrchestrator::build_restore_engine(
+			$this->task_manager,
+			$this->lock_manager,
+			$this->log_manager,
+			$this->settings_manager
+		);
 	}
 
 	/**

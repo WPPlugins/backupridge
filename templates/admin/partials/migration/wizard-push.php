@@ -77,9 +77,21 @@ if ( ! defined( 'ABSPATH' ) ) {
 				<p class="backupridge-form-group__help">
 					<?php esc_html_e( 'The URL of the site you want to migrate to. Must use HTTPS.', 'backupridge' ); ?>
 				</p>
-				<p class="backupridge-migration-push-wizard__https-warning backupridge-text-warning" hidden>
-					<?php esc_html_e( 'Warning: destination URL is HTTP, not HTTPS. Migration will be blocked by the destination site unless HTTPS enforcement is disabled.', 'backupridge' ); ?>
+				<p
+					class="backupridge-migration-push-wizard__https-warning backupridge-text-warning"
+					data-backupridge-push-http-warning
+					hidden
+				>
+					<?php esc_html_e( 'Warning: destination URL is HTTP, not HTTPS. The migration key and your full site archive — including database passwords and other secrets — would travel unencrypted. It may also be blocked by the destination site unless HTTPS enforcement is disabled there.', 'backupridge' ); ?>
 				</p>
+				<label
+					class="backupridge-migration-push-wizard__http-ack"
+					data-backupridge-push-http-ack-row
+					hidden
+				>
+					<input type="checkbox" data-backupridge-push-http-ack />
+					<?php esc_html_e( 'I understand the risk and want to proceed over plain HTTP anyway.', 'backupridge' ); ?>
+				</label>
 			</div>
 
 			<div class="backupridge-form-group">

@@ -851,6 +851,17 @@ class FileBackup {
 		// so the budget checks below stay cheap arithmetic (#478).
 		$close_seconds_per_mb = ArchiveOperationEstimator::get_close_seconds_per_mb();
 
+		// Incremental per-part identity verification for rolling-upload jobs (#1131): the
+		// count-only check below (verify_rolling_archive_entry_count()) already covers this
+		// job via RollingUploadCoordinator's own listener; this registers a second listener
+		// on the same backupridge_archive_part_finished hook, at a lower priority so it runs
+		// first, and reads each part's actual entry names while the part still exists on
+		// disk -- RollingUploadCoordinator's priority-10 listener uploads and deletes it
+		// right after. See register_rolling_identity_verification()'s docblock.
+		if ( null !== $handler && ! empty( $job['rolling_upload_active'] ) && ! empty( $component_index ) ) {
+			$this->register_rolling_identity_verification( $job, array_keys( $component_index ), $handler );
+		}
+
 		foreach ( $component_index as $component => $comp_summary ) {
 			$this->status->set_current_component( $component );
 			// Skips are cumulative across resumption segments, exactly like files_added_total:
@@ -963,8 +974,22 @@ class FileBackup {
 				// Buffered here (not written to disk per file) and flushed once below, at
 				// the same per-batch cadence as $written -- one append per processed batch
 				// instead of one per file (#885).
+				//
+				// Rolling-upload jobs (#1131) write through immediately instead: a part can
+				// close mid-batch (the projected-size preflight and budget hand-offs inside
+				// process_batch()), and the per-part identity check registered above
+				// (verify_rolling_part_identity()) must see every entry physically in that
+				// part the moment its backupridge_archive_part_finished hook fires --
+				// which happens synchronously inside process_batch(), before this batch's
+				// single end-of-batch flush would otherwise run. The extra per-file write
+				// only applies to this opt-in, disk-constrained mode.
 				$batch_written_paths = [];
-				$on_entry_written    = static function ( string $rel_path ) use ( &$batch_written_paths ): void {
+				$is_rolling_job      = ! empty( $job['rolling_upload_active'] );
+				$on_entry_written    = function ( string $rel_path ) use ( &$batch_written_paths, $is_rolling_job, $job, $component ): void {
+					if ( $is_rolling_job ) {
+						$this->append_identity_manifest_entries( $job, $component, [ $rel_path ] );
+						return;
+					}
 					$batch_written_paths[] = $rel_path;
 				};
 				list( $processed, $stopped_early, $batch_unflushed, $aborted, $written, $skipped ) = $this->process_batch(
@@ -1486,9 +1511,12 @@ class FileBackup {
 
 			// The identity manifests fed into the embed step and verification above are
 			// no longer needed on disk once a successful run has used them, mirroring the
-			// scan manifest cleanup above (#885).
+			// scan manifest cleanup above (#885). The per-component watermark (#1131) is
+			// only ever written for a rolling-upload job, but deleting it unconditionally
+			// is a harmless no-op for every other job (the file never existed).
 			foreach ( array_keys( $component_index ) as $identity_component ) {
 				$this->delete_identity_manifest( $job, $identity_component );
+				$this->delete_identity_watermark( $job, $identity_component );
 			}
 
 			// Record the finalized archive so a redundant resumption (e.g. a watchdog-
@@ -1547,11 +1575,14 @@ class FileBackup {
 	 */
 	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, string $archive_path, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0, int $rearchive_allowance = 0, int $files_skipped = 0, array $job = [], array $components = [], array $identity_entry_names = [] ): void {
 		// Rolling upload mode (#1095): every part was already uploaded and deleted locally
-		// as it closed, so there is nothing left on disk to re-open, re-scan, or run the
-		// identity check (#885) against. The count-only half of this verification is still
-		// possible: RollingUploadCoordinator read each part's own entry count and
-		// accumulated it (job['rolling_verified_entries']) right before deleting that part,
-		// while it still existed locally.
+		// as it closed, so there is nothing left on disk here to re-open, re-scan, or run
+		// the whole-archive identity check (#885) against in one pass. The count-only half
+		// of this verification is still possible: RollingUploadCoordinator read each
+		// part's own entry count and accumulated it (job['rolling_verified_entries'])
+		// right before deleting that part, while it still existed locally. The identity
+		// half is covered too, just not from here: register_rolling_identity_verification()
+		// (registered earlier in backup(), before any part could close) already ran a
+		// per-part identity check against each part while it still existed (#1131).
 		if ( ! empty( $job['rolling_upload_active'] ) ) {
 			$this->verify_rolling_archive_entry_count( $job_id, $job, $files_added_total, $embedded_files, $db_entries_added, $rearchive_allowance, $identity_entry_names );
 			return;
@@ -1712,9 +1743,13 @@ class FileBackup {
 	}
 
 	/**
-	 * Count-only entry verification for a rolling-upload backup (#1095) -- the identity
-	 * check (#885) is a disclosed, known gap for this mode (see #1103's follow-up issue),
-	 * since it needs the parts still present locally to compare entry names against.
+	 * Count-only entry verification for a rolling-upload backup (#1095).
+	 *
+	 * This is the total-count half only -- the identity (by-name) half runs separately,
+	 * incrementally, per part, while each part still exists locally: see
+	 * register_rolling_identity_verification() / verify_rolling_part_identity() (#1131).
+	 * That used to be a disclosed gap for this mode (a duplicated file masking a missing
+	 * one could pass here undetected); it no longer is.
 	 *
 	 * Mirrors verify_archive_entry_count()'s deficit/surplus/exact-match comparison and
 	 * messaging, sourced from RollingUploadCoordinator's running total
@@ -1938,6 +1973,202 @@ class FileBackup {
 		}
 
 		$this->status->log( $job_id, LogManager::LEVEL_INFO, __( 'Archive verification: every tracked file was confirmed present in the archive by name.', 'backupridge' ) );
+	}
+
+	/**
+	 * Register the per-part identity-verification listener for one rolling-upload job (#1131).
+	 *
+	 * The verify_archive_entry_identity() method above compares the whole finished
+	 * archive against the whole identity manifest in one pass -- rolling mode (#1095)
+	 * has already uploaded and deleted each part by the time that pass would run, so
+	 * verify_rolling_archive_entry_count() can only re-run the count-only half. This
+	 * closes that gap by listening on the same backupridge_archive_part_finished hook
+	 * RollingUploadCoordinator itself listens on, at priority 5 (lower than its 10) so
+	 * this always runs first, while the part it names still exists locally --
+	 * RollingUploadCoordinator's own listener uploads and deletes it immediately after.
+	 * A mismatch throws from here, before that part is ever uploaded.
+	 *
+	 * Call once per backup() invocation (i.e. once per resumption slice), mirroring
+	 * RollingUploadCoordinator::register_for_job()'s own call cadence -- re-registering
+	 * on every slice is safe because each listener only reads state (the watermark
+	 * files) durable on disk, never anything held only in this request's memory.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<string, mixed>    $job        Job configuration array.
+	 * @param string[]                $components Every component this job processes (identity
+	 *                                             manifests are checked for all of them at every
+	 *                                             part boundary, regardless of which component(s)
+	 *                                             actually wrote entries into that specific part).
+	 * @param ArchiveHandlerInterface $handler    Archive handler, for list_entry_names().
+	 * @return void
+	 */
+	private function register_rolling_identity_verification( array $job, array $components, ArchiveHandlerInterface $handler ): void {
+		add_action(
+			'backupridge_archive_part_finished',
+			function ( string $part_path, int $part_number ) use ( $job, $components, $handler ): void {
+				$this->verify_rolling_part_identity( $job, $components, $handler, $part_path, $part_number );
+			},
+			5,
+			2
+		);
+	}
+
+	/**
+	 * Verify one just-finished rolling-upload archive part's identity against the slice
+	 * of each component's identity manifest written while that part was open (#1131).
+	 *
+	 * Mirrors verify_archive_entry_identity()'s multiset comparison and
+	 * missing-fails/surplus-warns semantics exactly, just scoped to one part's own
+	 * entries instead of the whole archive: a file duplicated within this part and a
+	 * different file missing from it can still net to a matching count, which is
+	 * exactly what this check (like #885's) exists to catch by name instead.
+	 *
+	 * The "expected for this part" slice comes from
+	 * read_identity_manifest_entries_since_watermark(), which returns only the
+	 * manifest lines appended since the previous part boundary and advances a
+	 * persisted byte-offset watermark -- so a component's manifest is read once per
+	 * part in O(that part's own entries), never re-read from the start on every part
+	 * boundary, preserving the O(one component's list at a time) memory discipline
+	 * #885's own manifest design already committed to (see that method's docblock).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<string, mixed>    $job         Job configuration array.
+	 * @param string[]                $components  Every component this job processes.
+	 * @param ArchiveHandlerInterface $handler     Archive handler, for list_entry_names().
+	 * @param string                  $part_path   The part that just finished.
+	 * @param int                     $part_number Part number (1-based), for logging.
+	 * @return void
+	 * @throws \RuntimeException When a file tracked as archived while this part was open
+	 *                          is not present in it by name.
+	 */
+	private function verify_rolling_part_identity( array $job, array $components, ArchiveHandlerInterface $handler, string $part_path, int $part_number ): void {
+		$job_id = (string) ( $job['id'] ?? '' );
+
+		$expected = [];
+		foreach ( $components as $component ) {
+			foreach ( $this->read_identity_manifest_entries_since_watermark( $job, $component ) as $name ) {
+				$expected[ $name ] = ( $expected[ $name ] ?? 0 ) + 1;
+			}
+		}
+		if ( empty( $expected ) ) {
+			// Nothing tracked for this part (e.g. a database-only part, or a part built
+			// entirely from components with no identity manifest of their own).
+			return;
+		}
+
+		if ( ! file_exists( $part_path ) ) {
+			// Already gone: a duplicate hook dispatch, or this part was already checked
+			// and released by an earlier attempt at this same close. Idempotent no-op,
+			// same reasoning as RollingUploadCoordinator::handle_part_finished()'s own
+			// file_exists() guard.
+			return;
+		}
+
+		$names = $handler->list_entry_names( $part_path );
+		if ( null === $names ) {
+			// Could not enumerate this part's entries on this host -- skip identity
+			// verification for this part rather than risk a false failure from an
+			// inconclusive read, the same bail-out verify_archive_entry_identity() uses.
+			$this->status->log(
+				$job_id,
+				LogManager::LEVEL_INFO,
+				sprintf(
+					/* translators: %d: archive part number */
+					__( 'Archive verification (rolling upload): identity check skipped for part %d -- entry names could not be enumerated on this host.', 'backupridge' ),
+					$part_number
+				)
+			);
+			return;
+		}
+
+		$actual = [];
+		foreach ( $names as $name ) {
+			$actual[ $name ] = ( $actual[ $name ] ?? 0 ) + 1;
+		}
+		// Metadata and database-chunk entries are never tracked in an identity manifest
+		// (see verify_archive_entry_identity()'s own exclusions), so they can only ever
+		// appear as "unexpected" surplus below -- strip them the same way so they don't
+		// inflate that warning on every rolling part.
+		foreach ( array_keys( $actual ) as $actual_name ) {
+			if ( str_starts_with( $actual_name, 'database/' )
+				|| 'backupridge-manifest.json' === $actual_name
+				|| str_starts_with( $actual_name, 'backupridge-entries/' )
+			) {
+				unset( $actual[ $actual_name ] );
+			}
+		}
+
+		$sample_cap     = 20;
+		$missing_total  = 0;
+		$missing_sample = [];
+		foreach ( $expected as $name => $count ) {
+			for ( $n = 0; $n < $count; $n++ ) {
+				if ( ( $actual[ $name ] ?? 0 ) > 0 ) {
+					--$actual[ $name ];
+					continue;
+				}
+				++$missing_total;
+				if ( count( $missing_sample ) < $sample_cap ) {
+					$missing_sample[] = $name;
+				}
+			}
+		}
+
+		if ( $missing_total > 0 ) {
+			$message = sprintf(
+				/* translators: 1: number of missing files, 2: archive part number, 3: sample of missing entry names */
+				__( 'Archive verification failed (rolling upload): %1$d file(s) tracked as archived in part %2$d are not present in it by name (examples: %3$s). The overall entry count can still balance when a different file was duplicated in its place -- this check compares names, not just totals, specifically to catch that. Every earlier part was already uploaded and released locally, so this cannot be re-checked or retried from local disk. Failing this backup instead of reporting a false success.', 'backupridge' ),
+				$missing_total,
+				$part_number,
+				implode( ', ', $missing_sample )
+			);
+			$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+			throw new \RuntimeException( $message );
+		}
+
+		// Whatever is left over, after every expected occurrence claimed one match, is
+		// either a genuine duplicate of an expected file (harmless -- last write wins on
+		// restore) or an entirely unrecognised name; both are reported by name here, not
+		// failed, matching the tolerant surplus handling in verify_archive_entry_identity().
+		$duplicate_total  = 0;
+		$duplicate_sample = [];
+		foreach ( $actual as $name => $count ) {
+			if ( $count <= 0 ) {
+				continue;
+			}
+			$duplicate_total += $count;
+			if ( count( $duplicate_sample ) < $sample_cap ) {
+				$duplicate_sample[] = $name;
+			}
+		}
+		if ( $duplicate_total > 0 ) {
+			$this->status->log(
+				$job_id,
+				LogManager::LEVEL_WARNING,
+				sprintf(
+					/* translators: 1: number of surplus entries, 2: archive part number, 3: sample of duplicated/unexpected entry names */
+					__( 'Archive verification (rolling upload): part %2$d has %1$d archive entry name(s) that appear more times than expected, or were not tracked as added (examples: %3$s). Every tracked file in this part was found by name; restore is not expected to be affected (duplicate ZIP entries extract to the same path).', 'backupridge' ),
+					$duplicate_total,
+					$part_number,
+					implode( ', ', $duplicate_sample )
+				)
+			);
+			return;
+		}
+
+		$this->status->log(
+			$job_id,
+			LogManager::LEVEL_INFO,
+			sprintf(
+				/* translators: 1: archive part number, 2: number of entries checked */
+				__( 'Archive verification (rolling upload): part %1$d -- every tracked file confirmed present by name (%2$d checked).', 'backupridge' ),
+				$part_number,
+				array_sum( $expected )
+			)
+		);
 	}
 
 	/**
@@ -3973,6 +4204,104 @@ class FileBackup {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
 			@\unlink( $path );
 		}
+	}
+
+	/**
+	 * Path to the byte-offset watermark tracking how much of a component's identity
+	 * manifest has already been consumed by a rolling-upload part boundary (#1131).
+	 *
+	 * Sibling to get_identity_manifest_path(), same one-file-per-component,
+	 * flat-temp-dir shape. Only ever written for rolling-upload jobs.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return string Watermark file path.
+	 */
+	private function get_identity_watermark_path( array $job, string $component ): string {
+		return $this->resolve_temp_dir( $job ) . '/identity_watermark_' . $component . '.dat';
+	}
+
+	/**
+	 * Delete a component's identity-manifest watermark file (#1131).
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return void
+	 */
+	private function delete_identity_watermark( array $job, string $component ): void {
+		$path = $this->get_identity_watermark_path( $job, $component );
+		if ( \file_exists( $path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
+			@\unlink( $path );
+		}
+	}
+
+	/**
+	 * Read the identity-manifest entries a component has accumulated since the last
+	 * time this was called for it, and advance the persisted watermark past them (#1131).
+	 *
+	 * Used only by the rolling-upload per-part identity check
+	 * (verify_rolling_part_identity()): each part boundary needs just the slice of a
+	 * component's manifest written while that part was open, not the whole thing.
+	 * Seeks straight to the last consumed byte offset and reads forward from there, so
+	 * the cost of each call is proportional to what is new since the last one, not to
+	 * the manifest's total size so far -- reading the whole (growing) file from the
+	 * start at every one of a job's many part boundaries would make total verification
+	 * cost scale with parts x manifest size instead of manifest size alone, exactly the
+	 * kind of memory/IO regression this feature's own docblock warns against.
+	 *
+	 * @since 1.40.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return string[] Archive-relative paths appended since the last call for this component.
+	 */
+	private function read_identity_manifest_entries_since_watermark( array $job, string $component ): array {
+		$path = $this->get_identity_manifest_path( $job, $component );
+		if ( ! \file_exists( $path ) || ! \is_readable( $path ) ) {
+			return [];
+		}
+
+		$watermark_path = $this->get_identity_watermark_path( $job, $component );
+		$offset         = 0;
+		if ( \file_exists( $watermark_path ) ) {
+			$raw = \file_get_contents( $watermark_path );
+			if ( false !== $raw ) {
+				$offset = (int) \trim( $raw );
+			}
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Internal temp file, sequential read from a saved offset.
+		$handle = \fopen( $path, 'rb' );
+		if ( false === $handle ) {
+			return [];
+		}
+		if ( $offset > 0 ) {
+			\fseek( $handle, $offset );
+		}
+		$entries = [];
+		while ( true ) {
+			$line = \fgets( $handle );
+			if ( false === $line ) {
+				break;
+			}
+			$line = \trim( $line, "\n\r" );
+			if ( '' !== $line ) {
+				$entries[] = $line;
+			}
+		}
+		$new_offset = \ftell( $handle );
+		\fclose( $handle );
+
+		if ( false !== $new_offset ) {
+			$this->write_file_with_retry( $watermark_path, (string) $new_offset );
+		}
+
+		return $entries;
 	}
 
 	/**

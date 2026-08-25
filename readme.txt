@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.40.0
+Stable tag: 1.41.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -289,6 +289,21 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.41.0 =
+**Self-healing updates: a broken plugin/theme update now rolls itself back automatically, plus OAuth connection-method tracking, revocable storage access, and closes a silent retention gap.**
+
+* Feature: If an interactive plugin or theme update breaks the site, BackupRidge now detects it and automatically rolls back the update. A background auto-update that causes a fatal error is caught the same way, deactivating the plugin and restoring the site.
+* Feature: Storage destinations now remember whether they were connected via Quick Connect or your own OAuth app, so editing a connection shows the right option instead of defaulting to Quick Connect.
+* Feature: Deleting a Google Drive or Dropbox destination now offers to revoke BackupRidge's access to that account.
+* Feature: Rolling uploads now double-check each part's actual files before deleting it locally, not just a file count.
+* Fix: A pre-update snapshot could be deleted by retention even while a later backup still depended on it, or paired with an incomplete backup as its baseline — both are now prevented.
+* Fix: A backup job that should have been cleaned up could get stuck around remote-storage hiccups instead of being pruned.
+* Fix: WordPress's own Site Health check no longer triggers a false "critical" warning and a junk backup job.
+* Fix: A differential backup uploaded to a destination that never received its full backup now logs a warning instead of leaving an unrestorable copy.
+* Fix: Restored/imported backup files now get an unguessable filename, matching newly-created backups.
+* Security: Migrating a site over plain (unencrypted) HTTP now requires explicit confirmation before your migration key and site data are sent.
+* Security: Encryption keys can now be set via wp-config.php constants instead of only living in the database.
+
 = 1.40.0 =
 **Uses far less disk space during backups, adds pre-flight disk-space checks, and closes several ways remote-storage retention cleanup could silently get stuck.**
 
@@ -308,23 +323,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: The overall progress bar no longer shows 100% until a backup has actually finished.
 * Fix: Log messages that reference a storage provider now show its proper name instead of an internal class name.
 
-= 1.38.1 =
-**Reliability fixes for scheduling, retention cleanup, and backup pacing.**
-
-* Fix: Saving any Settings tab no longer moves the next scheduled backup to run about a minute later.
-* Fix: Retention cleanup for Google Drive and other cloud storage destinations now works through a backlog instead of stalling once older backups build up.
-* Fix: The learned backup pacing ("kill window") now adjusts correctly when parallel uploads are enabled, instead of being reset by the plugin's own upload workers.
-
-= 1.38.0 =
-**Runtime archive-size caps are now disclosed in Settings, plus reliability fixes for backup-health advisories, failure notifications, and cloud storage.**
-
-* Feature: Settings now discloses when a runtime safety cap has narrowed "Maximum archive size" -- showing the effective size, evidence basis, and measured throughput -- with a new host-profile panel to review or reset the learned measurements.
-* Feature: Optimization suggestions (I/O-constrained baseline drift, throughput-derived archive sizing) now appear in a separate, non-emailed suggestion tier with a snooze/opt-out, instead of arriving as "Backup Health Warning" emails.
-* Fix: Dropbox connection-test failures now show the actual error detail instead of a generic "check your permissions" hint.
-* Fix: The backup-health decay warning no longer repeats itself for every parallel upload worker or every single backup run on a host that's chronically at its performance limits.
-* Fix: Backups killed by the host watchdog or a fatal PHP error (e.g. out of memory) now send the configured failure-notification email and clean up temp files, same as any other failure.
-* Fix: The learned "kill window" that paces backup slices can now recover upward after a sustained run of tolerated, higher-load backups, instead of staying pinned low by a single anomalous episode.
-* Fix: Admin JS/CSS assets are now versioned per license tier, fixing Pro storage-provider modals that could render empty after a Free-to-Pro upgrade due to a cached Free-tier asset.
-* Changed: (Premium) OneDrive OAuth now requests a narrower folder-only scope instead of account-wide access. Existing OneDrive connections need to disconnect and reconnect to re-consent.
-
-For the complete version history (including 1.37.0 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.38.1 and earlier), see the plugin's SVN changelog.

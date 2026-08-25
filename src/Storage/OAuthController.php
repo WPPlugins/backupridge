@@ -351,11 +351,15 @@ class OAuthController {
 		$redirect_uri = \backupridge_get_storage_oauth_redirect_uri( $provider_type );
 
 		// Store client_secret in transient for callback (keyed by state); callback will consume and delete.
+		// is_quick_connect is carried through so the callback can record how these credentials
+		// were sourced (#971) -- the storage editor needs this to pick the right edit-modal
+		// default instead of always assuming Quick Connect.
 		$pending = [
-			'client_id'     => $use_id,
-			'client_secret' => $use_secret,
-			'provider_id'   => $provider_id,
-			'provider_type' => $provider_type,
+			'client_id'        => $use_id,
+			'client_secret'    => $use_secret,
+			'provider_id'      => $provider_id,
+			'provider_type'    => $provider_type,
+			'is_quick_connect' => '' === $client_id && $is_quick_connect,
 		];
 		\set_transient( 'backupridge_oauth_pending_' . $state, $pending, self::STATE_TTL );
 
@@ -446,9 +450,10 @@ class OAuthController {
 
 		\delete_transient( $pending_key );
 
-		$client_id     = $pending['client_id'] ?? '';
-		$client_secret = $pending['client_secret'] ?? '';
-		$redirect_uri  = \backupridge_get_storage_oauth_redirect_uri( $provider_type );
+		$client_id        = $pending['client_id'] ?? '';
+		$client_secret    = $pending['client_secret'] ?? '';
+		$is_quick_connect = $pending['is_quick_connect'] ?? true;
+		$redirect_uri     = \backupridge_get_storage_oauth_redirect_uri( $provider_type );
 
 		$tokens = $this->exchange_code_for_tokens( $provider_type, $code, $client_id, $client_secret, $redirect_uri );
 		if ( ! is_array( $tokens ) || empty( $tokens['refresh_token'] ) ) {
@@ -456,10 +461,11 @@ class OAuthController {
 		}
 
 		$base_config = [
-			'client_id'     => $client_id,
-			'client_secret' => $client_secret,
-			'refresh_token' => $tokens['refresh_token'],
-			'remote_path'   => '/backups',
+			'client_id'        => $client_id,
+			'client_secret'    => $client_secret,
+			'refresh_token'    => $tokens['refresh_token'],
+			'remote_path'      => '/backups',
+			'is_quick_connect' => (bool) $is_quick_connect,
 		];
 		if ( 'gdrive' === $provider_type || 'onedrive' === $provider_type ) {
 			$base_config['folder_id'] = 'root';
@@ -539,11 +545,14 @@ class OAuthController {
 			return [ 'success' => false, 'message' => \__( 'Invalid response from auth server.', 'backupridge' ) ];
 		}
 
+		// The remote relay exchange is Quick Connect by definition -- there is no local
+		// pending client secret and no "own app" path through this method (#971).
 		$base_config = [
-			'client_id'     => $data['client_id'],
-			'client_secret' => $data['client_secret'],
-			'refresh_token' => $data['refresh_token'],
-			'remote_path'   => '/backups',
+			'client_id'        => $data['client_id'],
+			'client_secret'    => $data['client_secret'],
+			'refresh_token'    => $data['refresh_token'],
+			'remote_path'      => '/backups',
+			'is_quick_connect' => true,
 		];
 		if ( 'gdrive' === $provider_type || 'onedrive' === $provider_type ) {
 			$base_config['folder_id'] = 'root';

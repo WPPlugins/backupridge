@@ -1064,13 +1064,28 @@ class BackupEngine {
 			// drives the retention pass so it survives the process being killed mid-flight
 			// (#1146): it checkpoints progress per destination and arms a WP-Cron watchdog that
 			// re-enters and drains whatever's left if this request never gets to release it.
+			// That watchdog re-enters the pass itself, but nothing re-enters cleanup_old_backups()
+			// -- so on a kill-prone host that dies inside the (still slow, multi-destination)
+			// pass, the local job record survived every re-entry while local files were already
+			// gone (#1101's job-start prune), leaving a permanently fileless-but-listed row that
+			// also pins its baseline full via the retention system's own protection rule (#1192).
+			// Running cleanup_old_backups()/maybe_cleanup_pre_update_snapshots() first, before
+			// the pass starts, means local record cleanup no longer depends on the pass ever
+			// finishing. This is safe to reorder ahead of the remote pass even though the daily
+			// backupridge_cleanup cron deliberately stays remote-first (#423, Plugin::register
+			// -- that sweep is independent of any single job and needs every current job record
+			// to compute trusted stems for *other* jobs' archives): delete_job_with_files()
+			// already deletes a pruned job's own remote copies inline before removing its record
+			// (#409 item 4), so this job's own pass starting one job record short of what it
+			// would have seen pre-#1192 only means one already-cleaned-up stem is briefly untrusted
+			// for the remote listing, not that anything is deleted or orphaned.
 			try {
-				( new RetentionPassRunner( $this->storage_manager, $this->status ) )->start( $job );
 				$post_completion_scheduler = \BackupRidge\Core\Plugin::get_scheduler();
 				if ( null !== $post_completion_scheduler ) {
 					$post_completion_scheduler->cleanup_old_backups();
 					$post_completion_scheduler->maybe_cleanup_pre_update_snapshots( $job );
 				}
+				( new RetentionPassRunner( $this->storage_manager, $this->status ) )->start( $job );
 			} catch ( \Throwable $e ) {
 				\do_action( 'backupridge_retention_error', $e->getMessage() );
 			}

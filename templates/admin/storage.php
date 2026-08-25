@@ -120,6 +120,12 @@ defined( 'ABSPATH' ) || exit;
 				<p id="backupridge-delete-storage-modal-message">
 					<?php esc_html_e( 'Remove this storage provider?', 'backupridge' ); ?>
 				</p>
+				<p id="backupridge-delete-storage-modal-revoke-wrap" style="display:none;">
+					<label for="backupridge-delete-storage-modal-revoke">
+						<input type="checkbox" id="backupridge-delete-storage-modal-revoke" checked>
+						<?php esc_html_e( "Also revoke BackupRidge's access to this account", 'backupridge' ); ?>
+					</label>
+				</p>
 			</div>
 			<div class="backupridge-modal__footer">
 				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-delete-storage-modal-cancel">

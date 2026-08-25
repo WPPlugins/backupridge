@@ -37,6 +37,14 @@ defined( 'ABSPATH' ) || exit;
  * too. Both caps are independent and time-bounded, so this converges rather than
  * deadlocks -- see the integration test covering this exact interaction.
  *
+ * Only fires for items actually installed on the site ({@see self::plugin_is_installed()},
+ * {@see self::theme_is_installed()}): WP core's Site Health tool probes `auto_update_plugin`
+ * / `auto_update_theme` with a mock offer for a plugin/theme slugged `a-fake-plugin` /
+ * `a-fake-theme` that is never installed, purely to check whether the filter is wired up.
+ * Without this check, that probe looked like a real imminent update -- deferring it,
+ * enqueueing a real snapshot job (junk "Pre-update snapshot: a-fake-plugin" restore
+ * points), and forcing a false CRITICAL Site Health status on every install (#1189).
+ *
  * @since 1.34.0
  */
 class PreUpdateAutoUpdateGuard {
@@ -76,8 +84,15 @@ class PreUpdateAutoUpdateGuard {
 			return $update;
 		}
 		$basename = (string) $item->plugin;
-		$slug     = \strpos( $basename, '/' ) !== false ? \dirname( $basename ) : $basename;
-		$target   = [
+		if ( ! self::plugin_is_installed( $basename ) ) {
+			// Not a real offer for anything on this site -- e.g. WP core's Site Health
+			// probe (`a-fake-plugin/a-fake-plugin.php`, wp-admin/includes/class-wp-site-health.php).
+			// A pre-update snapshot for an uninstalled plugin is meaningless; pass the
+			// value through untouched so Site Health sees this filter as a no-op (#1189).
+			return $update;
+		}
+		$slug   = \strpos( $basename, '/' ) !== false ? \dirname( $basename ) : $basename;
+		$target = [
 			'type'       => 'plugin',
 			'slug'       => $slug,
 			'name'       => self::plugin_display_name( $basename, $slug ),
@@ -99,7 +114,14 @@ class PreUpdateAutoUpdateGuard {
 		if ( ! \is_object( $item ) || empty( $item->theme ) ) {
 			return $update;
 		}
-		$slug   = (string) $item->theme;
+		$slug = (string) $item->theme;
+		if ( ! self::theme_is_installed( $slug ) ) {
+			// Not a real offer for anything on this site -- e.g. WP core's Site Health
+			// probe (`a-fake-theme`, wp-admin/includes/class-wp-site-health.php). A
+			// pre-update snapshot for an uninstalled theme is meaningless; pass the
+			// value through untouched so Site Health sees this filter as a no-op (#1189).
+			return $update;
+		}
 		$target = [
 			'type'       => 'theme',
 			'slug'       => $slug,
@@ -212,6 +234,46 @@ class PreUpdateAutoUpdateGuard {
 		);
 
 		return false;
+	}
+
+	/**
+	 * Whether a plugin basename corresponds to an actually installed plugin. WP core's Site
+	 * Health probe (`detect_plugin_theme_auto_update_issues()`) fires the `auto_update_plugin`
+	 * filter with a mock offer for a plugin that is never installed, to check whether the
+	 * filter is wired up at all -- treating that probe as a real update (deferring it and
+	 * enqueueing a snapshot) creates junk restore points and a false-CRITICAL Site Health
+	 * status (#1189). When `get_plugins()` itself is unavailable (this filter can fire from a
+	 * context where wp-admin/includes/plugin.php was never loaded), assume installed rather
+	 * than silently disable protection.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $basename Plugin basename (e.g. "woocommerce/woocommerce.php").
+	 * @return bool
+	 */
+	private static function plugin_is_installed( string $basename ): bool {
+		if ( ! \function_exists( 'get_plugins' ) ) {
+			return true;
+		}
+		return isset( \get_plugins()[ $basename ] );
+	}
+
+	/**
+	 * Whether a theme slug corresponds to an actually installed theme. See
+	 * {@see self::plugin_is_installed()} -- same rationale, for the `auto_update_theme` filter's
+	 * Site Health probe (#1189).
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $slug Theme stylesheet slug.
+	 * @return bool
+	 */
+	private static function theme_is_installed( string $slug ): bool {
+		if ( ! \function_exists( 'wp_get_theme' ) ) {
+			return true;
+		}
+		$theme = \wp_get_theme( $slug );
+		return \is_object( $theme ) && \method_exists( $theme, 'exists' ) && $theme->exists();
 	}
 
 	/**

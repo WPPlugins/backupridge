@@ -225,6 +225,20 @@ class Plugin {
 		// it does not depend on create_scheduler() (below) having already run.
 		\BackupRidge\Core\PreUpdateAutoUpdateGuard::register_hooks();
 
+		// Self-healing after a broken interactive update (#1010, part of epic #1009):
+		// loopback-check the front end once WordPress's own upgrader finishes and, if the
+		// site did not come back healthy, roll the just-updated files back to the pre-update
+		// snapshot automatically. Registered unconditionally for the same reason as the
+		// guards above: `upgrader_process_complete` can fire from an admin-ajax request
+		// this early in init(), and the handler itself reads settings/wp_doing_cron() lazily.
+		\BackupRidge\Core\PostUpdateHealthChecker::register_hooks();
+
+		// Crash sentinel (#1011, part of epic #1009): attribute a fatal error on a later
+		// request to a recent background auto-update and auto-quarantine the broken
+		// plugin. Registered unconditionally for the same reason as the guards above --
+		// arms a shutdown handler only when its own correlation-window option says to.
+		\BackupRidge\Core\CrashSentinel::register_hooks();
+
 		// Captures the most recent retention-pass error for the admin notice (#424).
 		// Registered unconditionally for the same reason as the guards above: retention runs
 		// from WP-Cron, not just wp-admin requests.

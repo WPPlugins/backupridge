@@ -230,6 +230,17 @@ class SettingsManager {
 			'pre_update_snapshot_enabled'              => true,
 			'pre_update_snapshot_include_database'     => true,
 			'pre_update_snapshot_protect_themes_core'  => true,
+
+			// Self-healing after a broken update (#1009/#1010): master toggle default ON
+			// for the same reason as the snapshot above -- it's the payoff of taking the
+			// snapshot in the first place. Sub-toggles default ON too; the DB is never
+			// auto-restored regardless of these settings (loopback rollback is files-only).
+			'self_healing_enabled'          => true,
+			'self_healing_loopback_enabled' => true,
+			'self_healing_sentinel_enabled' => true,
+			// Advanced, opt-in (#1012): installs wp-content/fatal-error-handler.php. Default off --
+			// unlike the two toggles above, this writes a file outside the plugin's own directory.
+			'self_healing_dropin_enabled'   => false,
 		];
 	}
 
@@ -1178,6 +1189,10 @@ class SettingsManager {
 			'pre_update_snapshot_enabled',
 			'pre_update_snapshot_include_database',
 			'pre_update_snapshot_protect_themes_core',
+			'self_healing_enabled',
+			'self_healing_loopback_enabled',
+			'self_healing_sentinel_enabled',
+			'self_healing_dropin_enabled',
 			'rolling_upload_enabled',
 		];
 

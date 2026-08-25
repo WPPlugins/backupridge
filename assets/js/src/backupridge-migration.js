@@ -245,7 +245,50 @@
       components: components,
       staging_actions: actions,
       production_confirmation: $wizard.find('[data-backupridge-push-production-confirm]').val() || '',
+      http_confirmed: $wizard.find('[data-backupridge-push-http-ack]').is(':checked') ? '1' : '',
     };
+  }
+
+  // Parse a URL's scheme/host without a network request (an anchor element resolves it the
+  // same way the browser would, including relative/garbage input).
+  function parseDestinationUrl(url) {
+    var a = document.createElement('a');
+    a.href = url;
+    return {
+      scheme: (a.protocol || '').replace(':', '').toLowerCase(),
+      host: (a.hostname || '').toLowerCase(),
+    };
+  }
+
+  // Client-side mirror of MigrationAjaxHandler::is_local_migration_destination() (#936) --
+  // best-effort only, purely to skip friction for obviously-local dev/staging targets. The
+  // server re-checks independently and is the actual gate.
+  function isLocalMigrationHost(host) {
+    if (!host) return false;
+    if (host === 'localhost' || /\.(test|local)$/.test(host)) return true;
+    if (host === '::1' || /^127\./.test(host)) return true;
+    if (/^10\./.test(host)) return true;
+    if (/^192\.168\./.test(host)) return true;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) return true;
+    return false;
+  }
+
+  // Whether the push wizard's plain-http warning + confirmation checkbox should be shown for
+  // the destination URL currently typed into the Connect step (#936).
+  function destinationNeedsHttpConfirmation($wizard) {
+    var url = ($wizard.find('[data-backupridge-push-destination-url]').val() || '').trim();
+    if (!url) return false;
+    var parsed = parseDestinationUrl(url);
+    return parsed.scheme === 'http' && !isLocalMigrationHost(parsed.host);
+  }
+
+  function updateHttpWarning($wizard) {
+    var needsConfirmation = destinationNeedsHttpConfirmation($wizard);
+    var $ack = $wizard.find('[data-backupridge-push-http-ack]');
+    $wizard.find('[data-backupridge-push-http-warning]').attr('hidden', needsConfirmation ? null : '');
+    $wizard.find('[data-backupridge-push-http-ack-row]').attr('hidden', needsConfirmation ? null : '');
+    if (!needsConfirmation) $ack.prop('checked', false);
+    $wizard.find('[data-backupridge-push-connect]').prop('disabled', needsConfirmation && !$ack.is(':checked'));
   }
 
   function appendPushLog($wizard, lines) {
@@ -329,19 +372,36 @@
       showPushStep($wizard, target);
     });
 
+    // Show/hide the plain-http warning + confirmation checkbox as the destination URL changes.
+    $wizard.on('input', '[data-backupridge-push-destination-url]', function () {
+      updateHttpWarning($wizard);
+    });
+    $wizard.on('change', '[data-backupridge-push-http-ack]', function () {
+      updateHttpWarning($wizard);
+    });
+    updateHttpWarning($wizard);
+
     // Connect: probe handshake + preflight.
     $wizard.on('click', '[data-backupridge-push-connect]', function () {
-      var $btn = $(this).prop('disabled', true);
+      $(this).prop('disabled', true);
       var payload = collectPushPayload($wizard);
       ajax('backupridge_push_preflight', {
         destination_url: payload.destination_url,
         migration_key: payload.migration_key,
+        http_confirmed: payload.http_confirmed,
       }, function (res) {
-        $btn.prop('disabled', false);
+        updateHttpWarning($wizard);
         if (res && res.success) {
           renderPreflight($wizard, res.data.preflight);
           showPushStep($wizard, 'preflight');
           $wizard.find('[data-backupridge-push-continue="configure"]').prop('disabled', !!res.data.has_fail);
+        } else if (res && res.data && res.data.requires_http_confirmation) {
+          // Server disagreed with our local-host heuristic (or the field was blank when we
+          // last checked it) -- force the warning open so the checkbox is there to check.
+          $wizard.find('[data-backupridge-push-http-warning]').removeAttr('hidden');
+          $wizard.find('[data-backupridge-push-http-ack-row]').removeAttr('hidden');
+          $wizard.find('[data-backupridge-push-connect]').prop('disabled', true);
+          window.alert(res.data.message || 'Connection failed.');
         } else {
           var msg = (res && res.data && res.data.message) ? res.data.message : 'Connection failed.';
           $wizard.find('[data-backupridge-push-preflight-results]').html(
@@ -364,6 +424,11 @@
         } else {
           $btn.prop('disabled', false);
           var msg = (res && res.data && res.data.message) ? res.data.message : 'Could not start the migration.';
+          if (res && res.data && res.data.requires_http_confirmation) {
+            showPushStep($wizard, 'connect');
+            $wizard.find('[data-backupridge-push-http-warning]').removeAttr('hidden');
+            $wizard.find('[data-backupridge-push-http-ack-row]').removeAttr('hidden');
+          }
           window.alert(msg);
         }
       });
