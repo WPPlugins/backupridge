@@ -1408,7 +1408,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 		}
 		$handler = new \BackupRidge\Restore\ChunkedUploadHandler( $backupridge_dir );
 		if ( ! $handler->validate_extension( $filename ) ) {
-			$this->send_error( \__( 'Invalid file type. Only .zip archives are supported.', 'backupridge' ), 400 );
+			$this->send_error( \__( 'Invalid file type. Only .zip and .wpress archives are supported.', 'backupridge' ), 400 );
 			return;
 		}
 		$result_path = $handler->assemble_chunk( $filename, $chunk, $chunks, $chunk_path );
@@ -2066,7 +2066,9 @@ class BackupListAjaxHandler extends AjaxHandler {
 	/**
 	 * Guess dataset stem from a part filename.
 	 *
-	 * Matches the filename template `${stem}_${NNN}.zip` and returns `stem`.
+	 * Matches the filename template `${stem}_${NNN}.zip` and returns `stem`. Also strips
+	 * a bare `.wpress` extension (#1225): AIOWM exports never split into `_NNN` parts, so
+	 * only the single-file case applies there.
 	 *
 	 * @since 1.16.1
 	 *
@@ -2077,7 +2079,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 		if ( preg_match( '/^(?P<stem>.+)_\d{3}\.zip$/i', $filename, $m ) ) {
 			return (string) $m['stem'];
 		}
-		$stem = preg_replace( '/\.zip$/i', '', $filename );
+		$stem = preg_replace( '/\.(?:zip|wpress)$/i', '', $filename );
 		return is_string( $stem ) ? $stem : '';
 	}
 
@@ -2093,6 +2095,11 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 * - split parts `{stem}_NNN.zip`   -> `{stem}-{suffix}_NNN.zip`
 	 * - legacy split parts `{stem}.partN(_).zip` -> `{stem}-{suffix}.partN(_).zip`
 	 * - unsplit `{stem}.zip`           -> `{stem}-{suffix}.zip`
+	 * - unsplit `{stem}.wpress`        -> `{stem}-{suffix}.wpress` (#1225: AIOWM exports
+	 *   never split into `_NNN`/`.partN` parts, so only this last pattern applies to them,
+	 *   but the extension is matched in all three so a `.wpress` name never falls through
+	 *   to the bare `{filename}-{suffix}` case below, which would append the suffix after
+	 *   the extension and break the file's format detection.)
 	 *
 	 * @since 1.41.0
 	 *
@@ -2101,15 +2108,15 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 * @return string Suffixed basename.
 	 */
 	private function apply_import_filename_suffix( string $filename, string $suffix ): string {
-		if ( preg_match( '/^(?P<stem>.+)_(?P<idx>\d{3})\.(?P<ext>zip)$/i', $filename, $m ) ) {
+		if ( preg_match( '/^(?P<stem>.+)_(?P<idx>\d{3})\.(?P<ext>zip|wpress)$/i', $filename, $m ) ) {
 			return $m['stem'] . '-' . $suffix . '_' . $m['idx'] . '.' . $m['ext'];
 		}
 
-		if ( preg_match( '/^(?P<stem>.+)(?P<part>\.part\d+_?)\.(?P<ext>zip)$/i', $filename, $m ) ) {
+		if ( preg_match( '/^(?P<stem>.+)(?P<part>\.part\d+_?)\.(?P<ext>zip|wpress)$/i', $filename, $m ) ) {
 			return $m['stem'] . '-' . $suffix . $m['part'] . '.' . $m['ext'];
 		}
 
-		if ( preg_match( '/^(?P<stem>.+)\.(?P<ext>zip)$/i', $filename, $m ) ) {
+		if ( preg_match( '/^(?P<stem>.+)\.(?P<ext>zip|wpress)$/i', $filename, $m ) ) {
 			return $m['stem'] . '-' . $suffix . '.' . $m['ext'];
 		}
 

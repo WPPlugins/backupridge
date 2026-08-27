@@ -29,7 +29,7 @@ class ChunkedUploadHandler {
 	 *
 	 * @var array<int, string>
 	 */
-	private const ALLOWED_EXTENSIONS = [ 'zip' ];
+	private const ALLOWED_EXTENSIONS = [ 'zip', 'wpress' ];
 
 	/**
 	 * Base directory (e.g. wp-content/backupridge).
@@ -58,7 +58,10 @@ class ChunkedUploadHandler {
 	}
 
 	/**
-	 * Validate filename extension (zip only, #729).
+	 * Validate filename extension: zip (BackupRidge's own format, #729) or wpress
+	 * (All-in-One WP Migration export, read-only import, #1225's epic #1223). This is a
+	 * cheap pre-chunk filename gate only -- content validation happens once assembly
+	 * completes, via {@see UploadFinalizer::validate_file()}.
 	 *
 	 * @since 1.0.0
 	 *

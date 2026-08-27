@@ -703,6 +703,22 @@
       el = document.getElementById('backupridge-pre-update-snapshot-protect-themes-core');
       if (el) el.checked = !!s.pre_update_snapshot_protect_themes_core;
     }
+    if (s.self_healing_enabled !== undefined) {
+      el = document.getElementById('backupridge-self-healing-enabled');
+      if (el) el.checked = !!s.self_healing_enabled;
+    }
+    if (s.self_healing_loopback_enabled !== undefined) {
+      el = document.getElementById('backupridge-self-healing-loopback-enabled');
+      if (el) el.checked = !!s.self_healing_loopback_enabled;
+    }
+    if (s.self_healing_sentinel_enabled !== undefined) {
+      el = document.getElementById('backupridge-self-healing-sentinel-enabled');
+      if (el) el.checked = !!s.self_healing_sentinel_enabled;
+    }
+    if (s.self_healing_dropin_enabled !== undefined) {
+      el = document.getElementById('backupridge-self-healing-dropin-enabled');
+      if (el) el.checked = !!s.self_healing_dropin_enabled;
+    }
     if (s.email_on_success !== undefined) {
       el = document.getElementById('backupridge-email-on-success');
       if (el) el.checked = !!s.email_on_success;

@@ -1715,7 +1715,7 @@ class SettingsManager {
 			return [];
 		}
 
-		$valid_events = [ 'phase_transition', 'backup_success', 'backup_failure', 'all' ];
+		$valid_events = [ 'phase_transition', 'backup_success', 'backup_failure', 'site_rescued', 'all' ];
 		$security     = new \BackupRidge\Utils\Security();
 		$clean        = [];
 

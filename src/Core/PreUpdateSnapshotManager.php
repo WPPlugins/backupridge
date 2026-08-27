@@ -214,6 +214,15 @@ class PreUpdateSnapshotManager {
 	/**
 	 * Normalize/validate update targets: drop entries with an unrecognized or missing type.
 	 *
+	 * The interactive wp-admin trigger (#781) sends `name` scraped from DOM text that is
+	 * sometimes empty (row markup varies, theme overlays sometimes lack `data-slug`) -- an
+	 * empty *string* `name`, not a missing key, so it survives a plain `?? $slug` fallback
+	 * unchanged and produces a dangling "Pre-update snapshot: " note (#1251). Resolve those
+	 * server-side the same way the background auto-update guard already does for its own
+	 * targets ({@see PreUpdateAutoUpdateGuard::plugin_display_name()} /
+	 * {@see PreUpdateAutoUpdateGuard::theme_display_name()}), so every target this class
+	 * ever hands back has a real, non-empty `name`.
+	 *
 	 * @since 1.34.0
 	 *
 	 * @param array<int, mixed> $targets Raw targets.
@@ -229,16 +238,58 @@ class PreUpdateSnapshotManager {
 			if ( ! in_array( $type, self::VALID_TARGET_TYPES, true ) ) {
 				continue;
 			}
-			$slug         = (string) ( $target['slug'] ?? '' );
+			$slug = (string) ( $target['slug'] ?? '' );
+			$name = (string) ( $target['name'] ?? '' );
+			if ( '' === $name ) {
+				$name = self::resolve_display_name( $type, $slug );
+			}
 			$normalized[] = [
 				'type'         => $type,
 				'slug'         => $slug,
-				'name'         => (string) ( $target['name'] ?? $slug ),
+				'name'         => $name,
 				'from_version' => (string) ( $target['from_version'] ?? '' ),
 				'to_version'   => (string) ( $target['to_version'] ?? '' ),
 			];
 		}
 		return $normalized;
+	}
+
+	/**
+	 * Resolve a display name for a target whose `name` arrived empty: look the installed
+	 * plugin/theme up by slug, falling back to the slug itself, and finally to a generic,
+	 * translated label so a target can never carry an empty `name` out of this class.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $type Target type ('plugin' | 'theme' | 'core').
+	 * @param string $slug Target slug (plugin directory slug, or theme stylesheet).
+	 * @return string
+	 */
+	private static function resolve_display_name( string $type, string $slug ): string {
+		if ( 'core' === $type ) {
+			return 'WordPress';
+		}
+
+		if ( 'plugin' === $type && '' !== $slug && \function_exists( 'get_plugins' ) ) {
+			foreach ( \get_plugins() as $basename => $data ) {
+				$dir = false !== strpos( $basename, '/' ) ? \dirname( $basename ) : $basename;
+				if ( $dir === $slug && ! empty( $data['Name'] ) ) {
+					return (string) $data['Name'];
+				}
+			}
+		} elseif ( 'theme' === $type && '' !== $slug && \function_exists( 'wp_get_theme' ) ) {
+			$theme = \wp_get_theme( $slug );
+			$name  = \is_object( $theme ) && \method_exists( $theme, 'get' ) ? (string) $theme->get( 'Name' ) : '';
+			if ( '' !== $name ) {
+				return $name;
+			}
+		}
+
+		if ( '' !== $slug ) {
+			return $slug;
+		}
+
+		return 'theme' === $type ? \__( 'a theme', 'backupridge' ) : \__( 'a plugin', 'backupridge' );
 	}
 
 	/**

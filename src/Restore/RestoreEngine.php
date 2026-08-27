@@ -264,6 +264,13 @@ class RestoreEngine {
 				}
 			}
 
+			// Format dispatch (#1226): a .wpress dataset (AIOWM export) is read with
+			// WpressReader instead of ArchiveExtractor -- see is_wpress_archive_set()'s
+			// docblock for why checking $archives here (rather than $archive_paths, resolved
+			// later) is sufficient: AIOWM never splits into parts, so a single-file .wpress
+			// archive list is unambiguous before decryption/path resolution even runs.
+			$is_wpress = $this->is_wpress_archive_set( $archives );
+
 			$backup_components = $job['backup_components'] ?? [];
 			foreach ( $components as $comp ) {
 				if ( empty( $backup_components[ $comp ] ) ) {
@@ -299,15 +306,22 @@ class RestoreEngine {
 			$db_extract_dir = $extract_base . '/database';
 			wp_mkdir_p( $db_extract_dir );
 
-			$component_roots = $this->get_component_roots( $extract_base );
+			$component_roots = $is_wpress ? $this->get_wpress_component_roots( $extract_base ) : $this->get_component_roots( $extract_base );
 
 			if ( $use_streaming_download ) {
 				$this->run_streaming_remote_extract( $job_id, $job, $components, $streaming_provider_id, $extract_base, $component_roots );
 			} else {
 				$archive_paths = $this->resolve_archive_paths( $archives, $job );
-				$archive_paths = $this->maybe_decrypt_archives( $archive_paths, $job, $extract_base );
-				if ( 'local' === $source ) {
-					$this->assert_archive_entries_match_manifest( $archive_paths, $components, __( 'backup', 'backupridge' ) );
+				// Neither applies to a .wpress archive: it is never BackupRidge-encrypted
+				// embeds BackupRidge's backupridge-entries/{component}.txt identity manifest
+				// -- assert_archive_entries_match_manifest() would harmlessly no-op on it anyway
+				// (ZipArchive::open() fails, so $opened_any stays false), but skipping both here
+				// documents that explicitly rather than relying on that fallback.
+				if ( ! $is_wpress ) {
+					$archive_paths = $this->maybe_decrypt_archives( $archive_paths, $job, $extract_base );
+					if ( 'local' === $source ) {
+						$this->assert_archive_entries_match_manifest( $archive_paths, $components, __( 'backup', 'backupridge' ) );
+					}
 				}
 
 				// Chain restore (#339): resolve and decrypt the baseline's archives so it can be
@@ -333,12 +347,28 @@ class RestoreEngine {
 					}
 				}
 
-				$extractor                        = new ArchiveExtractor();
+				// Format dispatch (#1226): WpressReader exposes the same extract_to()/
+				// list_entries() signatures as ArchiveExtractor (duck-typed, not a shared
+				// interface -- see WpressReader's class docblock), so everything below this
+				// point (progress callback, baseline/differential extraction, deletion
+				// reconciliation) is unchanged regardless of which one $extractor holds.
+				//
+				// 'components' is translated to the wpress archive's own literal top-level
+				// path segments (e.g. 'database' -> 'database.sql') -- WpressReader's inclusion
+				// filter matches on those, not on BackupRidge's canonical component keys.
+				// $wpress_dest_base is WP_CONTENT_DIR rather than $extract_base: a wpress entry
+				// whose top-level segment has no component_roots mapping (an AIOWM path this
+				// reader doesn't specifically recognize) falls through to "$dest_base/$entry_path",
+				// which lands it under WP_CONTENT_DIR exactly as the issue's "unknown top-level
+				// segments -> WP_CONTENT_DIR" path-translation rule requires.
+				$wpress_dest_base                 = defined( 'WP_CONTENT_DIR' ) ? WP_CONTENT_DIR : $extract_base;
+				$extractor                        = $is_wpress ? new WpressReader() : new ArchiveExtractor();
 				$extract_opts                     = [
-					'components'       => $components,
+					'components'       => $is_wpress ? $this->translate_components_for_wpress( $components ) : $components,
 					'exclude_prefixes' => [ 'plugins/backupridge/' ],
 					'component_roots'  => $component_roots,
 				];
+				$extract_dest_base                = $is_wpress ? $wpress_dest_base : $extract_base;
 				$throttle_last                    = 0.0;
 				$extract_opts['extract_progress'] = [
 					'done'     => 0,
@@ -377,10 +407,10 @@ class RestoreEngine {
 				// so changed files overwrite the baseline copies.
 				if ( ! empty( $baseline_archive_paths ) ) {
 					$this->log_manager->log( $job_id, 'info', sprintf( 'Chain restore: extracting baseline %s before differential.', (string) ( $chain_plan['baseline_job']['id'] ?? '' ) ) );
-					$extractor->extract_to( $baseline_archive_paths, $extract_base, $extract_opts );
+					$extractor->extract_to( $baseline_archive_paths, $extract_dest_base, $extract_opts );
 				}
 
-				$extractor->extract_to( $archive_paths, $extract_base, $extract_opts );
+				$extractor->extract_to( $archive_paths, $extract_dest_base, $extract_opts );
 
 				// Deletion reconciliation (#339/#345): a differential ships only changed files, so
 				// after extracting baseline + differential, remove files that existed in the
@@ -402,6 +432,19 @@ class RestoreEngine {
 
 			// 3. Database restore.
 			$manifest = $job['manifest'] ?? [];
+			if ( $is_wpress ) {
+				// Synthesize directly from the archive rather than trusting $job['manifest']
+				// (#1226): a job discovered/registered via BackupDiscoveryService already has
+				// this persisted, but a job_override built by Quick Restore -> Upload (see
+				// RestoreAjaxHandler::handle_start_restore()) never goes through discovery and
+				// always carries an empty manifest. Reading the archive here makes both paths
+				// behave the same and keeps maybe_run_search_replace() below off the
+				// just-imported (foreign-prefixed) DB for site identity -- the #722 hazard.
+				$wpress_manifest = $this->synthesize_wpress_manifest( $archive_paths[0] ?? '' );
+				if ( null !== $wpress_manifest ) {
+					$manifest = $wpress_manifest;
+				}
+			}
 			if ( in_array( 'database', $components, true ) ) {
 				$db_file = $this->resolve_database_sql_path( $db_extract_dir, $manifest );
 				if ( '' === $db_file || ! is_readable( $db_file ) ) {
@@ -413,9 +456,45 @@ class RestoreEngine {
 					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
 					throw new \RuntimeException( __( 'Database SQL file in the backup archive is empty.', 'backupridge' ) );
 				}
-				$manifest_prefix = $manifest['host_environment']['wordpress']['table_prefix'] ?? '';
+				// A .wpress dump's literal table names use AIOWM's own SERVMASK_PREFIX_
+				// placeholder (verified against the real fixtures, tests/Fixtures/wpress/
+				// README.md), not the manifest's table_prefix -- that field is the source
+				// site's real, final prefix, which the dump itself never literally contains.
+				// Passing it through as manifest_source_prefix here would make
+				// import_sql_file() try to remap a prefix that isn't actually in the SQL,
+				// leaving every table stuck under SERVMASK_PREFIX_. Passing '' instead falls
+				// through to detect_sql_table_prefix() below, which -- being a plain
+				// longest-common-prefix scan over the dump's own CREATE TABLE statements, not
+				// a BackupRidge-specific assumption -- already detects and remaps
+				// SERVMASK_PREFIX_ identifiers correctly with no wpress-specific code.
+				// import_sql_file() additionally runs SqlStatementValueRemapper against the
+				// same detected placeholder (#1227) to cover the value-level gap the identifier
+				// scan can't reach: AIOWM also writes SERVMASK_PREFIX_ into quoted string
+				// values (WordPress's own $wpdb->prefix-prefixed meta/option key convention,
+				// e.g. a literal 'SERVMASK_PREFIX_capabilities' meta_key), verified against the
+				// real fixtures. Absolute filesystem paths (AIOWM's other DB-dump quirk) were
+				// investigated for #1227 too: the real fixtures' database.sql contains zero
+				// occurrences of the source ABSPATH package.json reports, so no evidence-backed
+				// path-pair mechanism could be built -- documented as a limitation rather than
+				// shipped speculatively (see tests/Fixtures/wpress/README.md).
+				$manifest_prefix = $is_wpress ? '' : ( $manifest['host_environment']['wordpress']['table_prefix'] ?? '' );
 				$this->import_sql_file( $db_file, $manifest_prefix, $job_id );
 				$this->log_manager->log( $job_id, 'info', 'Database restore completed.' );
+			}
+
+			if ( $is_wpress ) {
+				// Post-import note (#1226 / investigation doc §4): extracting plugins/ installs
+				// the source site's plugin set, including all-in-one-wp-migration itself --
+				// same semantics as migration-receive. Logged (not surfaced via $warnings
+				// below) because $warnings drives the restore-completion UI's "Completed with
+				// warnings" state (see backupridge-dashboard.js's
+				// showRestoreCompletionPanel()), which would misrepresent this as something
+				// having gone wrong rather than expected, routine behavior.
+				$this->log_manager->log(
+					$job_id,
+					'info',
+					__( 'This import restored the source site\'s plugins, including All-in-One WP Migration itself. Review the active plugin list after restore.', 'backupridge' )
+				);
 			}
 
 			// 4. URL search-and-replace when site URL changed (REST-F-004).
@@ -1455,6 +1534,136 @@ class RestoreEngine {
 	}
 
 	/**
+	 * Whether the resolved archive set for this restore is a .wpress import (#1226).
+	 *
+	 * AIOWM never splits an export into parts (unlike BackupRidge's own multi-part ZIP
+	 * format), so checking the first archive's extension is unambiguous.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param array<int, string> $archives Archive paths (job['archives'], or a single
+	 *                                     uploaded/downloaded path) resolved before decryption.
+	 * @return bool
+	 */
+	private function is_wpress_archive_set( array $archives ): bool {
+		$first = $archives[0] ?? '';
+		return is_string( $first ) && (bool) preg_match( '/\.wpress$/i', $first );
+	}
+
+	/**
+	 * Build component roots for .wpress extraction: WP paths + a mapping for the
+	 * archive's root-level database.sql entry (#1226).
+	 *
+	 * Unlike get_component_roots() (keyed by BackupRidge's own archive-relative component
+	 * directory names, e.g. "database", "plugins"), these keys are the .wpress archive's
+	 * own literal top-level path segments -- WpressReader::resolve_dest_path() maps by the
+	 * entry's first path segment, and a root-level entry like "database.sql" has none (no
+	 * "/" in its path), so its "first segment" is the bare filename itself. The
+	 * 'database.sql' key here is deliberately a full destination *file* path, not a
+	 * directory: resolve_dest_path() returns component_roots[$first] verbatim whenever the
+	 * matched entry has no remaining path segments after it, which is exactly this case --
+	 * see WpressReader's class docblock and the #1224 agent's design note this issue's
+	 * body links to. That lands the dump at "{extract_base}/database/database.sql", which
+	 * resolve_database_sql_path()'s glob('*.sql') then finds, rather than colliding with
+	 * the "database" directory resolve_database_sql_path() expects to glob into.
+	 *
+	 * Any top-level segment with no entry here (an AIOWM path this map doesn't specifically
+	 * recognize) is left unmapped on purpose: WpressReader::extract_to()'s fallback for an
+	 * unmapped segment is "$dest_base/$entry_path", and the caller passes WP_CONTENT_DIR as
+	 * $dest_base for a wpress extraction -- satisfying "unknown top-level segments ->
+	 * WP_CONTENT_DIR" without a dedicated catch-all mapping mechanism.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $extract_base Base path for restore temp (database dir under this).
+	 * @return array<string, string> Wpress path segment => absolute destination path.
+	 */
+	private function get_wpress_component_roots( string $extract_base ): array {
+		$roots = [
+			'database.sql' => $extract_base . '/database/database.sql',
+		];
+		if ( defined( 'WP_PLUGIN_DIR' ) ) {
+			$roots['plugins'] = WP_PLUGIN_DIR;
+		}
+		if ( function_exists( 'get_theme_root' ) ) {
+			$roots['themes'] = get_theme_root();
+		}
+		if ( function_exists( 'wp_upload_dir' ) ) {
+			$ud = wp_upload_dir();
+			if ( ! empty( $ud['basedir'] ) ) {
+				$roots['uploads'] = $ud['basedir'];
+			}
+		}
+		if ( defined( 'WPMU_PLUGIN_DIR' ) ) {
+			$roots['mu-plugins'] = WPMU_PLUGIN_DIR;
+		}
+		return $roots;
+	}
+
+	/**
+	 * Translate BackupRidge's canonical component keys into the .wpress archive's own
+	 * literal top-level path segments, for WpressReader::extract_to()'s 'components'
+	 * inclusion filter (#1226).
+	 *
+	 * 'wp_core' and 'wp_content_other' have no wpress segment mapping and are silently
+	 * dropped rather than mapped: a .wpress export never contains WordPress core files (so
+	 * offering wp_core is already prevented upstream -- see
+	 * BackupDiscoveryService::components_for_wpress() -- this is defense in depth for a
+	 * job_override built by Quick Restore -> Upload, which does not know the archive format
+	 * when it builds its component checklist), and "everything else" has no single literal
+	 * segment name to filter on -- it is handled at the destination-mapping level instead
+	 * (see get_wpress_component_roots()'s docblock), not the inclusion-filter level. No new
+	 * component-selection mechanism is introduced: an empty translated list (e.g. only
+	 * wp_core was requested) is not returned as "include everything" by accident here,
+	 * because WpressReader treats specifically the empty array as no filter -- callers that
+	 * legitimately want "no components" already fail earlier in run() ("Select at least one
+	 * component to restore").
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param array<int, string> $components BackupRidge canonical component keys requested for this restore.
+	 * @return array<int, string> Wpress archive path segments to include.
+	 */
+	private function translate_components_for_wpress( array $components ): array {
+		$map = [
+			'database'   => 'database.sql',
+			'plugins'    => 'plugins',
+			'themes'     => 'themes',
+			'uploads'    => 'uploads',
+			'mu_plugins' => 'mu-plugins',
+		];
+
+		$segments = [];
+		foreach ( $components as $component ) {
+			if ( isset( $map[ $component ] ) ) {
+				$segments[] = $map[ $component ];
+			}
+		}
+		return $segments;
+	}
+
+	/**
+	 * Read a .wpress archive's package.json and synthesize a BackupRidge manifest from it (#1226).
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $archive_path Path to the .wpress file.
+	 * @return array<string, mixed>|null Synthesized manifest, or null when unreadable/absent.
+	 */
+	private function synthesize_wpress_manifest( string $archive_path ): ?array {
+		if ( '' === $archive_path || ! is_readable( $archive_path ) ) {
+			return null;
+		}
+		try {
+			return WpressManifestTranslator::synthesize_from_archive( new WpressReader(), $archive_path );
+		} catch ( \Throwable $e ) {
+			// Best-effort: fall back to $job['manifest'] (already assigned by the caller)
+			// rather than aborting a restore whose extraction has already succeeded.
+			return null;
+		}
+	}
+
+	/**
 	 * Save plugin options (backupridge_*) so they can be restored after DB import.
 	 *
 	 * The backup's SQL drops and recreates wp_options with only backup rows,
@@ -1516,6 +1725,47 @@ class RestoreEngine {
 				)
 			);
 		}
+	}
+
+	/**
+	 * Ensure BackupRidge's own plugin file remains listed in `active_plugins` after a DB
+	 * import that may have replaced the option wholesale with a foreign site's list (#1228
+	 * finding, closing epic #1223's .wpress import).
+	 *
+	 * A .wpress import's dump reflects the SOURCE site's own activation state, which never
+	 * included BackupRidge -- its plugin directory is deliberately excluded from the export
+	 * (tests/Fixtures/wpress/README.md) so restore can't overwrite the live plugin's own
+	 * files, but nothing previously protected the corresponding `active_plugins` DB row the
+	 * same way. Without this, WordPress considers BackupRidge deactivated the moment the
+	 * import finishes -- its admin pages, AJAX handlers, and the post-import notice this
+	 * same restore just logged all become unreachable until a human notices and manually
+	 * reactivates it. The same gap can occur for any cross-site restore of a foreign dump
+	 * that didn't have BackupRidge active, not only .wpress -- this fix is format-agnostic.
+	 *
+	 * Everything else the import wrote to `active_plugins` (the source site's own plugin
+	 * set) is left as-is; adopting it is the intended migration-style behavior (mirrors
+	 * migration-receive). Only BackupRidge's own continued operability is force-preserved.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @return void
+	 */
+	private function ensure_backupridge_plugin_active(): void {
+		if ( ! defined( 'BACKUPRIDGE_PLUGIN_FILE' ) || ! function_exists( 'plugin_basename' ) ) {
+			return;
+		}
+
+		$basename = plugin_basename( BACKUPRIDGE_PLUGIN_FILE );
+		$active   = get_option( 'active_plugins', [] );
+		if ( ! is_array( $active ) ) {
+			$active = [];
+		}
+		if ( in_array( $basename, $active, true ) ) {
+			return;
+		}
+
+		$active[] = $basename;
+		update_option( 'active_plugins', $active );
 	}
 
 	/**
@@ -1748,6 +1998,25 @@ class RestoreEngine {
 	 * @var int
 	 */
 	private const MAX_SQL_ERRORS = 50;
+
+	/**
+	 * All-in-One WP Migration's literal table-prefix placeholder (#1227).
+	 *
+	 * Written by AIOWM's exporter both into backtick-quoted table identifiers
+	 * (already remapped generically by {@see remap_sql_table_prefix_in_statement()}
+	 * whenever {@see detect_sql_table_prefix()} detects this exact string as the
+	 * dump's own prefix -- no wpress-specific identifier code needed) and into
+	 * quoted string values it knows are prefix-dependent, e.g. a literal
+	 * `'SERVMASK_PREFIX_capabilities'` usermeta.meta_key (WordPress's own
+	 * `$wpdb->prefix . 'capabilities'` convention, echoed into a value by AIOWM).
+	 * Verified against the real fixtures (tests/Fixtures/wpress/README.md).
+	 * Distinctive enough that an unconditional value-level search is safe --
+	 * unlike a detected cross-site BackupRidge prefix (e.g. `wp8v_`), which could
+	 * coincidentally appear in real user content.
+	 *
+	 * @var string
+	 */
+	private const AIOWM_TABLE_PREFIX_PLACEHOLDER = 'SERVMASK_PREFIX_';
 
 	/**
 	 * Max tuple count per INSERT statement when splitting large multi-row VALUES.
@@ -2186,6 +2455,12 @@ class RestoreEngine {
 		$target_prefix   = $wpdb->prefix;
 		$remap_prefixes  = ( '' !== $detected_prefix && $detected_prefix !== $target_prefix );
 
+		// AIOWM's SERVMASK_PREFIX_ placeholder also needs a value-level pass (#1227):
+		// see AIOWM_TABLE_PREFIX_PLACEHOLDER's docblock for why this is safe to run
+		// unconditionally on quoted string content, unlike a detected cross-site prefix.
+		$remap_placeholder_values = ( self::AIOWM_TABLE_PREFIX_PLACEHOLDER === $detected_prefix && $detected_prefix !== $target_prefix );
+		$value_remapper           = $remap_placeholder_values ? new SqlStatementValueRemapper() : null;
+
 		$this->prepare_db_session_for_import( $wpdb );
 		$this->resolve_import_pacing_for_host( $wpdb, $job_id );
 
@@ -2210,6 +2485,9 @@ class RestoreEngine {
 				}
 				if ( $remap_prefixes ) {
 					$sql = $this->remap_sql_table_prefix_in_statement( $sql, $detected_prefix, $target_prefix );
+				}
+				if ( null !== $value_remapper ) {
+					$sql = $value_remapper->remap( $sql, self::AIOWM_TABLE_PREFIX_PLACEHOLDER, $target_prefix );
 				}
 				// Skip non-executable block comments only (not MySQL /*!versioned */ statements).
 				if ( preg_match( '/^\/\*(?!!)/', $sql ) ) {
@@ -2269,6 +2547,7 @@ class RestoreEngine {
 					}
 					++$tables_imported;
 				}
+				$sql             = $this->make_options_insert_idempotent( $sql, $wpdb );
 				$statement_queue = $this->split_large_insert_statement( $sql );
 				while ( ! empty( $statement_queue ) ) {
 					$statement_sql = array_shift( $statement_queue );
@@ -2317,6 +2596,9 @@ class RestoreEngine {
 			// re-dispatch the source job that produced this backup.
 			$this->purge_imported_backupridge_state();
 			wp_cache_delete( 'alloptions', 'options' );
+			// After the cache flush so this reads the just-imported active_plugins value,
+			// not a stale pre-import cache (#1228).
+			$this->ensure_backupridge_plugin_active();
 			$this->restore_db_session_after_import( $wpdb );
 		}
 
@@ -2333,6 +2615,43 @@ class RestoreEngine {
 				)
 			);
 		}
+	}
+
+	/**
+	 * Turn a plain `wp_options` INSERT into an upsert (#1258).
+	 *
+	 * `Plugin::init()` runs on every request, so a concurrent request landing between
+	 * this import's `DROP TABLE wp_options`/`CREATE TABLE wp_options` and its row INSERTs
+	 * (e.g. the E2E harness's own status-polling AJAX call, WP-Cron, or plain site traffic)
+	 * can repopulate a default option row -- WordPress core re-registering a widget option
+	 * on `widgets_init`, or the plugin's own `maybe_migrate_cron_hooks()` re-writing its
+	 * migration marker while the option is momentarily absent. The dump's own INSERT for
+	 * that same `option_name` then collides with the row the concurrent request already
+	 * reinserted, and a plain INSERT (not an upsert) fails the whole restore. Rewriting the
+	 * dump's `wp_options` inserts to upsert on the `option_name` unique key -- the same
+	 * pattern already used by {@see restore_plugin_options_after_import()} -- makes the
+	 * import tolerant of that race instead of failing on it.
+	 *
+	 * `VALUES(option_value)` resolves by column name against the target table, so this is
+	 * safe whether the statement carries an explicit column list (PhpExportHandler) or not
+	 * (mysqldump's default, positional form).
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $sql   SQL statement, already prefix-remapped to the live table names.
+	 * @param \wpdb  $wpdb  WordPress database object (for the live `options` table name).
+	 * @return string Statement, rewritten to upsert when it is a plain `wp_options` INSERT.
+	 */
+	private function make_options_insert_idempotent( string $sql, \wpdb $wpdb ): string {
+		if ( false !== stripos( $sql, ' ON DUPLICATE KEY UPDATE ' ) ) {
+			return $sql;
+		}
+		$table_esc = \backupridge_esc_sql_identifier( $wpdb->options );
+		if ( 1 !== preg_match( '/^\s*INSERT\s+INTO\s+' . preg_quote( $table_esc, '/' ) . '(?=[\s(])/i', $sql ) ) {
+			return $sql;
+		}
+		$trimmed = rtrim( trim( $sql ), " \t\n\r\0\x0B;" );
+		return $trimmed . ' ON DUPLICATE KEY UPDATE option_value = VALUES(option_value), autoload = VALUES(autoload);';
 	}
 
 	/**

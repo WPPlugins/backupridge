@@ -553,16 +553,25 @@ class SearchReplace {
 	}
 
 	/**
-	 * Replace URL in a value (string or serialized).
+	 * Serialization-safe search/replace for a single value.
+	 *
+	 * Despite the `$old_url`/`$new_url` parameter names (this method predates any
+	 * non-URL caller), the implementation is generic substring search/replace with
+	 * PHP-serialization awareness -- it does not parse or validate URLs. Public since
+	 * 1.41.0 so other serialization-safe replacement needs (e.g.
+	 * {@see SqlStatementValueRemapper}'s AIOWM `SERVMASK_PREFIX_` placeholder remap,
+	 * #1227) can reuse this instead of reimplementing PHP-serialization-aware
+	 * string replacement.
 	 *
 	 * @since 1.0.0
+	 * @since 1.41.0 Made public for reuse outside URL migration.
 	 *
 	 * @param string $value   Raw value (may be serialized).
-	 * @param string $old_url Old URL.
-	 * @param string $new_url New URL.
+	 * @param string $old_url Search string (originally "old URL", but any substring).
+	 * @param string $new_url Replacement string (originally "new URL", but any substring).
 	 * @return string Replaced value (re-serialized if needed).
 	 */
-	private function replace_value( string $value, string $old_url, string $new_url ): string {
+	public function replace_value( string $value, string $old_url, string $new_url ): string {
 		if ( is_serialized( $value ) ) {
 			// Guarded unserialize (H-1): allowed_classes => false prevents PHP Object Injection
 			// from a crafted/untrusted archive or migration source. A serialized object surfaces

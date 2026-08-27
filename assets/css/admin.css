@@ -2929,6 +2929,45 @@ body[class*="wbp"] #wpfooter {
   background: var(--backupridge-error);
 }
 
+/* ── Restore Points Widget (#783, part of epic #778) ── */
+.backupridge-restore-points-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.backupridge-restore-point {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+  padding: var(--backupridge-space-xs) 0;
+  border-bottom: 1px solid var(--backupridge-border);
+}
+
+.backupridge-restore-point:last-child {
+  border-bottom: none;
+}
+
+.backupridge-restore-point__label {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--backupridge-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.backupridge-restore-point__meta {
+  flex: 0 0 auto;
+  color: var(--backupridge-text-secondary);
+  font-size: var(--backupridge-font-small);
+  white-space: nowrap;
+}
+
+.backupridge-restore-point__rollback {
+  flex: 0 0 auto;
+}
+
 /* ── Log Viewer (Compact) ── */
 .backupridge-log-viewer--compact {
   max-height: 100px;
@@ -6456,6 +6495,14 @@ html[dir="rtl"] .backupridge-schedule-modal__panel {
 
 /* ── WP.org review-request notice (#311) ── */
 .backupridge-review-request-notice__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--backupridge-space-sm);
+}
+
+/* ── "Site rescued" notice (#1013, self-healing epic #1009) ── */
+.backupridge-site-rescued-notice__actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;

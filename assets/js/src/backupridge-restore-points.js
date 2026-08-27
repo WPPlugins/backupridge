@@ -58,6 +58,20 @@
     });
   }
 
+  /**
+   * job_id from the ?restore_point= query param (deep link from the "site rescued"
+   * notice, #1013 part of epic #1009), or '' if not present.
+   *
+   * @return {string}
+   */
+  function deepLinkedJobId() {
+    try {
+      return new URLSearchParams(window.location.search).get('restore_point') || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   function init() {
     var card = document.getElementById('backupridge-restore-points-card');
     var list = document.getElementById('backupridge-restore-points-list');
@@ -87,10 +101,27 @@
 
   function renderPoints(card, list, points) {
     list.innerHTML = '';
+    var deepLinkId = deepLinkedJobId();
+    var highlighted = null;
     points.forEach(function(point) {
-      list.appendChild(renderPoint(point));
+      var li = renderPoint(point);
+      if (deepLinkId && point.job_id === deepLinkId) {
+        highlighted = li;
+      }
+      list.appendChild(li);
     });
     card.style.display = '';
+    if (highlighted) {
+      highlighted.classList.add('backupridge-setup-guide-pulse');
+      window.setTimeout(function() {
+        highlighted.classList.remove('backupridge-setup-guide-pulse');
+      }, 2600);
+      if (backupridgeAdmin.Core._scrollIntoViewBelowAdminBar) {
+        backupridgeAdmin.Core._scrollIntoViewBelowAdminBar(highlighted);
+      } else if (highlighted.scrollIntoView) {
+        highlighted.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
   }
 
   function renderPoint(point) {

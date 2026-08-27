@@ -412,12 +412,47 @@ function backupridge_harden_directory( string $dir, bool $deny = true ): void {
 	if ( ! is_dir( $dir ) && \function_exists( 'wp_mkdir_p' ) ) {
 		\wp_mkdir_p( $dir );
 	}
+	if ( is_dir( $dir ) ) {
+		// Unconditionally (not just "if this call created it") widen the directory's local
+		// filesystem permissions. is_writable() from the current process's own point of view
+		// would already report true for whichever process just created the directory -- that
+		// check alone can never catch the actual problem: activation (register_activation_hook,
+		// which is what actually calls this via backupridge_harden_data_dirs()) commonly runs as
+		// a *different* OS user than the one serving live HTTP requests -- e.g. `wp plugin
+		// activate --allow-root` (WP-CLI as root, a documented, supported pattern for automated
+		// deploys/CI/Docker) with PHP-FPM/Apache serving as www-data. wp_mkdir_p()'s default
+		// FS_CHMOD_DIR (0755) leaves the directory writable only to its creator, so the first
+		// real request that needs to write here (e.g. UploadedArchiveHandler::handle_upload()'s
+		// tmp/restore-upload-* staging dir) fails with a generic "Failed to save uploaded file."
+		// -- indistinguishable from a real bug. This also covers a directory this call did NOT
+		// create (pre-existing from an earlier, differently-privileged call, or a startup race
+		// elsewhere) -- backupridge_harden_directory() is called repeatedly/idempotently
+		// throughout the plugin specifically so a later call can self-heal permissions left by an
+		// earlier one, matching backupridge-docker-dev's own E2E seed script, which applies the
+		// same unconditional chmod for the same reason. Only affects local filesystem access; the
+		// deny-all .htaccess/web.config rules written below (for $deny directories) are what
+		// actually gate *web* access, so this does not widen HTTP exposure.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Bridges/repairs a UID mismatch between whichever process created or previously touched this directory (e.g. WP-CLI --allow-root) and the one serving requests; HTTP access is still denied via .htaccess/web.config below, so this only affects local filesystem access.
+		@chmod( $dir, 0777 );
+	}
 	// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable -- Read-only writability probe before dropping protection files; WP_Filesystem not guaranteed during early load/activation.
 	if ( ! is_dir( $dir ) || ! is_writable( $dir ) ) {
 		return;
 	}
 
-	$index = $dir . '/index.php';
+	// Widening $dir itself (above) does not retroactively fix a protection file that already
+	// existed under it from an earlier, differently-privileged call (e.g. index.php left
+	// root-owned by a prior WP-CLI-as-root activation): a later write into $dir that needs to
+	// *replace* one of these files (a real-world example: a `.wpress` files-only import
+	// extracting into the WordPress uploads tree can legitimately need to overwrite
+	// uploads/migrations/index.php) needs the file itself writable, not just the directory.
+	// Track which of these three this call actually touches and widen only those, at the end,
+	// once each has been created/confirmed -- same reasoning and same 0777-bridges-activation-vs
+	// -serving-UID rationale as the directory chmod above, just applied per-file.
+	$protection_files = [];
+
+	$index              = $dir . '/index.php';
+	$protection_files[] = $index;
 	if ( ! file_exists( $index ) ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Static silence-is-golden stub; WP_Filesystem is not guaranteed during early load/activation.
 		file_put_contents( $index, "<?php\n// Silence is golden.\n" );
@@ -429,7 +464,8 @@ function backupridge_harden_directory( string $dir, bool $deny = true ): void {
 			. "<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n"
 			. "<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n";
 
-		$webconfig = $dir . '/web.config';
+		$webconfig          = $dir . '/web.config';
+		$protection_files[] = $webconfig;
 		if ( ! file_exists( $webconfig ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Static IIS deny rule; WP_Filesystem not guaranteed during early load/activation.
 			file_put_contents(
@@ -443,8 +479,9 @@ function backupridge_harden_directory( string $dir, bool $deny = true ): void {
 		$rules = "# BackupRidge: prevent directory listing.\nOptions -Indexes\n";
 	}
 
-	$htaccess    = $dir . '/.htaccess';
-	$needs_write = ! file_exists( $htaccess );
+	$htaccess           = $dir . '/.htaccess';
+	$protection_files[] = $htaccess;
+	$needs_write        = ! file_exists( $htaccess );
 	if ( ! $needs_write && $deny ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Reading a local .htaccess to decide whether to upgrade it; not a remote URL.
 		$existing    = (string) file_get_contents( $htaccess );
@@ -453,6 +490,13 @@ function backupridge_harden_directory( string $dir, bool $deny = true ): void {
 	if ( $needs_write ) {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Static .htaccess deny/listing rule; WP_Filesystem not guaranteed during early load/activation.
 		file_put_contents( $htaccess, $rules );
+	}
+
+	foreach ( $protection_files as $protection_file ) {
+		if ( file_exists( $protection_file ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Same cross-UID rationale as the directory chmod above (no execute bit needed for a plain data file); HTTP access is still denied via .htaccess/web.config content, not filesystem permissions.
+			@chmod( $protection_file, 0666 );
+		}
 	}
 }
 

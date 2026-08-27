@@ -45,6 +45,7 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_parallel_uploads_suggestion_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_performance_suggestions_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_review_request_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_site_rescued_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_capped_notice' ] );
 
@@ -228,6 +229,29 @@ class AdminPage {
 			return;
 		}
 		\BackupRidge\Admin\ReviewRequestNotice::render();
+	}
+
+	/**
+	 * Show the "site rescued" notice (#1013, part of self-healing epic #1009) when
+	 * the current user has an undismissed automatic rescue.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @return void
+	 */
+	public function maybe_show_site_rescued_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		$user_id = \get_current_user_id();
+		if ( ! \BackupRidge\Admin\SiteRescuedNotice::should_show( $user_id ) ) {
+			return;
+		}
+		\BackupRidge\Admin\SiteRescuedNotice::render( $user_id );
 	}
 
 	/**
@@ -1394,7 +1418,7 @@ class AdminPage {
 			'i18n'  => [
 				'snapshotInProgress' => \__( 'Creating restore point…', 'backupridge' ),
 				// translators: %d: percent complete (0-100).
-				'snapshotInProgressPct' => \__( 'Creating restore point… (%d%%)', 'backupridge' ),
+				'snapshotInProgressPct' => \__( 'Creating restore point… (%d%)', 'backupridge' ),
 				// translators: %s: the reason the restore point failed.
 				'snapshotFailedConfirm' => \__( 'The pre-update restore point could not be created (%s). Continue with the update anyway?', 'backupridge' ),
 				'snapshotFailedUnknown' => \__( 'unknown error', 'backupridge' ),
@@ -2698,7 +2722,7 @@ class AdminPage {
 			// Import upload (Plupload) UI.
 			'upload_not_available'       => \__( 'Upload not available.', 'backupridge' ),
 			/* translators: %s: file name */
-			'upload_invalid_type'        => \__( 'Invalid type: %s. Use .zip.', 'backupridge' ),
+			'upload_invalid_type'        => \__( 'Invalid type: %s. Use .zip or .wpress.', 'backupridge' ),
 			/* translators: %s: file name */
 			'upload_already_in_list'     => \__( 'Already in list: %s', 'backupridge' ),
 			'chunk_upload_failed'        => \__( 'Chunk upload failed.', 'backupridge' ),

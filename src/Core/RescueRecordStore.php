@@ -133,6 +133,36 @@ class RescueRecordStore {
 	}
 
 	/**
+	 * Human-readable description of a rescue record, shared by the admin notice
+	 * (#1013's SiteRescuedNotice), the rescue email, and the webhook payload
+	 * (WebhookPayloadBuilder::encode_site_rescued()) so all three agree on wording.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param array<string, mixed> $record A rescue record (or webhook-payload-shaped
+	 *                                     array with the same target/action_taken keys).
+	 * @return array{what_broke: string, action_label: string}
+	 */
+	public static function describe( array $record ): array {
+		$target       = is_array( $record['target'] ?? null ) ? $record['target'] : [];
+		$target_name  = (string) ( $target['name'] ?? $target['slug'] ?? \__( 'a plugin', 'backupridge' ) );
+		$from_version = (string) ( $target['from_version'] ?? '' );
+		$to_version   = (string) ( $target['to_version'] ?? '' );
+		$what_broke   = '' !== $from_version && '' !== $to_version
+			? \sprintf( '%1$s %2$s → %3$s', $target_name, $from_version, $to_version )
+			: $target_name;
+
+		$action_label = 'plugin_deactivated' === ( $record['action_taken'] ?? '' )
+			? \__( 'Plugin deactivated', 'backupridge' )
+			: \__( 'Files restored', 'backupridge' );
+
+		return [
+			'what_broke'    => $what_broke,
+			'action_label'  => $action_label,
+		];
+	}
+
+	/**
 	 * Mark a record dismissed by a user. No-op if the record does not exist.
 	 *
 	 * @since 1.41.0

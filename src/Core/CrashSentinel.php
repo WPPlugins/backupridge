@@ -192,7 +192,7 @@ class CrashSentinel {
 		$targets  = is_array( $metadata['targets'] ?? null ) ? $metadata['targets'] : [];
 		$target   = $targets[0] ?? [ 'type' => 'plugin', 'slug' => $slug ];
 
-		RescueRecordStore::record(
+		$rescue_record = RescueRecordStore::record(
 			[
 				'job_id'       => $job_id,
 				'mechanism'    => 'sentinel',
@@ -206,7 +206,21 @@ class CrashSentinel {
 		$log_manager = new LogManager( $log_dir );
 		$log_manager->log( $job_id, 'warning', \__( 'Auto-deactivation: a fatal error was traced back to a recent background update of this plugin, so BackupRidge deactivated it automatically.', 'backupridge' ) );
 
-		\do_action( 'backupridge_send_webhook', array_merge( $job, [ 'status' => 'site_rescued' ] ) );
+		\do_action(
+			'backupridge_send_webhook',
+			array_merge(
+				$job,
+				[
+					'status'       => 'site_rescued',
+					'mechanism'    => $rescue_record['mechanism'],
+					'action_taken' => $rescue_record['action_taken'],
+					'target'       => $rescue_record['target'],
+				]
+			),
+			'site_rescued'
+		);
+
+		RescueEmailNotifier::send( $rescue_record, ( new SettingsManager() )->get_all() );
 	}
 
 	/**

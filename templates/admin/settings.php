@@ -1225,6 +1225,67 @@ defined( 'ABSPATH' ) || exit;
 				</div>
 			</div>
 
+			<!-- Section: Self-healing (Expanded) -->
+			<div class="backupridge-collapsible" data-default="open">
+				<button type="button" class="backupridge-collapsible__header" aria-expanded="true" aria-controls="backupridge-section-self-healing">
+					<h2 class="backupridge-collapsible__title"><?php esc_html_e( 'Self-healing', 'backupridge' ); ?></h2>
+					<span class="backupridge-collapsible__icon dashicons dashicons-arrow-down-alt2" aria-hidden="true"></span>
+				</button>
+				<div id="backupridge-section-self-healing" class="backupridge-collapsible__content" role="region">
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-self-healing-enabled">
+							<input type="checkbox" id="backupridge-self-healing-enabled" name="self_healing_enabled" class="backupridge-toggle__input" checked>
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Auto-recover when an update breaks the site', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Uses the pre-update restore point above to put the site back automatically. The database is never restored automatically -- only files.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-self-healing-loopback-enabled">
+							<input type="checkbox" id="backupridge-self-healing-loopback-enabled" name="self_healing_loopback_enabled" class="backupridge-toggle__input" checked>
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Roll back files after an update you triggered', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'After you click Update, BackupRidge checks that the site still responds. If it does not, the just-updated files are restored automatically.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-self-healing-sentinel-enabled">
+							<input type="checkbox" id="backupridge-self-healing-sentinel-enabled" name="self_healing_sentinel_enabled" class="backupridge-toggle__input" checked>
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Deactivate a plugin that crashes after a background update', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Background (automatic) updates have no one watching the result. If the site later shows a fatal error traced to a recently auto-updated plugin, BackupRidge deactivates it so the site stays up.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-self-healing-dropin-enabled">
+							<input type="checkbox" id="backupridge-self-healing-dropin-enabled" name="self_healing_dropin_enabled" class="backupridge-toggle__input">
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Advanced: install the crash-recovery drop-in', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Registers WordPress\'s own fatal-error-handler.php mechanism for full-coverage crash detection, catching fatals earlier than the option above can. Off by default; only turn this on if a host or another plugin has not already installed one.', 'backupridge' ); ?>
+						</p>
+					</div>
+				</div>
+			</div>
+
 			<!-- Section 8: Notifications (Expanded) -->
 			<div class="backupridge-collapsible" data-default="open">
 				<button type="button" class="backupridge-collapsible__header" aria-expanded="true" aria-controls="backupridge-section-notifications">

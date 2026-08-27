@@ -27,7 +27,7 @@ class UploadedArchiveHandler {
 	 *
 	 * @var array<int, string>
 	 */
-	private const ALLOWED_EXTENSIONS = [ 'zip' ];
+	private const ALLOWED_EXTENSIONS = [ 'zip', 'wpress' ];
 
 	/**
 	 * Allowed MIME types for archive upload.
@@ -61,7 +61,8 @@ class UploadedArchiveHandler {
 	/**
 	 * Handle an uploaded file: validate, move to temp, verify archive integrity.
 	 *
-	 * ZIP is the only accepted archive format (#729).
+	 * ZIP is BackupRidge's own creation format (#729); .wpress (All-in-One WP Migration
+	 * export) is accepted read-only for import (#1225's epic, #1223).
 	 *
 	 * @since 1.0.0
 	 *
@@ -92,7 +93,7 @@ class UploadedArchiveHandler {
 		$ext = strtolower( pathinfo( $name, PATHINFO_EXTENSION ) );
 		if ( ! in_array( $ext, self::ALLOWED_EXTENSIONS, true ) ) {
 			throw new \RuntimeException(
-				__( 'Only ZIP archive files are allowed.', 'backupridge' )
+				__( 'Only ZIP or .wpress (All-in-One WP Migration) archive files are allowed.', 'backupridge' )
 			);
 		}
 
@@ -100,7 +101,7 @@ class UploadedArchiveHandler {
 		$type_lower = strtolower( $type );
 		if ( '' !== $type_lower && ! in_array( $type_lower, $allowed, true ) ) {
 			throw new \RuntimeException(
-				__( 'Invalid file type. Please upload a ZIP archive.', 'backupridge' )
+				__( 'Invalid file type. Please upload a ZIP or .wpress archive.', 'backupridge' )
 			);
 		}
 
@@ -141,12 +142,12 @@ class UploadedArchiveHandler {
 			);
 		}
 
-		if ( ! $this->validate_archive( $dest_path, $ext ) ) {
+		try {
+			$this->validate_archive( $dest_path, $ext );
+		} catch ( \RuntimeException $e ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Remove invalid upload.
 			@unlink( $dest_path );
-			throw new \RuntimeException(
-				__( 'Uploaded file is not a valid archive or is corrupted.', 'backupridge' )
-			);
+			throw $e;
 		}
 
 		return $dest_path;
@@ -158,26 +159,63 @@ class UploadedArchiveHandler {
 	 * @since 1.20.14
 	 *
 	 * @param string $path File path.
-	 * @param string $ext  Lowercase file extension ('zip').
+	 * @param string $ext  Lowercase file extension ('zip' or 'wpress').
 	 *
-	 * @return bool True if the file is a valid archive.
+	 * @return void
+	 * @throws \RuntimeException If the archive is invalid, corrupt, or an unsupported variant.
+	 *                           For .wpress this is {@see WpressReader::assert_supported()}'s own
+	 *                           message (e.g. the v1 encrypted/multisite rejection text) when the
+	 *                           header itself is sound but the variant isn't supported (#1228: this
+	 *                           used to be swallowed and replaced with the generic message below,
+	 *                           so a rejected encrypted/multisite upload never told the user why).
 	 */
-	private function validate_archive( string $path, string $ext ): bool {
-		if ( 'zip' !== $ext ) {
-			return false;
+	private function validate_archive( string $path, string $ext ): void {
+		if ( 'wpress' === $ext ) {
+			$this->validate_wpress( $path );
+			return;
 		}
 
-		if ( ! class_exists( '\ZipArchive' ) ) {
-			return false;
+		if ( 'zip' !== $ext || ! class_exists( '\ZipArchive' ) ) {
+			throw new \RuntimeException(
+				__( 'Uploaded file is not a valid archive or is corrupted.', 'backupridge' )
+			);
 		}
 
 		$zip = new \ZipArchive();
 		$res = $zip->open( $path, \ZipArchive::RDONLY );
 		if ( true !== $res ) {
-			return false;
+			throw new \RuntimeException(
+				__( 'Uploaded file is not a valid archive or is corrupted.', 'backupridge' )
+			);
 		}
 		$zip->close();
-		return true;
+	}
+
+	/**
+	 * Validate a .wpress archive: the header sanity check plus the encrypted/multisite/
+	 * corrupt-variant check (#1225). Both are cheap even for a multi-GB upload --
+	 * {@see WpressReader::assert_supported()} walks entry headers via seeks rather than
+	 * reading content, so cost scales with entry count, not archive size.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $path Path to .wpress file.
+	 * @return void
+	 * @throws \RuntimeException The generic "not a valid archive" message when the header
+	 *                           itself is unsound (corrupt/truncated/not-wpress); otherwise
+	 *                           assert_supported()'s own message verbatim (#1228).
+	 */
+	private function validate_wpress( string $path ): void {
+		$reader = new WpressReader();
+		if ( ! $reader->validate_header( $path ) ) {
+			throw new \RuntimeException(
+				__( 'Uploaded file is not a valid archive or is corrupted.', 'backupridge' )
+			);
+		}
+		// Let assert_supported()'s own message (e.g. the v1 encrypted/multisite rejection
+		// text) propagate to the caller as-is, rather than being replaced with the generic
+		// message above.
+		$reader->assert_supported( $path );
 	}
 
 	/**

@@ -96,7 +96,9 @@ class BackupDiscoveryService {
 				}
 
 				$manifest   = $this->resolve_manifest_for_dataset( $archive_paths, $dir );
-				$components = $this->components_from_manifest( $manifest );
+				$components = $this->is_wpress_dataset( $archive_paths )
+					? $this->components_for_wpress()
+					: $this->components_from_manifest( $manifest );
 				$display    = $this->build_display_name_for_dataset( $archive_paths );
 
 				$out[] = [
@@ -271,7 +273,15 @@ class BackupDiscoveryService {
 	 *
 	 * Priority:
 	 * - ZIP archive manifest (`backupridge-manifest.json` at the archive root)
+	 * - .wpress archive manifest, synthesized from AIOWM's `package.json` (#1226)
 	 * - Sidecar `{stem}_manifest.json` in the same directory
+	 *
+	 * Resolving this before a dataset is registered (rather than deferring to
+	 * RestoreEngine at restore time) matters for .wpress datasets specifically: without
+	 * it, `is_foreign_dataset()` below has no site_url to compare and
+	 * `register_dataset()` would persist an empty manifest, forcing RestoreEngine to fall
+	 * back to reading the just-imported (foreign-prefixed) DB for site identity (#722's
+	 * hazard) instead of the archive's own, reliable record of it.
 	 *
 	 * @since 1.34.0
 	 *
@@ -281,7 +291,19 @@ class BackupDiscoveryService {
 	 */
 	private function resolve_manifest_for_dataset( array $archive_paths, string $dir ): ?array {
 		foreach ( $archive_paths as $path ) {
-			if ( ! is_string( $path ) || '' === $path || ! preg_match( '/\.zip$/i', $path ) ) {
+			if ( ! is_string( $path ) || '' === $path ) {
+				continue;
+			}
+
+			if ( preg_match( '/\.wpress$/i', $path ) ) {
+				$wpress_manifest = $this->resolve_wpress_manifest( $path );
+				if ( is_array( $wpress_manifest ) ) {
+					return $wpress_manifest;
+				}
+				continue;
+			}
+
+			if ( ! preg_match( '/\.zip$/i', $path ) ) {
 				continue;
 			}
 
@@ -325,6 +347,72 @@ class BackupDiscoveryService {
 			}
 		}
 		return $this->all_components_map( true );
+	}
+
+	/**
+	 * Whether a dataset's archives are a .wpress import (single-file; AIOWM never splits).
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param array<int, string> $archive_paths Dataset archive paths.
+	 * @return bool
+	 */
+	private function is_wpress_dataset( array $archive_paths ): bool {
+		$first = $archive_paths[0] ?? '';
+		return is_string( $first ) && (bool) preg_match( '/\.wpress$/i', $first );
+	}
+
+	/**
+	 * Component map for a .wpress dataset: every component AIOWM can produce, minus
+	 * `wp_core` and `wp_content_other` (#1226). No new component-selection mechanism is
+	 * needed for this: the existing map-of-booleans the restore UI already reads from
+	 * `backup_components` is sufficient to express "this component is not available."
+	 *
+	 * `wp_core` is excluded because a .wpress export never contains WordPress core files --
+	 * offering it would let a user select something the archive cannot satisfy.
+	 *
+	 * `wp_content_other` is excluded because, unlike BackupRidge's own archives (where it
+	 * names a real, filterable component directory), a .wpress archive has no single
+	 * literal top-level path segment meaning "everything not otherwise recognized" for
+	 * RestoreEngine::translate_components_for_wpress() to filter on -- "unknown top-level
+	 * segments -> WP_CONTENT_DIR" is destination-mapping plumbing for entries the archive
+	 * happens to contain alongside whichever *other* component was selected
+	 * (get_wpress_component_roots()'s fallback), not an independently selectable
+	 * component. Offering it anyway would let a user select only wp_content_other and
+	 * silently get every component instead (WpressReader::extract_to() treats an empty
+	 * translated segment list as "no filter," not "match nothing").
+	 *
+	 * @since 1.41.0
+	 *
+	 * @return array<string, bool>
+	 */
+	private function components_for_wpress(): array {
+		$components                     = $this->all_components_map( true );
+		$components['wp_core']          = false;
+		$components['wp_content_other'] = false;
+		return $components;
+	}
+
+	/**
+	 * Read a .wpress archive's package.json and synthesize a BackupRidge manifest from it (#1226).
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $path Path to the .wpress file.
+	 * @return array<string, mixed>|null Synthesized manifest, or null when unreadable/absent.
+	 */
+	private function resolve_wpress_manifest( string $path ): ?array {
+		if ( ! is_readable( $path ) ) {
+			return null;
+		}
+		try {
+			return WpressManifestTranslator::synthesize_from_archive( new WpressReader(), $path );
+		} catch ( \Throwable $e ) {
+			// Corrupt/unsupported archive: resolve_manifest_for_dataset() falls back to the
+			// sidecar/no-manifest path rather than letting a bad .wpress file abort a
+			// directory scan that may include other, valid datasets.
+			return null;
+		}
 	}
 
 	/**
@@ -439,7 +527,9 @@ class BackupDiscoveryService {
 	/**
 	 * Guess dataset stem from a part filename.
 	 *
-	 * Matches the filename template `${stem}_${NNN}.zip` and returns `stem`.
+	 * Matches the filename template `${stem}_${NNN}.zip` and returns `stem`. Also strips
+	 * a bare `.wpress` extension (#1225): AIOWM exports never split into `_NNN` parts, so
+	 * only the single-file case applies there.
 	 *
 	 * @since 1.34.0
 	 *
@@ -450,7 +540,7 @@ class BackupDiscoveryService {
 		if ( preg_match( '/^(?P<stem>.+)_\d{3}\.zip$/i', $filename, $m ) ) {
 			return (string) $m['stem'];
 		}
-		$stem = preg_replace( '/\.zip$/i', '', $filename );
+		$stem = preg_replace( '/\.(?:zip|wpress)$/i', '', $filename );
 		return is_string( $stem ) ? $stem : '';
 	}
 

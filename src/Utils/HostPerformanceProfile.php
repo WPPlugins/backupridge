@@ -12,10 +12,11 @@
  * bound fed only by slices that ran near their full budget and handed off, and can
  * only move up. Recording an observation against the wrong one is the bug #726
  * fixed, so each has a single producer method that enforces its direction. The kill
- * window's only path back up is counter-evidence recovery (#1008): a *sustained
- * streak* of tolerated samples materially above it, bounded and blended the same
- * slow way as everything else here -- never a single observation, which stays the
- * tolerated window's exclusive province.
+ * window's only path back up is counter-evidence recovery (#1008, #1260): a
+ * *sustained streak* of voluntary hand-offs recorded while the tolerated window
+ * sits materially above it, bounded and blended the same slow way as everything
+ * else here -- never a single observation, which stays the tolerated window's
+ * exclusive province.
  *
  * Same architectural pattern as ArchiveOperationEstimator: WordPress options,
  * EMA-blended (60% existing / 40% new sample), autoload disabled. Unlike that
@@ -304,14 +305,46 @@ class HostPerformanceProfile {
 	private const KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY = 'backupridge_host_kill_window_recovery_streak';
 
 	/**
-	 * How far above the stored kill window a tolerated sample must be to count as
-	 * counter-evidence rather than noise (#1008). A slice that merely ties the
-	 * pinned window says nothing new; one that clears it by a wide, repeated margin
-	 * is the signal a genuinely stricter-than-learned host is not what is happening.
+	 * How far above the stored kill window the *tolerated* window (the up-only,
+	 * cross-job floor, not a single sample) must sit before it counts as
+	 * counter-evidence rather than noise (#1008, #1260). A tolerated window that
+	 * merely ties the pinned kill window says nothing new; one that clears it by a
+	 * wide margin is the signal a genuinely stricter-than-learned host is not what
+	 * is happening.
+	 *
+	 * Gated against the persisted tolerated window rather than the individual
+	 * incoming sample (#1260): a slice budget derived from the pinned kill window
+	 * structurally cannot itself run 1.5x that window, so gating per-sample made
+	 * the margin nearly impossible to clear except by an accidental overrun, and
+	 * recovery starved after the rare overrun that made the initial step possible.
+	 * The tolerated window is not bound by the current budget the same way -- it is
+	 * a running high-water mark that can pre-date a since-tightened kill window (a
+	 * generous early slice, a subsequent kill, then years of budgeted slices too
+	 * short to ever re-witness what the floor already proved) -- so checking it
+	 * directly uses evidence recovery already has instead of demanding recovery
+	 * re-earn it one impossible sample at a time.
 	 *
 	 * @var float
 	 */
 	private const RECOVERY_MARGIN_MULTIPLIER = 1.5;
+
+	/**
+	 * Ceiling on how far a single recovery step may raise the kill window relative
+	 * to its current value, expressed as a multiplier (#1260). Recovery gating
+	 * (RECOVERY_MARGIN_MULTIPLIER) now runs off the tolerated window's full
+	 * high-water mark rather than one sample, so without a separate per-step cap a
+	 * single completed streak could blend the window most of the way to a tolerated
+	 * value recorded long ago and never re-confirmed -- the same "one lucky
+	 * observation must not erase caution" concern RECOVERY_STREAK_THRESHOLD exists
+	 * for, applied to step *size* instead of step *frequency*. Recovery still
+	 * reaches the full tolerated window eventually -- each step's wider kill window
+	 * lowers the margin bar for the next one -- just gradually, one bounded step at
+	 * a time, the way every other metric in this class is blended rather than
+	 * assigned.
+	 *
+	 * @var float
+	 */
+	private const RECOVERY_STEP_MULTIPLIER = 1.25;
 
 	/**
 	 * Materially-above-window tolerated samples (since the last kill or recovery
@@ -349,9 +382,10 @@ class HostPerformanceProfile {
 	 * announces itself through the ceiling producers, which outrank this everywhere it
 	 * is consumed.
 	 *
-	 * Every sample here also feeds maybe_recover_kill_window() (#1008): a sustained
-	 * streak of samples materially above the *kill* window -- not merely above this
-	 * floor -- is the one path that lets a pinned kill window recover.
+	 * Every call here also feeds maybe_recover_kill_window() (#1008, #1260): a
+	 * sustained streak of voluntary hand-offs recorded while the *tolerated* window
+	 * -- not this one sample -- sits materially above the *kill* window is the one
+	 * path that lets a pinned kill window recover.
 	 *
 	 * @since 1.34.0
 	 *
@@ -370,7 +404,7 @@ class HostPerformanceProfile {
 			self::blend( self::TOLERATED_WINDOW_OPTION_KEY, self::TOLERATED_WINDOW_UPDATED_OPTION_KEY, $seconds );
 		}
 
-		self::maybe_recover_kill_window( $seconds );
+		self::maybe_recover_kill_window();
 	}
 
 	/**
@@ -385,34 +419,50 @@ class HostPerformanceProfile {
 	 * with zero kills. Every voluntary hand-off recorded afterwards -- however far
 	 * above the pinned window -- previously had no path to say anything about it.
 	 *
-	 * Mirrors the down producer's caution rather than its mechanism: a single lucky
-	 * slice must not erase a real ceiling, so only a *sustained* streak of hand-offs
-	 * *materially* above the current window (RECOVERY_MARGIN_MULTIPLIER) counts, and
-	 * any valid kill observation resets the streak -- even one that does not itself
-	 * lower the stored ceiling, since it is still proof the host does kill. Once the
-	 * streak reaches RECOVERY_STREAK_THRESHOLD the window is blended (not replaced)
-	 * toward the tolerated sample via the same 60/40 weighting as every other metric
-	 * here, and the streak resets so the next recovery step needs its own run.
+	 * Gated against the *tolerated* window, not the sample that just came in
+	 * (#1260). The first shipped version (#1008/#1133/#1144) required the
+	 * triggering sample itself to clear RECOVERY_MARGIN_MULTIPLIER, but a slice's
+	 * elapsed time is bounded above by the budget that produced it, and that budget
+	 * is itself derived from the pinned kill window -- so a budgeted hand-off can
+	 * essentially never clear 1.5x its own ceiling. Only an accidental overrun
+	 * could ever qualify, which is what let recovery reach one step above the floor
+	 * (the overrun that made the first step possible) and then starve permanently:
+	 * each step raised the margin further beyond what any budgeted slice could
+	 * produce. The tolerated window is not subject to that bound -- it is a
+	 * standing high-water mark (record_tolerated_window_sample()'s ratchet) that
+	 * can already hold evidence from before the kill window was last tightened, or
+	 * from an early job stage that ran a generous slice before settling into the
+	 * budgeted cadence. Checking it directly turns every ordinary voluntary
+	 * hand-off into a chance to confirm counter-evidence that already exists,
+	 * rather than requiring each one to independently re-manufacture it.
 	 *
-	 * A sample below the margin is deliberately left untouched rather than treated
-	 * as counter-evidence (#1133): it says only that this particular hand-off wasn't
-	 * long enough to count, not that the host is stricter than the streak so far has
-	 * shown. Hand-off length is anchored to the slice/interval cadence, so short
-	 * hand-offs interleave with long ones as a matter of course; resetting on every
-	 * one of them left the streak requiring 5 *consecutive* samples out of a mixed
-	 * distribution, which converged on recovering one step above the floor and then
-	 * stalling, regardless of how far past the window the host actually tolerated.
-	 * Only a kill -- recorded in record_kill_window_ceiling_sample() -- is real
-	 * counter-evidence against a streak in progress.
+	 * Mirrors the down producer's caution rather than its mechanism: a single lucky
+	 * moment must not erase a real ceiling, so only a *sustained* streak of
+	 * hand-offs recorded while the tolerated window sits materially above the
+	 * current one (RECOVERY_MARGIN_MULTIPLIER) counts, and any valid kill
+	 * observation resets the streak -- even one that does not itself lower the
+	 * stored ceiling, since it is still proof the host does kill. Once the streak
+	 * reaches RECOVERY_STREAK_THRESHOLD the window is blended (not replaced) toward
+	 * min(tolerated window, current window x RECOVERY_STEP_MULTIPLIER) via the same
+	 * 60/40 weighting as every other metric here, and the streak resets so the next
+	 * recovery step needs its own run. The step cap keeps a single streak from
+	 * jumping most of the way to a tolerated value recorded long ago and not
+	 * re-confirmed since; each step still narrows the gap, which is what keeps
+	 * lowering the margin bar for the next streak until the window converges on
+	 * what the host has actually been observed to tolerate.
 	 *
 	 * @since 1.37.1
 	 *
-	 * @param float $seconds Seconds the tolerated slice ran for before handing off.
 	 * @return void
 	 */
-	private static function maybe_recover_kill_window( float $seconds ): void {
+	private static function maybe_recover_kill_window(): void {
 		$existing = self::read( self::KILL_WINDOW_OPTION_KEY );
-		if ( null === $existing || $seconds < $existing * self::RECOVERY_MARGIN_MULTIPLIER ) {
+		if ( null === $existing ) {
+			return;
+		}
+
+		$tolerated = self::read( self::TOLERATED_WINDOW_OPTION_KEY );
+		if ( null === $tolerated || $tolerated < $existing * self::RECOVERY_MARGIN_MULTIPLIER ) {
 			return;
 		}
 
@@ -424,7 +474,8 @@ class HostPerformanceProfile {
 		}
 
 		\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
-		self::blend( self::KILL_WINDOW_OPTION_KEY, self::KILL_WINDOW_UPDATED_OPTION_KEY, min( $seconds, self::MAX_KILL_WINDOW_CEILING_SECONDS ) );
+		$target = min( $tolerated, $existing * self::RECOVERY_STEP_MULTIPLIER, self::MAX_KILL_WINDOW_CEILING_SECONDS );
+		self::blend( self::KILL_WINDOW_OPTION_KEY, self::KILL_WINDOW_UPDATED_OPTION_KEY, $target );
 	}
 
 	/**

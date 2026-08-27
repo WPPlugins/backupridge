@@ -1079,15 +1079,31 @@ class BackupEngine {
 			// (#409 item 4), so this job's own pass starting one job record short of what it
 			// would have seen pre-#1192 only means one already-cleaned-up stem is briefly untrusted
 			// for the remote listing, not that anything is deleted or orphaned.
-			try {
-				$post_completion_scheduler = \BackupRidge\Core\Plugin::get_scheduler();
-				if ( null !== $post_completion_scheduler ) {
+			//
+			// Each step gets its own try/catch (#1241): the three used to share one, so a throw
+			// from cleanup_old_backups() silently skipped both maybe_cleanup_pre_update_snapshots()
+			// and the remote pass entirely -- and every run, since RetentionPassRunner only wires
+			// backupridge_retention_error's job-log listener inside process(), reached from a
+			// successful start() call. Before this, the same throw's do_action() landed with no
+			// listener attached and was recorded only in RetentionErrorNotifier's admin-notice
+			// transient, leaving the job's own View Log completely silent (#680 runs 45-47).
+			$post_completion_scheduler = \BackupRidge\Core\Plugin::get_scheduler();
+			if ( null !== $post_completion_scheduler ) {
+				try {
 					$post_completion_scheduler->cleanup_old_backups();
-					$post_completion_scheduler->maybe_cleanup_pre_update_snapshots( $job );
+				} catch ( \Throwable $e ) {
+					$this->log_post_completion_tail_error( $job_id, 'cleanup_old_backups', $e );
 				}
+				try {
+					$post_completion_scheduler->maybe_cleanup_pre_update_snapshots( $job );
+				} catch ( \Throwable $e ) {
+					$this->log_post_completion_tail_error( $job_id, 'maybe_cleanup_pre_update_snapshots', $e );
+				}
+			}
+			try {
 				( new RetentionPassRunner( $this->storage_manager, $this->status ) )->start( $job );
 			} catch ( \Throwable $e ) {
-				\do_action( 'backupridge_retention_error', $e->getMessage() );
+				$this->log_post_completion_tail_error( $job_id, 'RetentionPassRunner::start', $e );
 			}
 
 			// Clear resumption checkpoints so a stale re-execution cannot
@@ -1255,6 +1271,33 @@ class BackupEngine {
 				\__( 'Checkpoint data did not match the expected structure after the version change; resetting the affected state so the backup can continue safely.', 'backupridge' )
 			);
 		}
+	}
+
+	/**
+	 * Record a post-completion tail step's failure (#1241) to the job's own log.
+	 *
+	 * The tail's do_action( 'backupridge_retention_error', ... ) call is kept alongside this so
+	 * {@see \BackupRidge\Storage\RetentionErrorNotifier}'s admin-notice transient still picks it
+	 * up, but that action alone is not enough: RetentionPassRunner only attaches its own job-log
+	 * listener for it inside process(), reached solely via a successful start() call. A throw
+	 * from cleanup_old_backups() or maybe_cleanup_pre_update_snapshots() -- both of which run
+	 * before RetentionPassRunner is even constructed -- previously fired that action with no
+	 * listener attached, so the failure never reached the job's View Log.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string     $job_id Job ID whose log receives the failure.
+	 * @param string     $step   Which post-completion step failed (for the log line).
+	 * @param \Throwable $e      The caught exception.
+	 * @return void
+	 */
+	private function log_post_completion_tail_error( string $job_id, string $step, \Throwable $e ): void {
+		$this->status->log(
+			$job_id,
+			'error',
+			\sprintf( 'Post-completion %s failed: %s', $step, $e->getMessage() )
+		);
+		\do_action( 'backupridge_retention_error', $e->getMessage() );
 	}
 
 	/**

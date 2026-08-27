@@ -92,7 +92,7 @@
           }
           var pct = typeof data.overall_progress === 'number' ? Math.round(data.overall_progress) : null;
           updateStatus(statusEl, null !== pct
-            ? t('snapshotInProgressPct', 'Creating restore point… (%d%%)').replace('%d', String(pct))
+            ? t('snapshotInProgressPct', 'Creating restore point… (%d%)').replace('%d', String(pct))
             : t('snapshotInProgress', 'Creating restore point…'));
           setTimeout(tick, POLL_INTERVAL_MS);
         },
@@ -218,7 +218,10 @@
       event.preventDefault();
       event.stopPropagation();
       requestSnapshot(
-        [ { type: 'theme', slug: slug || '', name: slug || '' } ],
+        // name intentionally omitted: PreUpdateSnapshotManager resolves the theme's real
+        // display name server-side from the slug (#1251) -- hardcoding the slug here would
+        // permanently shadow that lookup, since it's a non-empty `name`.
+        [ { type: 'theme', slug: slug || '', name: '' } ],
         themeUpdateBtn,
         function(proceed) {
           if (proceed) replayClick(themeUpdateBtn);

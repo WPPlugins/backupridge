@@ -104,6 +104,7 @@
       this.initApplyRecommendedSettingsNoticeButtons();
       this.initSetupGuideLanding();
       this.initReviewRequestNotice();
+      this.initSiteRescuedNotice();
     },
 
     /**
@@ -125,6 +126,27 @@
           BackupridgeAdmin.Core.ajax('backupridge_dismiss_review_request', { reason: reason }, function() {});
         });
       }
+    },
+
+    /**
+     * "Site rescued" notice (#1013, part of self-healing epic #1009): can appear on
+     * any BackupRidge admin page (server-side gated by SiteRescuedNotice::should_show()),
+     * so this lives in core.js rather than backupridge-dashboard.js.
+     */
+    initSiteRescuedNotice: function() {
+      var notice = document.getElementById('backupridge-site-rescued-notice');
+      if (!notice) {
+        return;
+      }
+      var button = notice.querySelector('[data-backupridge-dismiss-rescue]');
+      if (!button) {
+        return;
+      }
+      button.addEventListener('click', function() {
+        var jobId = notice.getAttribute('data-job-id');
+        notice.parentNode.removeChild(notice);
+        BackupridgeAdmin.Core.ajax('backupridge_dismiss_site_rescued', { job_id: jobId }, function() {});
+      });
     },
 
     /**

@@ -11,6 +11,8 @@
 
 namespace BackupRidge\Utils;
 
+use BackupRidge\Core\RescueRecordStore;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -133,7 +135,10 @@ class WebhookPayloadBuilder {
 	 * @return string JSON string for {@see wp_remote_post()} body.
 	 */
 	public static function encode_job( string $format, array $job ): string {
-		$format   = self::normalize_format( $format );
+		$format = self::normalize_format( $format );
+		if ( 'site_rescued' === ( $job['status'] ?? '' ) ) {
+			return self::encode_site_rescued( $format, $job );
+		}
 		$duration = self::job_duration_seconds( $job );
 		$size     = self::job_total_size_bytes( $job );
 		$payload  = [
@@ -181,6 +186,61 @@ class WebhookPayloadBuilder {
 			\__( 'Site', 'backupridge' ),
 			$site
 		);
+		$content = self::truncate_discord_content( $content );
+		return (string) \wp_json_encode( [ 'content' => $content ] );
+	}
+
+	/**
+	 * JSON body for a `site_rescued` event (#1013, part of epic #1009): an automatic
+	 * loopback rollback (#1010) or crash-sentinel plugin deactivation (#1011). Kept
+	 * separate from {@see encode_job()}'s normal branch since size/duration are
+	 * meaningless here and the message should name what broke and what was done about it.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string               $format Already-normalized format.
+	 * @param array<string, mixed> $job    Job array merged with mechanism/action_taken/target.
+	 * @return string JSON string for {@see wp_remote_post()} body.
+	 */
+	private static function encode_site_rescued( string $format, array $job ): string {
+		$job_id       = (string) ( $job['id'] ?? '' );
+		$mechanism    = (string) ( $job['mechanism'] ?? '' );
+		$action_taken = (string) ( $job['action_taken'] ?? '' );
+		$target       = is_array( $job['target'] ?? null ) ? $job['target'] : [];
+		$description  = RescueRecordStore::describe( $job );
+		$what_broke   = $description['what_broke'];
+		$action_label = $description['action_label'];
+
+		if ( self::FORMAT_GENERIC === $format ) {
+			return (string) \wp_json_encode(
+				[
+					'job_id'       => $job_id,
+					'status'       => 'site_rescued',
+					'mechanism'    => $mechanism,
+					'action_taken' => $action_taken,
+					'target'       => $target,
+					'timestamp'    => \time(),
+				]
+			);
+		}
+
+		$site = \home_url( '/' );
+		$body = \sprintf(
+			"%s: %s\n%s: %s\n%s: %s",
+			\__( 'What broke', 'backupridge' ),
+			$what_broke,
+			\__( 'Action taken', 'backupridge' ),
+			$action_label,
+			\__( 'Site', 'backupridge' ),
+			$site
+		);
+
+		if ( self::FORMAT_SLACK === $format ) {
+			$text = \sprintf( "*%s*\n%s", \__( 'BackupRidge rescued your site', 'backupridge' ), $body );
+			return (string) \wp_json_encode( [ 'text' => $text ] );
+		}
+
+		$content = \sprintf( "**%s**\n%s", \__( 'BackupRidge rescued your site', 'backupridge' ), $body );
 		$content = self::truncate_discord_content( $content );
 		return (string) \wp_json_encode( [ 'content' => $content ] );
 	}

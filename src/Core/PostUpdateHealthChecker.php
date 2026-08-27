@@ -294,7 +294,7 @@ class PostUpdateHealthChecker {
 		$targets  = is_array( $metadata['targets'] ?? null ) ? $metadata['targets'] : [];
 		$target   = $targets[0] ?? [];
 
-		RescueRecordStore::record(
+		$rescue_record = RescueRecordStore::record(
 			[
 				'job_id'       => $job_id,
 				'mechanism'    => 'loopback',
@@ -305,6 +305,20 @@ class PostUpdateHealthChecker {
 
 		$log_manager->log( $job_id, 'warning', \__( 'Auto-rollback: the site did not respond after this update, so BackupRidge restored the pre-update files automatically.', 'backupridge' ) );
 
-		\do_action( 'backupridge_send_webhook', array_merge( $job, [ 'status' => 'site_rescued' ] ) );
+		\do_action(
+			'backupridge_send_webhook',
+			array_merge(
+				$job,
+				[
+					'status'       => 'site_rescued',
+					'mechanism'    => $rescue_record['mechanism'],
+					'action_taken' => $rescue_record['action_taken'],
+					'target'       => $rescue_record['target'],
+				]
+			),
+			'site_rescued'
+		);
+
+		RescueEmailNotifier::send( $rescue_record, ( new SettingsManager() )->get_all() );
 	}
 }

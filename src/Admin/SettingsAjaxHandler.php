@@ -43,6 +43,7 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_dismiss_setup_strip', [ $this, 'handle_dismiss_setup_strip' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_offsite_card', [ $this, 'handle_dismiss_offsite_card' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_review_request', [ $this, 'handle_dismiss_review_request' ] );
+		\add_action( 'wp_ajax_backupridge_dismiss_site_rescued', [ $this, 'handle_dismiss_site_rescued' ] );
 		\add_action( 'wp_ajax_backupridge_save_onboarding_step', [ $this, 'handle_save_onboarding_step' ] );
 		\add_action( 'wp_ajax_backupridge_detect_host', [ $this, 'handle_detect_host' ] );
 		\add_action( 'wp_ajax_backupridge_apply_recommended_settings', [ $this, 'handle_apply_recommended_settings' ] );
@@ -834,6 +835,26 @@ class SettingsAjaxHandler extends AjaxHandler {
 			\delete_user_meta( $user_id, 'backupridge_review_request_snoozed_until' );
 		}
 
+		$this->send_success( [ 'message' => \__( 'Preference saved.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Dismiss the "site rescued" notice (#1013, part of self-healing epic #1009) for
+	 * the current user only -- a rescue for a different job still shows to them, and
+	 * this dismissal has no effect on other users.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_site_rescued(): void {
+		\backupridge_verify_ajax_request();
+		$job_id = isset( $_POST['job_id'] ) ? \sanitize_text_field( \wp_unslash( $_POST['job_id'] ) ) : '';
+		if ( '' === $job_id ) {
+			$this->send_error( \__( 'Missing job_id parameter.', 'backupridge' ), 400 );
+			return;
+		}
+		\BackupRidge\Core\RescueRecordStore::dismiss( $job_id, \get_current_user_id() );
 		$this->send_success( [ 'message' => \__( 'Preference saved.', 'backupridge' ) ] );
 	}
 

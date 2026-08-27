@@ -15,7 +15,9 @@
   var fileList = [];
   var uploadedJobIds = [];
 
-  var ALLOWED_EXT = /\.zip$/i;
+  // .wpress (All-in-One WP Migration export) is accepted read-only for import (#1223/#1226);
+  // ZIP remains BackupRidge's own creation format.
+  var ALLOWED_EXT = /\.(zip|wpress)$/i;
 
   function tu(key, fallback) {
     return (typeof backupridgeAdmin !== 'undefined' && backupridgeAdmin.i18n && backupridgeAdmin.i18n[key])
@@ -70,7 +72,7 @@
         security: backupridgeAdmin.nonce || ''
       },
       filters: {
-        mime_types: [{ title: tu('plupload_filter_title_archives', 'Backup archives'), extensions: 'zip' }]
+        mime_types: [{ title: tu('plupload_filter_title_archives', 'Backup archives'), extensions: 'zip,wpress' }]
       }
     });
     uploader.bind('BeforeUpload', function(up, file) {
@@ -81,7 +83,7 @@
       var added = 0;
       files.forEach(function(file) {
         if (!ALLOWED_EXT.test(file.name)) {
-          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', fmtUploadOne(tu('upload_invalid_type', 'Invalid type: %s. Use .zip.'), file.name));
+          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', fmtUploadOne(tu('upload_invalid_type', 'Invalid type: %s. Use .zip or .wpress.'), file.name));
           up.removeFile(file);
           return;
         }

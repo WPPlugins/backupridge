@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.41.0
+Stable tag: 1.42.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -54,6 +54,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Scheduled backups** — Run backups automatically on a daily, weekly, or custom schedule via WP-Cron, with a REST endpoint available for triggering from an external system cron.
 * **Restore** — Restore from a local backup, remote storage, or an uploaded archive, with component-level selection (database, themes, plugins, uploads, core) so you only restore what you need.
 * **Site migration (receive)** — Bring another WordPress site into this one: upload its backup archive via Import Backup on the Dashboard (split/multi-part archives supported) and restore it — old domain URLs are replaced with this site's URL automatically. The Migrate admin page handles live site-to-site transfer (receiving a push sent from BackupRidge Pro, plus history).
+* **Import All-in-One WP Migration (`.wpress`) archives** — Upload an existing AIOWM export via Import Backup (or `wp backupridge import`) and restore it directly, with no size limit — unlike AIOWM's own free-tier 512 MB import cap. Database table prefixes and site URLs are remapped automatically during restore.
 * **WP-CLI discover/import** — `wp backupridge discover` scans for archives already placed under `wp-content/uploads/backupridge/backups/` (e.g. copied over via `scp`) and registers them in Backup History; `wp backupridge import <path>` does the same for a single archive file anywhere on disk. Both are the scriptable equivalent of the Dashboard's "Discover local backups" / "Import Backup" buttons — useful for disaster-recovery runbooks that rebuild a site entirely from the command line.
 * **WP-CLI remote orphan scan/delete** — `wp backupridge remote-orphans scan <provider-id>` lists archives on a remote storage destination that this site's Backup History no longer tracks, classified by likely cause; `wp backupridge remote-orphans delete <provider-id> <group-key>` removes one such group after confirmation (`--yes` to skip). The scriptable equivalent of the Dashboard's remote orphan scan, for agencies managing storage across many sites from the command line.
 * **Dashboard** — View backup status, history, progress, and logs. Start, stop, continue, or retry backups from the admin UI.
@@ -142,7 +143,7 @@ Scheduled backups, restore, and uploading each backup to several destinations at
 
 = I'm switching from All-in-One WP Migration — is there a size limit? =
 
-No. BackupRidge has no size caps on backups, imports, or restores in any version. Large sites are handled by splitting archives into numbered parts and resuming from checkpoints, not by limiting how much data you can move. Backups are standard ZIP archives that any unzip tool can open — there is no proprietary format. Existing `.wpress` archives can't be imported, though: start with a fresh BackupRidge backup of your site instead. Full walkthrough: [backupridge.com/docs/switching/aiowm](https://backupridge.com/docs/switching/aiowm).
+No. BackupRidge has no size caps on backups, imports, or restores in any version — including importing your existing All-in-One WP Migration export. Upload your site's `.wpress` file via Import Backup on the Dashboard (or `wp backupridge import` from the command line) and restore it directly: no 512 MB cap, and no upgrade required. Large `.wpress` files upload in resumable chunks and restore through the same checkpointed, resumable pipeline as a native BackupRidge archive, so total size is not bounded by any single request. Full walkthrough: [backupridge.com/docs/switching/aiowm](https://backupridge.com/docs/switching/aiowm).
 
 = How does archive splitting work? =
 
@@ -289,6 +290,19 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.42.0 =
+**Native `.wpress` import for AIOWM migrations, self-healing recovery notices, and restore reliability fixes.**
+
+* Feature: BackupRidge can now import `.wpress` files (All-in-One WP Migration exports) directly, free tier, with no size cap — no need to have AIOWM installed.
+* Feature: When a stalled or interrupted backup self-recovers, BackupRidge now sends a "site rescued" notice via the dashboard, email, and webhook.
+* Fix: On hosts where plugin activation runs as a different system user than the web server (for example an automated deploy that runs `wp plugin activate` as root), BackupRidge's backup/log/lock directories could end up unwritable to the live site, silently breaking uploads, `.wpress` imports, and remote storage connections until fixed manually. Activation now sets these directories up correctly regardless of which user runs it.
+* Fix: Restoring a database backup no longer fails with a duplicate-key error when `wp_options` rows already exist.
+* Fix: A cleanup-step failure right after a backup completes can no longer skip the retention pass that follows it.
+* Fix: Kill-window recovery pacing no longer resets from a single below-margin sample.
+* Fix: The restore points widget now has proper styling and no longer shows empty labels for some update targets.
+* Fix: Importing a `.wpress` file now shows the actual rejection reason, and BackupRidge stays active through a foreign-database import.
+* Fix: The pre-update snapshot progress no longer shows a doubled percent sign.
+
 = 1.41.0 =
 **Self-healing updates: a broken plugin/theme update now rolls itself back automatically, plus OAuth connection-method tracking, revocable storage access, and closes a silent retention gap.**
 
@@ -304,23 +318,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Security: Migrating a site over plain (unencrypted) HTTP now requires explicit confirmation before your migration key and site data are sent.
 * Security: Encryption keys can now be set via wp-config.php constants instead of only living in the database.
 
-= 1.40.0 =
-**Uses far less disk space during backups, adds pre-flight disk-space checks, and closes several ways remote-storage retention cleanup could silently get stuck.**
-
-* Feature: Backups now release each part's local copy as soon as it finishes uploading, so a backup no longer needs enough free disk space to hold the whole archive at once — just one part.
-* Feature: Backups and restores now check available disk space before starting, and warn before a storage destination runs out of quota.
-* Feature: Backup History now shows which backups your retention policy will delete next, and a capped or delayed cleanup pass now tells you about it instead of failing silently.
-* Fix: Fixed several ways remote-storage retention cleanup could get stuck partway through, leaving old backups undeleted instead of being cleared.
-* Fix: The Free build's database-export option no longer appears available when it can't actually run — that's a Premium feature.
-* Change: Tested up to WordPress 7.1.
-* Security: License validation responses are now cryptographically verified by default, not just logged.
-
-= 1.39.0 =
-**More truthful progress during the upload phase, plus a display fix for storage-provider names.**
-
-* Feature: The Dashboard now shows which part is uploading to which destination during the upload phase, plus an "Uploaded" progress row.
-* Fix: Progress, estimated time remaining, and speed shown during the upload phase now track real upload progress instead of jumping around or showing "Almost done" too early.
-* Fix: The overall progress bar no longer shows 100% until a backup has actually finished.
-* Fix: Log messages that reference a storage provider now show its proper name instead of an internal class name.
-
-For the complete version history (including 1.38.1 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.40.0 and earlier), see the plugin's SVN changelog.

@@ -15,14 +15,15 @@ defined( 'ABSPATH' ) || exit;
 /**
  * Validates uploaded archives and groups them into backup sets for restore.
  *
- * ZIP is the only accepted archive format (#729).
+ * ZIP is BackupRidge's own creation format (#729); .wpress (All-in-One WP Migration
+ * export) is accepted read-only for import (#1225's epic, #1223).
  *
  * @since 1.0.0
  */
 class UploadFinalizer {
 
 	/**
-	 * Validate a file: ZIP only (ZipArchive open).
+	 * Validate a file: ZIP (ZipArchive open) or .wpress (WpressReader header + variant check).
 	 *
 	 * @since 1.0.0
 	 *
@@ -37,6 +38,9 @@ class UploadFinalizer {
 		$ext = strtolower( pathinfo( $path, PATHINFO_EXTENSION ) );
 		if ( 'zip' === $ext ) {
 			return $this->validate_zip( $path );
+		}
+		if ( 'wpress' === $ext ) {
+			return $this->validate_wpress( $path );
 		}
 		return false;
 	}
@@ -57,6 +61,30 @@ class UploadFinalizer {
 			return false;
 		}
 		$zip->close();
+		return true;
+	}
+
+	/**
+	 * Validate a .wpress archive: the header sanity check plus the encrypted/multisite/
+	 * corrupt-variant check (#1225). Both are cheap even for a multi-GB archive --
+	 * {@see WpressReader::assert_supported()} walks entry headers via seeks rather than
+	 * reading content, so cost scales with entry count, not archive size.
+	 *
+	 * @since 1.41.0
+	 *
+	 * @param string $path Path to .wpress file.
+	 * @return bool True if the archive is a supported, structurally sound .wpress export.
+	 */
+	private function validate_wpress( string $path ): bool {
+		$reader = new WpressReader();
+		if ( ! $reader->validate_header( $path ) ) {
+			return false;
+		}
+		try {
+			$reader->assert_supported( $path );
+		} catch ( \RuntimeException $e ) {
+			return false;
+		}
 		return true;
 	}
 
