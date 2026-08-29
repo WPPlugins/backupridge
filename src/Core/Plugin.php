@@ -338,6 +338,12 @@ class Plugin {
 		// of silently losing whatever wasn't reached yet.
 		\add_action( \BackupRidge\Storage\RetentionPassRunner::RESUME_HOOK, [ $this, 'run_retention_pass_resume' ] );
 
+		// Watchdog re-entry for the whole post-completion tail (cleanup_old_backups(),
+		// maybe_cleanup_pre_update_snapshots(), and the retention pass) killed mid-flight
+		// (#1241): covers the window before RetentionPassRunner::start() is even reached,
+		// which the watchdog above cannot -- it only exists once that call has run.
+		\add_action( PostCompletionTailRunner::RESUME_HOOK, [ $this, 'run_post_completion_tail_resume' ] );
+
 		if ( wp_doing_ajax() ) {
 			// Initialize global dependencies for AjaxHandler.
 			$task_manager     = new \BackupRidge\Core\TaskManager();
@@ -983,6 +989,22 @@ class Plugin {
 	 */
 	public function run_retention_pass_resume( string $job_id ): void {
 		$runner = \BackupRidge\Storage\RetentionPassRunner::create_minimal();
+		if ( null !== $runner ) {
+			$runner->resume( $job_id );
+		}
+	}
+
+	/**
+	 * Watchdog re-entry for a post-completion tail that may have been killed mid-flight
+	 * (callback for {@see PostCompletionTailRunner::RESUME_HOOK}, #1241).
+	 *
+	 * @since 1.43.0
+	 *
+	 * @param string $job_id Job ID the tail belongs to.
+	 * @return void
+	 */
+	public function run_post_completion_tail_resume( string $job_id ): void {
+		$runner = PostCompletionTailRunner::create_minimal();
 		if ( null !== $runner ) {
 			$runner->resume( $job_id );
 		}

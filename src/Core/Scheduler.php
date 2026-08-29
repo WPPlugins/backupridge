@@ -1252,10 +1252,15 @@ class Scheduler {
 	 *
 	 * @since 1.30.0 Routed through {@see RetentionPolicy} so GFS and count mode share one
 	 *               keep/delete code path (#413).
+	 * @since 1.43.0 Accepts an optional per-job callback so a caller wrapping this in a
+	 *               kill-survival watchdog (#1241) can refresh its heartbeat between
+	 *               deletions instead of only before/after the whole call.
 	 *
+	 * @param callable|null $on_job_deleted Optional callback invoked after each pruned job's
+	 *                                      files (local + remote) and record are deleted.
 	 * @return void
 	 */
-	public function cleanup_old_backups(): void {
+	public function cleanup_old_backups( ?callable $on_job_deleted = null ): void {
 		[
 			'candidate_delete' => $candidate_delete,
 			'jobs_by_id'       => $jobs_by_id,
@@ -1285,6 +1290,9 @@ class Scheduler {
 
 		foreach ( $candidate_delete as $job_id ) {
 			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
+			if ( null !== $on_job_deleted ) {
+				$on_job_deleted();
+			}
 		}
 	}
 

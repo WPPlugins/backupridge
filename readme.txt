@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.42.0
+Stable tag: 1.42.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -289,6 +289,12 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.42.1 =
+**Retention and kill-window recovery reliability fixes.**
+
+* Fix: The post-completion retention cleanup step is now itself kill-survivable, so it can no longer be left permanently unreached for a job on a host that terminates the process mid-cleanup.
+* Fix: A kill observation that carries no new evidence no longer resets an in-progress kill-window recovery streak, so a real kill late in an otherwise clean run can no longer silently keep the learned window flat.
 
 = 1.42.0 =
 **Native `.wpress` import for AIOWM migrations, self-healing recovery notices, and restore reliability fixes.**

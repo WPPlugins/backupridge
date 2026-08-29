@@ -439,10 +439,13 @@ class HostPerformanceProfile {
 	 * Mirrors the down producer's caution rather than its mechanism: a single lucky
 	 * moment must not erase a real ceiling, so only a *sustained* streak of
 	 * hand-offs recorded while the tolerated window sits materially above the
-	 * current one (RECOVERY_MARGIN_MULTIPLIER) counts, and any valid kill
-	 * observation resets the streak -- even one that does not itself lower the
-	 * stored ceiling, since it is still proof the host does kill. Once the streak
-	 * reaches RECOVERY_STREAK_THRESHOLD the window is blended (not replaced) toward
+	 * current one (RECOVERY_MARGIN_MULTIPLIER) counts, and a kill observation that
+	 * genuinely tightens the stored ceiling resets the streak -- unambiguous proof
+	 * the host kills below where recovery had climbed to. A kill observation that
+	 * carries no new upper bound leaves the streak untouched instead (#1260): it is
+	 * silent on whether the current window still holds, not evidence against it, so
+	 * it must not erase counter-evidence recovery has already gathered. Once the
+	 * streak reaches RECOVERY_STREAK_THRESHOLD the window is blended (not replaced) toward
 	 * min(tolerated window, current window x RECOVERY_STEP_MULTIPLIER) via the same
 	 * 60/40 weighting as every other metric here, and the streak resets so the next
 	 * recovery step needs its own run. The step cap keeps a single streak from
@@ -496,6 +499,22 @@ class HostPerformanceProfile {
 	 * in a single step; repeated kills converge on the observed bound. Observations
 	 * outside MIN/MAX_KILL_WINDOW_CEILING_SECONDS are clamped and dropped respectively.
 	 *
+	 * A kill observation that carries no new upper bound (at or above what is already
+	 * stored) also leaves an in-progress counter-evidence recovery streak untouched
+	 * (#1260). It says nothing about whether the *current* window is still accurate --
+	 * it is silent on that question, not evidence against it -- so treating it as
+	 * proof the host kills there is unjustified. This matters in practice:
+	 * Scheduler::shrink_resume_interval_after_kill() reports the killed slice's
+	 * *budget*, which self-inflates well past the stored window over a healthy run's
+	 * successive hand-offs (ResumptionManager::adjust_interval()), so a real kill late
+	 * in an otherwise clean run routinely reports a ceiling far above the window it
+	 * can do nothing to inform. Zeroing the streak for that would silently discard
+	 * counter-evidence the same run had already gathered, for zero informational
+	 * gain -- the field failure mode #1260 was reopened over: the window stayed flat
+	 * across five full runs, most of them with no kill that ever registered on the
+	 * visible kill count either. A kill that genuinely tightens the ceiling still
+	 * resets the streak unconditionally, immediately below.
+	 *
 	 * @since 1.34.0
 	 *
 	 * @param float $seconds Seconds into the killed slice at which the host was last known to be running us.
@@ -507,19 +526,20 @@ class HostPerformanceProfile {
 		}
 		$seconds = max( self::MIN_KILL_WINDOW_CEILING_SECONDS, $seconds );
 
-		// Any valid kill observation breaks a counter-evidence recovery streak in
-		// progress (#1008), whether or not it lowers the stored ceiling further: it is
-		// still proof the host kills, which is exactly what recovery must stay
-		// cautious about.
-		\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
-
 		$existing = self::read( self::KILL_WINDOW_OPTION_KEY );
 		if ( null !== $existing && $seconds >= $existing ) {
 			// Carries no new upper bound. Deliberately does not refresh the freshness
-			// stamp either: the stored value is what would be re-blessed, and this
-			// observation is evidence against it, not for it.
+			// stamp, does not count as a sample, and -- #1260 -- does not reset an
+			// in-progress recovery streak: it is silent on whether the window is still
+			// accurate, not evidence against it.
 			return;
 		}
+
+		// A genuine tightening of the ceiling is unambiguous proof the host kills
+		// below where recovery had climbed to, so it breaks any counter-evidence
+		// recovery streak in progress (#1008).
+		\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
+
 		self::blend( self::KILL_WINDOW_OPTION_KEY, self::KILL_WINDOW_UPDATED_OPTION_KEY, $seconds );
 	}
 

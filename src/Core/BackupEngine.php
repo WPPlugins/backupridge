@@ -1080,30 +1080,34 @@ class BackupEngine {
 			// would have seen pre-#1192 only means one already-cleaned-up stem is briefly untrusted
 			// for the remote listing, not that anything is deleted or orphaned.
 			//
-			// Each step gets its own try/catch (#1241): the three used to share one, so a throw
-			// from cleanup_old_backups() silently skipped both maybe_cleanup_pre_update_snapshots()
-			// and the remote pass entirely -- and every run, since RetentionPassRunner only wires
-			// backupridge_retention_error's job-log listener inside process(), reached from a
-			// successful start() call. Before this, the same throw's do_action() landed with no
-			// listener attached and was recorded only in RetentionErrorNotifier's admin-notice
-			// transient, leaving the job's own View Log completely silent (#680 runs 45-47).
+			// Each step gets its own try/catch (#1241 original fix): the three used to share
+			// one, so a throw from cleanup_old_backups() silently skipped both
+			// maybe_cleanup_pre_update_snapshots() and the remote pass entirely -- and every
+			// run, since RetentionPassRunner only wires backupridge_retention_error's job-log
+			// listener inside process(), reached from a successful start() call. Before this,
+			// the same throw's do_action() landed with no listener attached and was recorded
+			// only in RetentionErrorNotifier's admin-notice transient, leaving the job's own
+			// View Log completely silent (#680 runs 45-47).
+			//
+			// That per-step try/catch only covers a thrown exception, not the field host's
+			// actual failure mode: a SIGKILL during cleanup_old_backups()'s inline remote
+			// deletions, with nothing thrown at all (#680 runs 45-58 -- 12 consecutive silent
+			// scheduled runs across 1.41.0/1.42.0). PostCompletionTailRunner wraps the whole
+			// tail in the same persisted-checkpoint-plus-WP-Cron-watchdog mechanism
+			// RetentionPassRunner already uses for the remote pass itself (#1146), one layer
+			// further out, so a kill anywhere in the tail -- not just inside the pass -- is
+			// re-entered instead of silently never finishing.
 			$post_completion_scheduler = \BackupRidge\Core\Plugin::get_scheduler();
 			if ( null !== $post_completion_scheduler ) {
+				( new PostCompletionTailRunner( $post_completion_scheduler, $this->storage_manager, $this->status, $this->task_manager ) )->start( $job );
+			} else {
+				// No scheduler available (edge case) -- fall back to running just the remote
+				// pass directly, matching pre-#1241 behavior for this unlikely path.
 				try {
-					$post_completion_scheduler->cleanup_old_backups();
+					( new RetentionPassRunner( $this->storage_manager, $this->status ) )->start( $job );
 				} catch ( \Throwable $e ) {
-					$this->log_post_completion_tail_error( $job_id, 'cleanup_old_backups', $e );
+					$this->log_post_completion_tail_error( $job_id, 'RetentionPassRunner::start', $e );
 				}
-				try {
-					$post_completion_scheduler->maybe_cleanup_pre_update_snapshots( $job );
-				} catch ( \Throwable $e ) {
-					$this->log_post_completion_tail_error( $job_id, 'maybe_cleanup_pre_update_snapshots', $e );
-				}
-			}
-			try {
-				( new RetentionPassRunner( $this->storage_manager, $this->status ) )->start( $job );
-			} catch ( \Throwable $e ) {
-				$this->log_post_completion_tail_error( $job_id, 'RetentionPassRunner::start', $e );
 			}
 
 			// Clear resumption checkpoints so a stale re-execution cannot
