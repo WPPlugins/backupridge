@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.42.1
+Stable tag: 1.42.2
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -290,6 +290,14 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.42.2 =
+**Retention reliability fixes.**
+
+* Fix: Scheduled retention cleanup now runs without a PHP error introduced by 1.42.1's kill-survivable cleanup change, restoring normal retention passes on every backup job.
+* Fix: Kill-window recovery could stop advancing on a healthy host once its slices settled into a steady cadence, even though the host kept handing off cleanly.
+* Fix: A differential backup left with no restorable copy no longer keeps its full backup baseline exempt from retention indefinitely.
+* Fix: The Backup History "will be pruned next" badge now reflects the actual retention pass size, and count mode now also flags full backups kept only to protect a dependent differential.
+
 = 1.42.1 =
 **Retention and kill-window recovery reliability fixes.**
 
@@ -309,19 +317,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: Importing a `.wpress` file now shows the actual rejection reason, and BackupRidge stays active through a foreign-database import.
 * Fix: The pre-update snapshot progress no longer shows a doubled percent sign.
 
-= 1.41.0 =
-**Self-healing updates: a broken plugin/theme update now rolls itself back automatically, plus OAuth connection-method tracking, revocable storage access, and closes a silent retention gap.**
-
-* Feature: If an interactive plugin or theme update breaks the site, BackupRidge now detects it and automatically rolls back the update. A background auto-update that causes a fatal error is caught the same way, deactivating the plugin and restoring the site.
-* Feature: Storage destinations now remember whether they were connected via Quick Connect or your own OAuth app, so editing a connection shows the right option instead of defaulting to Quick Connect.
-* Feature: Deleting a Google Drive or Dropbox destination now offers to revoke BackupRidge's access to that account.
-* Feature: Rolling uploads now double-check each part's actual files before deleting it locally, not just a file count.
-* Fix: A pre-update snapshot could be deleted by retention even while a later backup still depended on it, or paired with an incomplete backup as its baseline — both are now prevented.
-* Fix: A backup job that should have been cleaned up could get stuck around remote-storage hiccups instead of being pruned.
-* Fix: WordPress's own Site Health check no longer triggers a false "critical" warning and a junk backup job.
-* Fix: A differential backup uploaded to a destination that never received its full backup now logs a warning instead of leaving an unrestorable copy.
-* Fix: Restored/imported backup files now get an unguessable filename, matching newly-created backups.
-* Security: Migrating a site over plain (unencrypted) HTTP now requires explicit confirmation before your migration key and site data are sent.
-* Security: Encryption keys can now be set via wp-config.php constants instead of only living in the database.
-
-For the complete version history (including 1.40.0 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.41.0 and earlier), see the plugin's SVN changelog.

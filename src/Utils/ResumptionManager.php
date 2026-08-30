@@ -606,6 +606,19 @@ class ResumptionManager {
 			// window, where -- being capped by the very budget that produced it -- it
 			// could only ever ratchet the slice budget down.
 			HostPerformanceProfile::record_tolerated_window_sample( $elapsed );
+		} else {
+			// Still a voluntary hand-off, just not one that also cleared the growth
+			// threshold above -- and the threshold above is exactly what starved
+			// kill-window recovery in the field (#1287): it self-inflates by up to
+			// 1.05x its own triggering elapsed on every firing (next resume_interval =
+			// 1.5x elapsed, next threshold = 0.7x that), so once a host's slices settle
+			// into a steady cadence rather than growing every single time, qualifying
+			// hand-offs become rare within one or two firings per run even though the
+			// host keeps handing off cleanly. Recovery's own gate already runs off the
+			// standing tolerated window rather than this sample's value (#1260), so this
+			// hand-off is equally valid counter-evidence -- the host did not kill us --
+			// without needing to also produce a tolerated-window value observation.
+			HostPerformanceProfile::record_kill_window_recovery_tick();
 		}
 
 		// Step 2: Recent activity → enforce at least resume_interval_min (respects admin setting).

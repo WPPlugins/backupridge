@@ -88,7 +88,7 @@ final class RetentionPreviewBuilder {
 	 *                                                                                 the only partition the effective policy currently
 	 *                                                                                 governs. Reserved for per-schedule preview (#415);
 	 *                                                                                 not used by any caller yet.
-	 * @return array<int, array{job_id:string, date:int, size:int, status:string, reason:string}>
+	 * @return array<int, array{job_id:string, date:int, size:int, status:string, reason:string, next_pass:bool}>
 	 */
 	public function preview( array $spec, \DateTimeZone $tz, ?string $schedule_id = null ): array {
 		$result    = $this->task_manager->list_jobs( 1, 1000 );
@@ -171,13 +171,52 @@ final class RetentionPreviewBuilder {
 			}
 
 			$rows[] = [
-				'job_id' => $job_id,
-				'date'   => $run['ts'],
-				'size'   => (int) ( $job_row['archive_total_bytes'] ?? 0 ),
-				'status' => $status,
-				'reason' => $reason,
+				'job_id'    => $job_id,
+				'date'      => $run['ts'],
+				'size'      => (int) ( $job_row['archive_total_bytes'] ?? 0 ),
+				'status'    => $status,
+				'reason'    => $reason,
+				'next_pass' => false,
 			];
 		}
+
+		// Deletion cap (#1055, #1198): mirrors Scheduler::compute_retention_delete_candidates()'s
+		// cap on this same global partition, read-only, so the History badge can distinguish
+		// "genuinely next pass" from "outside policy but deferred behind the cap" instead of
+		// claiming every STATUS_DELETE row is about to go. Honors the same
+		// backupridge_retention_allow_bulk_delete filter the live pass would, so a site that has
+		// disabled the cap sees an accurate preview; never fires backupridge_retention_error,
+		// since no pass actually ran here.
+		$delete_rows = \array_values(
+			\array_filter(
+				$rows,
+				static function ( array $row ): bool {
+					return self::STATUS_DELETE === $row['status'];
+				}
+			)
+		);
+		\usort(
+			$delete_rows,
+			static function ( array $a, array $b ): int {
+				return $a['date'] <=> $b['date'];
+			}
+		);
+		$delete_ids_oldest_first = \array_column( $delete_rows, 'job_id' );
+
+		$partition_size = \count( $runs );
+		$next_pass_ids  = $delete_ids_oldest_first;
+		if ( $partition_size > 0 && \count( $delete_ids_oldest_first ) > ( $partition_size * 0.5 ) ) {
+			$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $delete_ids_oldest_first, $runs );
+			if ( ! $allow_bulk ) {
+				$next_pass_ids = \array_slice( $delete_ids_oldest_first, 0, (int) \floor( $partition_size * 0.5 ) );
+			}
+		}
+		$next_pass_lookup = \array_fill_keys( $next_pass_ids, true );
+
+		foreach ( $rows as &$row ) {
+			$row['next_pass'] = isset( $next_pass_lookup[ $row['job_id'] ] );
+		}
+		unset( $row );
 
 		\usort(
 			$rows,

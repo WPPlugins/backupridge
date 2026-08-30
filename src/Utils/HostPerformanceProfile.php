@@ -473,12 +473,66 @@ class HostPerformanceProfile {
 
 		if ( $streak < self::RECOVERY_STREAK_THRESHOLD ) {
 			\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, $streak, false );
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log(
+					\sprintf(
+						'HostPerformanceProfile recovery streak advance=%d/%d kill_window=%.1f tolerated_window=%.1f',
+						$streak,
+						self::RECOVERY_STREAK_THRESHOLD,
+						$existing,
+						$tolerated
+					)
+				);
+			}
 			return;
 		}
 
 		\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
 		$target = min( $tolerated, $existing * self::RECOVERY_STEP_MULTIPLIER, self::MAX_KILL_WINDOW_CEILING_SECONDS );
 		self::blend( self::KILL_WINDOW_OPTION_KEY, self::KILL_WINDOW_UPDATED_OPTION_KEY, $target );
+
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'HostPerformanceProfile recovery step kill_window %.1f -> %.1f (target=%.1f, tolerated=%.1f)',
+					$existing,
+					(float) self::read( self::KILL_WINDOW_OPTION_KEY ),
+					$target,
+					$tolerated
+				)
+			);
+		}
+	}
+
+	/**
+	 * Tick the counter-evidence recovery streak for a voluntary hand-off that did not
+	 * also qualify as a tolerated-window sample (#1287).
+	 *
+	 * The record_tolerated_window_sample() method already ticks recovery for a
+	 * deadline-bound slice, as a side effect of recording that slice's elapsed time as a *value*
+	 * observation. But recovery's gate (maybe_recover_kill_window()) has run off the
+	 * standing tolerated window, not the incoming sample, since #1260 -- the sample is
+	 * merely evidence that a slice completed without a kill. Restricting that tick to
+	 * only deadline-bound slices tied its cadence to
+	 * ResumptionManager::adjust_interval()'s elapsed >= 0.7x resume_interval gate,
+	 * which self-inflates by up to 1.05x its own triggering elapsed on every firing:
+	 * each sample raises the bar the next slice's elapsed must clear, so on a host
+	 * whose slices settle into a steady cadence rather than growing every single time,
+	 * qualifying hand-offs became rare within one or two firings per run -- starving
+	 * the streak even while the host kept handing off cleanly for hundreds of slices
+	 * (#1287 field data: kill window pinned at 122s across four full runs, resume
+	 * intervals reaching 248s). Any voluntary hand-off is equally valid counter-evidence
+	 * -- the host did not kill us -- so this method lets ResumptionManager tick the
+	 * streak for the hand-offs that don't happen to also produce a value observation,
+	 * making recovery's pace depend on hand-off frequency alone rather than on the
+	 * interval mechanics.
+	 *
+	 * @since 1.42.2
+	 *
+	 * @return void
+	 */
+	public static function record_kill_window_recovery_tick(): void {
+		self::maybe_recover_kill_window();
 	}
 
 	/**
@@ -538,7 +592,19 @@ class HostPerformanceProfile {
 		// A genuine tightening of the ceiling is unambiguous proof the host kills
 		// below where recovery had climbed to, so it breaks any counter-evidence
 		// recovery streak in progress (#1008).
+		$reset_streak = (int) \get_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0 );
 		\update_option( self::KILL_WINDOW_RECOVERY_STREAK_OPTION_KEY, 0, false );
+
+		if ( $reset_streak > 0 && \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'HostPerformanceProfile recovery streak reset (was %d) -- lowering kill observation seconds=%.1f existing=%.1f',
+					$reset_streak,
+					$seconds,
+					$existing ?? -1.0
+				)
+			);
+		}
 
 		self::blend( self::KILL_WINDOW_OPTION_KEY, self::KILL_WINDOW_UPDATED_OPTION_KEY, $seconds );
 	}

@@ -63,6 +63,18 @@ class BackupListAjaxHandler extends AjaxHandler {
 	private array $retention_will_delete_map = [];
 
 	/**
+	 * Job id => true for a job inside $retention_will_delete_map that also falls inside the
+	 * deletion cap {@see \BackupRidge\Core\Scheduler::compute_retention_delete_candidates()}
+	 * applies to the same global partition (#1055) -- i.e. one the very next cleanup pass will
+	 * actually delete, not merely one currently outside the policy (#1198). A strict subset of
+	 * $retention_will_delete_map: a job can be outside the policy without being in this pass's
+	 * capped batch when a backlog exists.
+	 *
+	 * @var array<string, true>
+	 */
+	private array $retention_next_pass_map = [];
+
+	/**
 	 * Register wp_ajax hooks for backup list, download, upload, and scan endpoints.
 	 *
 	 * @return void
@@ -369,6 +381,10 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 *
 	 * @since 1.35.0
 	 * @since 1.40.0 Populates $retention_will_delete_map in both count and GFS mode (#1091).
+	 * @since 1.44.0 Populates $retention_next_pass_map with the capped subset of the delete set
+	 *               (#1198), and surfaces the 'protected_baseline' tier in count mode too --
+	 *               previously GFS-only, leaving a full kept only by a differential's baseline
+	 *               dependency unannotated next to its badged differentials.
 	 *
 	 * @return array<string, string> job_id => 'daily'|'weekly'|'monthly'|'yearly'|'protected_baseline'.
 	 */
@@ -380,6 +396,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$runs    = $builder->preview( $spec, \wp_timezone() );
 
 		$this->retention_will_delete_map = [];
+		$this->retention_next_pass_map   = [];
 
 		$map = [];
 		foreach ( $runs as $run ) {
@@ -387,20 +404,26 @@ class BackupListAjaxHandler extends AjaxHandler {
 
 			if ( RetentionPreviewBuilder::STATUS_DELETE === $run['status'] ) {
 				$this->retention_will_delete_map[ $job_id ] = true;
-				continue;
-			}
-
-			if ( 'gfs' !== $policy['mode'] ) {
+				if ( ! empty( $run['next_pass'] ) ) {
+					$this->retention_next_pass_map[ $job_id ] = true;
+				}
 				continue;
 			}
 
 			$reason = (string) $run['reason'];
 			$tier   = $this->map_retention_reason_to_tier( $reason );
-			if ( null !== $tier ) {
-				$map[ $job_id ] = $tier;
-				if ( 'protected_baseline' === $tier && 0 === \strpos( $reason, RetentionPreviewBuilder::REASON_PROTECTED_BASELINE_PREFIX ) ) {
-					$this->retention_reason_map[ $job_id ] = $reason;
-				}
+			if ( null === $tier ) {
+				continue;
+			}
+			// Outside GFS mode, only the protected-baseline tier is worth badging: it explains
+			// why a full sits unmarked next to differentials the delete-set badge above already
+			// flags, while the daily/weekly/monthly/yearly tiers have no meaning without GFS.
+			if ( 'protected_baseline' !== $tier && 'gfs' !== $policy['mode'] ) {
+				continue;
+			}
+			$map[ $job_id ] = $tier;
+			if ( 'protected_baseline' === $tier && 0 === \strpos( $reason, RetentionPreviewBuilder::REASON_PROTECTED_BASELINE_PREFIX ) ) {
+				$this->retention_reason_map[ $job_id ] = $reason;
 			}
 		}
 		return $map;
@@ -703,10 +726,16 @@ class BackupListAjaxHandler extends AjaxHandler {
 			: null;
 
 		// Retention delete marker (#1091): true when the current effective policy -- count or
-		// GFS -- would delete this run on its next cleanup pass. Never true for a pinned,
-		// protected-baseline, or newest-full-backup row; those resolve to STATUS_KEEP in
+		// GFS -- has this run outside its keep set. Never true for a pinned, protected-baseline,
+		// or newest-full-backup row; those resolve to STATUS_KEEP in
 		// RetentionPreviewBuilder::preview() before build_retention_tier_map() ever sees them.
 		$job['retention_will_delete'] = '' !== $job_id && isset( $this->retention_will_delete_map[ $job_id ] );
+
+		// Retention next-pass marker (#1198): a strict subset of retention_will_delete -- true
+		// only when this run also falls inside the 50% deletion cap (#1055), i.e. the very next
+		// cleanup pass will actually delete it. A backlogged row can be outside the policy
+		// (retention_will_delete true) without being next in line yet.
+		$job['retention_next_pass'] = '' !== $job_id && isset( $this->retention_next_pass_map[ $job_id ] );
 
 		return $job;
 	}

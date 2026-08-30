@@ -409,9 +409,11 @@ class TaskManager {
 	 * eligible for pruning once a newer baseline supersedes it and its dependents are gone.
 	 *
 	 * Precise per-stream protection is used for jobs tagged with `incremental_baseline_id`
-	 * (post-#341). Pre-#341 legacy increments (no baseline id) fall back to the original
-	 * time-ordered "protect the nearest earlier full" heuristic (#328) — over-protecting at
-	 * worst, which is always safe. Consumers: Scheduler (retention), StorageManager (remote
+	 * (post-#341), and only while that differential still has a surviving archive -- local or
+	 * remote (#1194); a fileless differential record can no longer be restored, so it must not
+	 * keep pinning its baseline. Pre-#341 legacy increments (no baseline id) fall back to the
+	 * original time-ordered "protect the nearest earlier full" heuristic (#328) — over-protecting
+	 * at worst, which is always safe. Consumers: Scheduler (retention), StorageManager (remote
 	 * prune), BackupListAjaxHandler (manual delete, #343).
 	 *
 	 * @since 1.29.0
@@ -466,6 +468,7 @@ class TaskManager {
 				'time'        => (int) ( $job['backup_start_time'] ?? $job['created_at'] ?? 0 ),
 				'role'        => self::get_incremental_role( $job ),
 				'baseline_id' => isset( $job['incremental_baseline_id'] ) ? (string) $job['incremental_baseline_id'] : '',
+				'has_archive' => self::job_has_any_archive( $job ),
 			];
 		}
 
@@ -476,8 +479,13 @@ class TaskManager {
 		// (a full run tags itself) does not self-protect — only a *differential* dependent does.
 		// When more than one differential depends on the same baseline, attribute protection to
 		// the newest one (#416) — the most relevant "required by" date to surface to the user.
+		// A differential also must still be restorable-in-principle -- i.e. it has at least one
+		// surviving archive, local or remote -- or the "protection" is inverted: the record that
+		// justifies keeping the baseline can no longer itself be restored (#1194). Fileless
+		// differentials arise from the job-start local prune (#1101), "delete local after
+		// upload" (#627), or remote retention clearing remote_archives (#1105).
 		foreach ( $complete as $entry ) {
-			if ( 'differential' !== $entry['role'] || '' === $entry['baseline_id'] ) {
+			if ( 'differential' !== $entry['role'] || '' === $entry['baseline_id'] || ! $entry['has_archive'] ) {
 				continue;
 			}
 			if ( ! isset( $stem_by_id[ $entry['baseline_id'] ] ) ) {
@@ -522,6 +530,34 @@ class TaskManager {
 		}
 
 		return $protected;
+	}
+
+	/**
+	 * Whether a job still has at least one surviving archive -- a local file on disk or a
+	 * non-empty `remote_archives` map -- i.e. it is restorable-in-principle. Mirrors the
+	 * fileless condition `BackupListAjaxHandler::format_job_for_display()` already computes
+	 * for the History "No files" display (#1106), reused here to gate baseline protection (#1194).
+	 *
+	 * @since 1.42.2
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return bool
+	 */
+	private static function job_has_any_archive( array $job ): bool {
+		$archives = $job['archives'] ?? [];
+		if ( empty( $archives ) && ! empty( $job['archive_path'] ) && is_string( $job['archive_path'] ) ) {
+			$archives = [ $job['archive_path'] ];
+		}
+		if ( is_array( $archives ) ) {
+			foreach ( $archives as $path ) {
+				if ( is_string( $path ) && file_exists( $path ) ) {
+					return true;
+				}
+			}
+		}
+
+		$remote_archives = $job['remote_archives'] ?? [];
+		return ! empty( $remote_archives ) && is_array( $remote_archives );
 	}
 
 	/**

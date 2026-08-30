@@ -268,7 +268,7 @@ class Scheduler {
 		\add_action( 'backupridge_backup_monitor', [ $this, 'monitor_backup' ], 10, 1 );
 		\add_action( \BackupRidge\Storage\ParallelUploadCoordinator::WORKER_CRON_HOOK, [ $this, 'run_upload_worker' ], 10, 2 );
 		\add_action( 'backupridge_backup_watchdog', [ $this, 'run_watchdog' ] );
-		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_old_backups' ] );
+		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_old_backups' ], 10, 0 );
 		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_pre_update_snapshots' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_old_failed_jobs' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_orphaned_temp_dirs' ] );
@@ -285,7 +285,7 @@ class Scheduler {
 		// Fired by BackupEngine at the start of a run: the ideal moment to notice dead weight
 		// in the directory the job is about to write several GB into (#605).
 		\add_action( 'backupridge_sweep_orphaned_temp_dirs', [ $this, 'purge_orphaned_temp_dirs' ] );
-		\add_action( 'backupridge_retention_enforced', [ $this, 'cleanup_old_backups' ] );
+		\add_action( 'backupridge_retention_enforced', [ $this, 'cleanup_old_backups' ], 10, 0 );
 		\add_action( 'backupridge_health_check', [ $this, 'health_check' ] );
 		\add_filter( 'cron_request', [ $this, 'allow_cron_spawn_to_complete' ], 10, 2 );
 	}

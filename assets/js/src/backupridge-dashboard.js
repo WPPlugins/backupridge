@@ -2615,13 +2615,18 @@
       var retentionTierBadge = (job.retention_tier && retentionTierLabels[job.retention_tier])
         ? '<span class="backupridge-badge backupridge-badge--retention-tier backupridge-badge--retention-tier-' + job.retention_tier.replace(/_/g, '-') + '"' + retentionTierTitle + '>' + domEscapeHtml(retentionTierLabels[job.retention_tier]) + '</span>'
         : '';
-      // Retention delete marker (#1091): the current effective policy -- count or GFS -- would
-      // remove this run on its next cleanup pass. Muted styling distinguishes it from the keep
-      // badges above; never set on a pinned, protected-baseline, or newest-full row (see
-      // BackupListAjaxHandler::format_job_for_display()).
-      var retentionDeleteBadge = job.retention_will_delete
-        ? '<span class="backupridge-badge backupridge-badge--retention-delete" title="' + domEscapeAttr(t('retention_will_delete_title', 'The current retention policy will remove this backup on its next cleanup pass')) + '">' + domEscapeHtml(t('retention_will_delete', 'Will be pruned next')) + '</span>'
-        : '';
+      // Retention delete marker (#1091, split into two states by #1198): the current effective
+      // policy -- count or GFS -- has this run outside its keep set. When it also falls inside
+      // the 50% deletion cap (#1055) it is genuinely up next; a backlogged row outside the
+      // policy but behind the cap is only queued, not next. Muted styling distinguishes both
+      // from the keep badges above; never set on a pinned, protected-baseline, or newest-full
+      // row (see BackupListAjaxHandler::format_job_for_display()).
+      var retentionDeleteBadge = '';
+      if (job.retention_next_pass) {
+        retentionDeleteBadge = '<span class="backupridge-badge backupridge-badge--retention-delete backupridge-badge--retention-delete-next" title="' + domEscapeAttr(t('retention_will_delete_title', 'The current retention policy will remove this backup on its next cleanup pass')) + '">' + domEscapeHtml(t('retention_will_delete', 'Will be pruned next')) + '</span>';
+      } else if (job.retention_will_delete) {
+        retentionDeleteBadge = '<span class="backupridge-badge backupridge-badge--retention-delete backupridge-badge--retention-delete-queued" title="' + domEscapeAttr(t('retention_queued_title', 'Outside the current retention policy -- will be removed by an upcoming cleanup pass once the deletion cap allows it')) + '">' + domEscapeHtml(t('retention_queued', 'Queued for deletion')) + '</span>';
+      }
       var sizeTitleAttr = ptsTitle ? ' title="' + domEscapeAttr(ptsTitle) + '"' : '';
       row.innerHTML =
         '<td><input type="checkbox" class="backupridge-history-row-select" data-job-id="' + job.id + '" aria-label="' + t('select_backup_row', 'Select') + '"></td>' +

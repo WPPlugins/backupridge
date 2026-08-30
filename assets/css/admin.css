@@ -426,7 +426,10 @@ a.backupridge-btn--secondary:focus-visible {
   color: var(--backupridge-warning);
 }
 
-/* ── Retention "will be pruned next" marker in backup history (#1091) ── */
+/* ── Retention delete markers in backup history (#1091, split into two states by #1198):
+   "next pass" (inside the 50% deletion cap, #1055) reads stronger than "queued" (outside the
+   policy but deferred behind the cap), so a backlog can't make every deletable row look equally
+   imminent. ── */
 .backupridge-badge--retention-delete {
   font-size: var(--backupridge-font-small);
   font-weight: 600;
@@ -434,6 +437,14 @@ a.backupridge-btn--secondary:focus-visible {
   text-transform: none;
   padding: 1px var(--backupridge-space-sm);
   vertical-align: baseline;
+}
+
+.backupridge-badge--retention-delete-next {
+  background: var(--backupridge-warning-light);
+  color: var(--backupridge-warning);
+}
+
+.backupridge-badge--retention-delete-queued {
   background: var(--backupridge-bg-hover);
   color: var(--backupridge-text-secondary);
 }
