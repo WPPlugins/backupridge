@@ -319,6 +319,36 @@ class UploadWorker {
 			throw new ResumptionRequiredException( 'Upload worker deferring destination retry.' );
 		};
 
+		// StorageManager::upload_all() fires this action on a clean finish regardless of caller,
+		// but the coordinating BackupEngine request -- the only place that normally listens for it
+		// -- never runs inside a worker request. Without a listener here, a destination a worker
+		// finishes on its own is invisible at INFO level: only the in-process fallback path
+		// (#996) or the sequential path ever produced this line, so a worker's own success (the
+		// common case) went unrecorded (#1297).
+		\add_action(
+			'backupridge_upload_provider_completed',
+			function ( string $provider_id, int $uploaded, int $total, int $bytes, array $meta = [] ) use ( $job_id, $destination ): void {
+				if ( $provider_id !== $destination ) {
+					return;
+				}
+				$this->status->log(
+					$job_id,
+					'info',
+					\sprintf(
+						/* translators: 1: destination id, 2: parts uploaded, 3: total parts, 4: total size, 5: duration */
+						\__( 'Upload: %1$s completed -- %2$d/%3$d parts, %4$s in %5$s', 'backupridge' ),
+						$provider_id,
+						$uploaded,
+						$total,
+						\size_format( $bytes, 2 ),
+						DurationFormatter::format_seconds( (int) ( $meta['seconds'] ?? 0 ) )
+					)
+				);
+			},
+			10,
+			5
+		);
+
 		$single_destination                        = $job;
 		$single_destination['remote_destinations'] = [ $destination ];
 

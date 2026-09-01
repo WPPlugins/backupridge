@@ -1507,7 +1507,7 @@ class FileBackup {
 			// this point on reports the file phase as done rather than in progress (#740).
 			$this->status->preserve_file_phase_session_totals();
 
-			$this->verify_archive_entry_count( $job_id, $handler, $archive_path, $paths, $files_added_total, $embedded_files, $db_entries_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $files_skipped_total, $job, array_keys( $component_index ), $identity_entry_names );
+			$this->verify_archive_entry_count( $job_id, $handler, $archive_path, $paths, $files_added_total, $embedded_files, $db_entries_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $files_skipped_total, $job, array_keys( $component_index ), $identity_entry_names, (int) ( $checkpoints['unfinished_close_kills'] ?? 0 ) );
 
 			// The identity manifests fed into the embed step and verification above are
 			// no longer needed on disk once a successful run has used them, mirroring the
@@ -1567,13 +1567,17 @@ class FileBackup {
 	 * @param string[]                $identity_entry_names Archive entry names the identity manifests
 	 *                                                     themselves were embedded under, excluded from the
 	 *                                                     identity comparison as metadata rather than content (#885).
+	 * @param int                     $unfinished_close_kills Host kills detected mid-part-close this backup
+	 *                                                     (consumed close markers), counted by
+	 *                                                     log_unfinished_close() whether or not their
+	 *                                                     replayed entries could be measured (#1031).
 	 * @return void
 	 * @throws \RuntimeException When the archive contains fewer entries than were tracked as added,
 	 *                          by more than re-archiving after an interrupted hand-off can explain,
 	 *                          when the part paths themselves cannot be trusted (#730), or when a
 	 *                          specific tracked file is not present in the archive by name (#885).
 	 */
-	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, string $archive_path, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0, int $rearchive_allowance = 0, int $files_skipped = 0, array $job = [], array $components = [], array $identity_entry_names = [] ): void {
+	private function verify_archive_entry_count( string $job_id, ArchiveHandlerInterface $handler, string $archive_path, array $paths, int $files_added_total, $embedded_files, int $db_entries_added = 0, int $rearchive_allowance = 0, int $files_skipped = 0, array $job = [], array $components = [], array $identity_entry_names = [], int $unfinished_close_kills = 0 ): void {
 		// Rolling upload mode (#1095): every part was already uploaded and deleted locally
 		// as it closed, so there is nothing left on disk here to re-open, re-scan, or run
 		// the whole-archive identity check (#885) against in one pass. The count-only half
@@ -1711,20 +1715,35 @@ class FileBackup {
 			// extract to the same path on restore (last write wins), so this stays a
 			// warning rather than failing the backup, but it must read as an anomaly
 			// instead of folding into the same line a clean match would produce.
-			$this->status->log(
-				$job_id,
-				LogManager::LEVEL_WARNING,
-				sprintf(
-					/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: surplus entry count, 5: entries a killed slice re-archived, 6: breakdown of what the expected entries are */
-					__( 'Archive verification: found %1$d/%2$d archive entries across %3$d part(s) -- %4$d more than expected (%6$s). This usually means a resumption slice was killed and its entries were re-archived on retry (%5$d such entries were recorded for this backup); restore is not expected to be affected (duplicate ZIP entries extract to the same path), but the surplus was not otherwise investigated.', 'backupridge' ),
-					$verified_entries,
-					$expected_entries,
-					count( $paths ),
-					$verified_entries - $expected_entries,
-					$rearchive_allowance,
-					$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
-				)
+			$surplus = $verified_entries - $expected_entries;
+			$message = sprintf(
+				/* translators: 1: entries found, 2: entries expected, 3: number of archive parts, 4: surplus entry count, 5: entries a killed slice re-archived, 6: breakdown of what the expected entries are */
+				__( 'Archive verification: found %1$d/%2$d archive entries across %3$d part(s) -- %4$d more than expected (%6$s). This usually means a resumption slice was killed and its entries were re-archived on retry (%5$d such entries were recorded for this backup); restore is not expected to be affected (duplicate ZIP entries extract to the same path), but the surplus was not otherwise investigated.', 'backupridge' ),
+				$verified_entries,
+				$expected_entries,
+				count( $paths ),
+				$surplus,
+				$rearchive_allowance,
+				$this->describe_archive_entry_composition( $expected_entries, $db_entries_added, $metadata_entries )
 			);
+			// The recorded-entry counter only sees replays the resume could measure;
+			// a kill that left its part unreadable, or whose entries were already
+			// checkpointed before the close, contributes 0 to it. When the run
+			// recorded such kills, saying so keeps the warning from blaming its
+			// usual cause and then denying it applies (#1031).
+			if ( $surplus > $rearchive_allowance && $unfinished_close_kills > 0 ) {
+				$message .= ' ' . sprintf(
+					/* translators: %d: number of slices the host killed while an archive part close was in progress */
+					_n(
+						'This backup also recorded %d slice killed by the host while an archive part close was in progress; entries re-archived after such a kill are not individually counted and most likely account for the surplus.',
+						'This backup also recorded %d slices killed by the host while an archive part close was in progress; entries re-archived after such kills are not individually counted and most likely account for the surplus.',
+						$unfinished_close_kills,
+						'backupridge'
+					),
+					$unfinished_close_kills
+				);
+			}
+			$this->status->log( $job_id, LogManager::LEVEL_WARNING, $message );
 			return;
 		}
 
@@ -3026,6 +3045,14 @@ class FileBackup {
 		if ( null === $uncounted ) {
 			return;
 		}
+
+		// Every consumed marker is one detected host kill, counted regardless of
+		// whether the measurement below could attribute entries to it -- an
+		// unreadable killed part or entries checkpointed before the close both
+		// measure 0, and the verification surplus warning needs to know those
+		// kills happened to avoid denying its own stated cause (#1031).
+		$checkpoints['unfinished_close_kills'] = (int) ( $checkpoints['unfinished_close_kills'] ?? 0 ) + 1;
+
 		$this->status->log(
 			$job_id,
 			'warning',
@@ -3048,9 +3075,8 @@ class FileBackup {
 		// earlier kill. Kept monotonic instead: a later measurement legitimately shrinks
 		// as the replay pays those entries off, and letting the allowance shrink with it
 		// would retract the correction that replay already earned.
-		$allowance                                 = max( (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $uncounted );
-		$checkpoints['rearchive_allowance']        = $allowance;
-		$checkpoints['rearchive_allowance_events'] = (int) ( $checkpoints['rearchive_allowance_events'] ?? 0 ) + 1;
+		$allowance                          = max( (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $uncounted );
+		$checkpoints['rearchive_allowance'] = $allowance;
 		$this->status->log(
 			$job_id,
 			'info',

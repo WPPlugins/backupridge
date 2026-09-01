@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.42.2
+Stable tag: 1.42.3
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -289,6 +289,12 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.42.3 =
+**Parallel-upload and surplus-warning reliability fixes.**
+
+* Fix: The parallel-upload coordinator could wrongly declare an actively-uploading worker dead on a slow or throttled host and burn its retry attempts relaunching it; it now also treats growing upload progress as proof the worker is still alive.
+* Fix: A retention "surplus" warning could name a killed-and-retried slice as the cause while its own recorded counter read zero; the counter now always reflects what actually happened, so the warning matches the log.
 
 = 1.42.2 =
 **Retention reliability fixes.**

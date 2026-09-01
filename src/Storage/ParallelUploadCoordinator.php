@@ -448,7 +448,18 @@ class ParallelUploadCoordinator {
 		$max_concurrent = self::max_concurrency();
 		$dispatched_any = false;
 		$last_heartbeat = 0;
-		$last_bytes     = $this->uploaded_bytes( $job_id, $destinations );
+
+		// Per-destination checkpoint baseline and the last time each one was observed to have
+		// grown. A worker that is demonstrably still landing parts is alive regardless of how
+		// stale its heartbeat looks (#1297) -- LVE-throttled hosts make a slow-but-uploading
+		// worker the *normal* state on exactly the hosts this coordinator targets, and heartbeat
+		// writes piggyback on the same blocking HTTP calls the throttle is slowing down.
+		$destination_bytes  = [];
+		$progress_last_seen = [];
+		foreach ( $destinations as $destination ) {
+			$destination_bytes[ $destination ] = $this->destination_uploaded_bytes( $job_id, $destination );
+		}
+		$last_bytes = \array_sum( $destination_bytes );
 
 		while ( true ) {
 			if ( null !== $abort_check && $abort_check() ) {
@@ -456,12 +467,13 @@ class ParallelUploadCoordinator {
 				throw new BackupAbortedException( 'Backup aborted by user.' );
 			}
 
-			$records   = $this->read_records( $job_id, $destinations );
-			$exhausted = [];
-			$fallback  = [];
-			$pending   = [];
-			$active    = 0;
-			$heartbeat = 0;
+			$records            = $this->read_records( $job_id, $destinations );
+			$exhausted          = [];
+			$exhausted_evidence = [];
+			$fallback           = [];
+			$pending            = [];
+			$active             = 0;
+			$heartbeat          = 0;
 			// True until some worker has actually reached the worker endpoint. While it holds, a
 			// worker that never reports in means dispatch itself is not working on this host
 			// (loopback blocked and cron not running), and the phase is better off sequential —
@@ -496,12 +508,20 @@ class ParallelUploadCoordinator {
 					continue;
 				}
 
-				if ( $this->is_worker_lost( $record ) ) {
+				$current_bytes = $this->destination_uploaded_bytes( $job_id, $destination );
+				if ( $current_bytes > ( $destination_bytes[ $destination ] ?? 0 ) ) {
+					$destination_bytes[ $destination ]  = $current_bytes;
+					$progress_last_seen[ $destination ] = \time();
+				}
+
+				if ( $this->is_worker_lost( $record, $progress_last_seen[ $destination ] ?? 0 ) ) {
 					$attempts = (int) ( $record['attempts'] ?? 0 );
 					if ( $attempts >= self::MAX_DISPATCH_ATTEMPTS ) {
-						$exhausted[] = $destination;
+						$exhausted[]                        = $destination;
+						$exhausted_evidence[ $destination ] = $current_bytes;
 						continue;
 					}
+					$this->log_liveness_evidence( $job_id, $destination, $record, $current_bytes );
 					$pending[] = $destination;
 					continue;
 				}
@@ -530,7 +550,7 @@ class ParallelUploadCoordinator {
 			// this host, and can finish the upload itself through the same sequential path a
 			// worker would have used (#996). Only a failure of that in-process attempt is terminal.
 			foreach ( $exhausted as $destination ) {
-				$this->begin_fallback( $job_id, $destination, $records[ $destination ] );
+				$this->begin_fallback( $job_id, $destination, $records[ $destination ], $exhausted_evidence[ $destination ] ?? 0 );
 				$fallback[] = $destination;
 			}
 
@@ -609,7 +629,34 @@ class ParallelUploadCoordinator {
 	}
 
 	/**
-	 * Total bytes the workers have checkpointed across their scoped upload states.
+	 * Bytes one destination's worker has checkpointed in its scoped upload state.
+	 *
+	 * @since 1.42.2
+	 *
+	 * @param string $job_id      Job ID.
+	 * @param string $destination Destination ID.
+	 * @return int Bytes.
+	 */
+	private function destination_uploaded_bytes( string $job_id, string $destination ): int {
+		$total = 0;
+
+		foreach ( UploadState::read_fresh( $job_id, $destination ) as $key => $entry ) {
+			if ( ! \is_string( $key ) || 0 !== \strpos( $key, 'upload_' ) || ! \is_array( $entry ) ) {
+				continue;
+			}
+			if ( isset( $entry['offset'] ) && \is_numeric( $entry['offset'] ) ) {
+				$total += (int) $entry['offset'];
+			}
+		}
+
+		return $total;
+	}
+
+	/**
+	 * Total bytes checkpointed across every destination, including the in-process fallback path
+	 * (#996) -- whose checkpoint growth the per-poll `$destination_bytes` liveness baseline in
+	 * {@see run()} does not track, since a destination in {@see self::STATUS_FALLBACK} is never
+	 * routed through the worker-liveness check that baseline exists for.
 	 *
 	 * @since 1.33.0
 	 *
@@ -621,14 +668,7 @@ class ParallelUploadCoordinator {
 		$total = 0;
 
 		foreach ( $destinations as $destination ) {
-			foreach ( UploadState::read_fresh( $job_id, $destination ) as $key => $entry ) {
-				if ( ! \is_string( $key ) || 0 !== \strpos( $key, 'upload_' ) || ! \is_array( $entry ) ) {
-					continue;
-				}
-				if ( isset( $entry['offset'] ) && \is_numeric( $entry['offset'] ) ) {
-					$total += (int) $entry['offset'];
-				}
-			}
+			$total += $this->destination_uploaded_bytes( $job_id, $destination );
 		}
 
 		return $total;
@@ -655,19 +695,31 @@ class ParallelUploadCoordinator {
 	/**
 	 * Whether a non-terminal worker has gone silent long enough to be re-dispatched.
 	 *
+	 * A worker is judged alive by whichever evidence is fresher: its own heartbeat, or its
+	 * destination checkpoint having visibly grown since the coordinator last looked (#1297).
+	 * Heartbeat writes piggyback on the same blocking HTTP call a slow/throttled part upload is
+	 * stuck inside, so on exactly the hosts parallel mode exists for, a worker can be genuinely
+	 * uploading for well over the heartbeat timeout without writing one -- checkpoint growth is
+	 * proof of life the throttle cannot suppress.
+	 *
 	 * @since 1.33.0
 	 *
-	 * @param array<string, mixed> $record Worker record.
+	 * @param array<string, mixed> $record             Worker record.
+	 * @param int                  $progress_last_seen Unix timestamp the destination's checkpoint
+	 *                                                  was last observed to grow, or 0 if never.
 	 * @return bool True when the worker looks lost.
 	 */
-	private function is_worker_lost( array $record ): bool {
+	private function is_worker_lost( array $record, int $progress_last_seen = 0 ): bool {
 		// A destination waiting out a deferred retry round (#600) is idle on purpose.
 		$next_attempt = (int) ( $record['next_attempt_at'] ?? 0 );
 		if ( $next_attempt > \time() ) {
 			return false;
 		}
 
-		$last = (int) ( $record['heartbeat'] ?? $record['dispatched_at'] ?? 0 );
+		$last = \max(
+			(int) ( $record['heartbeat'] ?? $record['dispatched_at'] ?? 0 ),
+			$progress_last_seen
+		);
 		if ( $last <= 0 ) {
 			return true;
 		}
@@ -686,6 +738,42 @@ class ParallelUploadCoordinator {
 	}
 
 	/**
+	 * Log the evidence behind a "worker looks lost" verdict at WARNING level (#1297).
+	 *
+	 * Before this, a re-dispatch (or the eventual in-process fallback) was reported with no way
+	 * to tell whether the worker really was dead or the coordinator misjudged a slow-but-alive
+	 * one -- exactly the ambiguity that made run 76's false-negative undiagnosable from the job
+	 * log alone. One line here turns every future occurrence into a diagnosis.
+	 *
+	 * @since 1.42.2
+	 *
+	 * @param string               $job_id      Job ID.
+	 * @param string               $destination Destination ID.
+	 * @param array<string, mixed> $record      Worker record the verdict was based on.
+	 * @param int                  $bytes       Bytes checkpointed for this destination so far.
+	 * @return void
+	 */
+	private function log_liveness_evidence( string $job_id, string $destination, array $record, int $bytes ): void {
+		$heartbeat = (int) ( $record['heartbeat'] ?? $record['dispatched_at'] ?? 0 );
+		$age       = $heartbeat > 0 ? ( \time() - $heartbeat ) : -1;
+		$timeout   = \max( 30, (int) \apply_filters( 'backupridge_parallel_upload_worker_timeout', self::WORKER_HEARTBEAT_TIMEOUT ) );
+
+		$this->status->log(
+			$job_id,
+			'warning',
+			\sprintf(
+				/* translators: 1: destination id, 2: heartbeat age in seconds (or "never"), 3: heartbeat timeout in seconds, 4: checkpointed bytes, 5: dispatch attempt count */
+				\__( 'Upload phase: worker for %1$s looks lost -- last heartbeat %2$s ago (timeout %3$ds), %4$d bytes checkpointed, %5$d attempt(s) so far.', 'backupridge' ),
+				$destination,
+				$age >= 0 ? $age . 's' : \__( 'never', 'backupridge' ),
+				$timeout,
+				$bytes,
+				(int) ( $record['attempts'] ?? 0 )
+			)
+		);
+	}
+
+	/**
 	 * Move a destination whose worker exhausted every dispatch attempt into the in-process
 	 * sequential fallback (#996), instead of declaring it failed outright.
 	 *
@@ -694,9 +782,13 @@ class ParallelUploadCoordinator {
 	 * @param string               $job_id      Job ID.
 	 * @param string               $destination Destination ID.
 	 * @param array<string, mixed> $record      Current worker record.
+	 * @param int                  $bytes       Bytes checkpointed for this destination so far, for
+	 *                                          the liveness evidence in the warning line (#1297).
 	 * @return void
 	 */
-	private function begin_fallback( string $job_id, string $destination, array $record ): void {
+	private function begin_fallback( string $job_id, string $destination, array $record, int $bytes = 0 ): void {
+		$this->log_liveness_evidence( $job_id, $destination, $record, $bytes );
+
 		$record['status']    = self::STATUS_FALLBACK;
 		$record['heartbeat'] = \time();
 		self::write_worker( $job_id, $destination, $record );
