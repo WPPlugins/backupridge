@@ -36,7 +36,9 @@ namespace BackupRidge\Storage;
 
 use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Progress\StatusManager;
+use BackupRidge\Utils\ArchiveOperationEstimator;
 use BackupRidge\Utils\BackupAbortedException;
+use BackupRidge\Utils\HostCapabilityDetector;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Utils\ResumptionRequiredException;
@@ -134,6 +136,28 @@ class ParallelUploadCoordinator {
 	 * @since 1.33.0
 	 */
 	private const WORKER_HEARTBEAT_TIMEOUT = 180;
+
+	/**
+	 * Safety factor applied over the measured max observed part-upload duration
+	 * ({@see ArchiveOperationEstimator::get_max_observed_part_seconds()}) when it exceeds
+	 * WORKER_HEARTBEAT_TIMEOUT, so the derived timeout comfortably outlasts the slowest
+	 * part this host has actually produced rather than sitting right at its edge (#1304:
+	 * the fixed 180s threshold fired at 181-182s against parts that routinely took
+	 * longer, on a host where a single slow part is the *normal* case parallel mode
+	 * targets).
+	 *
+	 * @since 1.42.4
+	 */
+	private const WORKER_LIVENESS_TIMEOUT_MULTIPLIER = 1.5;
+
+	/**
+	 * Hard ceiling on the cadence-derived liveness timeout, seconds. A worker that is
+	 * truly dead (not merely mid-slow-part) must still be re-dispatched in bounded time;
+	 * this caps how far a measured slow-host cadence can stretch that wait.
+	 *
+	 * @since 1.42.4
+	 */
+	private const WORKER_LIVENESS_TIMEOUT_CEILING = 900;
 
 	/**
 	 * How long after the fan-out marker was last refreshed a host kill observed elsewhere
@@ -248,8 +272,20 @@ class ParallelUploadCoordinator {
 		 * @param int $max Maximum destinations uploading concurrently.
 		 */
 		$max = (int) \apply_filters( 'backupridge_parallel_upload_max', $max );
+		$max = \max( 2, \min( 6, $max ) );
 
-		return \max( 2, \min( 6, $max ) );
+		// On a measured IO-constrained host, every extra concurrent worker is another PHP
+		// process competing for the same throttled IO budget: field data (#1304) showed 3
+		// host kills per run at the default concurrency, against zero for the same
+		// destination set uploaded sequentially in the same window -- more simultaneous
+		// processes cost host kills without actually speeding up individual parts. Capped
+		// at the safety floor rather than disabled outright, so parallel mode still
+		// overlaps two destinations instead of falling back to none.
+		if ( 'constrained' === ( HostCapabilityDetector::get_effective_io_tier()['io_tier'] ?? null ) ) {
+			$max = \min( $max, 2 );
+		}
+
+		return $max;
 	}
 
 	/**
@@ -512,6 +548,20 @@ class ParallelUploadCoordinator {
 				if ( $current_bytes > ( $destination_bytes[ $destination ] ?? 0 ) ) {
 					$destination_bytes[ $destination ]  = $current_bytes;
 					$progress_last_seen[ $destination ] = \time();
+
+					// Checkpoint growth is unambiguous proof of life (#1297). Carrying dispatch
+					// attempts accumulated during an earlier stale-looking gap across it would
+					// eventually push a worker that is demonstrably still landing parts into the
+					// in-process fallback (#996) purely because it looked lost during one or two
+					// slow parts on a host where that gap routinely outruns the heartbeat timeout
+					// (#1304) -- growth clears the slate so only a worker that goes quiet for
+					// MAX_DISPATCH_ATTEMPTS *consecutive* checks, with no growth in between, is
+					// ever treated as truly stuck.
+					if ( (int) ( $record['attempts'] ?? 0 ) > 0 ) {
+						$record['attempts']      = 0;
+						$records[ $destination ] = $record;
+						self::write_worker( $job_id, $destination, $record );
+					}
 				}
 
 				if ( $this->is_worker_lost( $record, $progress_last_seen[ $destination ] ?? 0 ) ) {
@@ -724,6 +774,26 @@ class ParallelUploadCoordinator {
 			return true;
 		}
 
+		return ( \time() - $last ) > $this->effective_worker_timeout();
+	}
+
+	/**
+	 * How long a worker may go without a heartbeat or checkpoint growth before it is
+	 * treated as lost.
+	 *
+	 * Starts from the fixed WORKER_HEARTBEAT_TIMEOUT (filterable, as before), then widens
+	 * to comfortably outlast the slowest part this host has actually produced when that
+	 * measurement is trustworthy and larger than the fixed floor (#1304) -- a single part
+	 * legitimately exceeding 180s is the normal case on the IO-throttled hosts parallel
+	 * mode exists for, and the fixed threshold cannot tell that apart from a genuinely
+	 * stuck worker. Bounded by WORKER_LIVENESS_TIMEOUT_CEILING so a truly dead worker is
+	 * still re-dispatched in finite time.
+	 *
+	 * @since 1.42.4
+	 *
+	 * @return int Effective timeout in seconds.
+	 */
+	private function effective_worker_timeout(): int {
 		/**
 		 * Filter how long a parallel upload worker may go without a heartbeat before the
 		 * coordinator re-dispatches it.
@@ -733,8 +803,15 @@ class ParallelUploadCoordinator {
 		 * @param int $timeout Seconds.
 		 */
 		$timeout = (int) \apply_filters( 'backupridge_parallel_upload_worker_timeout', self::WORKER_HEARTBEAT_TIMEOUT );
+		$timeout = \max( 30, $timeout );
 
-		return ( \time() - $last ) > \max( 30, $timeout );
+		$measured = ArchiveOperationEstimator::get_max_observed_part_seconds();
+		if ( $measured > 0.0 ) {
+			$timeout = \max( $timeout, (int) \ceil( $measured * self::WORKER_LIVENESS_TIMEOUT_MULTIPLIER ) );
+			$timeout = \min( $timeout, self::WORKER_LIVENESS_TIMEOUT_CEILING );
+		}
+
+		return $timeout;
 	}
 
 	/**
@@ -756,7 +833,7 @@ class ParallelUploadCoordinator {
 	private function log_liveness_evidence( string $job_id, string $destination, array $record, int $bytes ): void {
 		$heartbeat = (int) ( $record['heartbeat'] ?? $record['dispatched_at'] ?? 0 );
 		$age       = $heartbeat > 0 ? ( \time() - $heartbeat ) : -1;
-		$timeout   = \max( 30, (int) \apply_filters( 'backupridge_parallel_upload_worker_timeout', self::WORKER_HEARTBEAT_TIMEOUT ) );
+		$timeout   = $this->effective_worker_timeout();
 
 		$this->status->log(
 			$job_id,

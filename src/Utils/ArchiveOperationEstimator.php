@@ -238,6 +238,19 @@ class ArchiveOperationEstimator {
 	private const MAX_PART_OVERHEAD_SECONDS = 120.0;
 
 	/**
+	 * Sanity ceiling for the decaying max observed whole-part upload duration (#1304),
+	 * seconds. Generous compared to MAX_PART_OVERHEAD_SECONDS on purpose: that ceiling
+	 * bounds a *fixed per-part handshake overhead* extrapolated by regression, while this
+	 * one bounds a directly observed wall-clock duration a real part upload took (which,
+	 * on a throttled host, legitimately runs into several minutes) -- it only needs to
+	 * guard against a single freak sample (e.g. a part whose upload spanned a host stall)
+	 * pinning a liveness timeout absurdly high forever.
+	 *
+	 * @var float
+	 */
+	private const MAX_OBSERVED_PART_SECONDS = 1800.0;
+
+	/**
 	 * Fraction of a slice's *usable* time budget (see usable_fresh_slice_seconds())
 	 * a single part close is allowed to target, leaving headroom for the rest of the
 	 * slice's work (scanning, appending files, checkpoint persistence, status
@@ -878,6 +891,7 @@ class ArchiveOperationEstimator {
 				'count'  => 0,
 				'min_s'  => 0.0,
 				'max_s'  => 0.0,
+				'max_w'  => 0.0,
 			],
 			$fit
 		);
@@ -885,6 +899,11 @@ class ArchiveOperationEstimator {
 		foreach ( [ 'n', 'sum_s', 'sum_w', 'sum_ss', 'sum_sw' ] as $key ) {
 			$fit[ $key ] = (float) $fit[ $key ] * self::PART_OVERHEAD_DECAY;
 		}
+
+		// Decayed rather than overwritten outright, same as the regression sums above: a max
+		// observed once should fade out over time instead of pinning the liveness timeout
+		// (#1304) to a single freak sample for the option's whole lifetime.
+		$fit['max_w'] = max( (float) $fit['max_w'] * self::PART_OVERHEAD_DECAY, $seconds );
 
 		$fit['n']      += 1.0;
 		$fit['sum_s']  += $size_mb;
@@ -937,6 +956,36 @@ class ArchiveOperationEstimator {
 		$intercept = ( ( $sum_w * $sum_ss ) - ( $sum_s * $sum_sw ) ) / $denominator;
 
 		return (float) max( 0.0, min( self::MAX_PART_OVERHEAD_SECONDS, $intercept ) );
+	}
+
+	/**
+	 * The decaying max observed whole-part upload wall-clock duration in seconds, or 0.0
+	 * when there is no trustworthy sample yet (#1304).
+	 *
+	 * Unlike {@see get_part_fixed_overhead_seconds()}'s regression intercept -- which
+	 * isolates a fixed per-part handshake cost from byte-proportional transfer time --
+	 * this is the largest real part upload duration actually observed, decayed the same
+	 * way the regression sums are so it tracks current host conditions rather than a
+	 * lifetime record. It exists for callers that need "how long can one part
+	 * legitimately take on this host right now", such as the parallel-upload
+	 * coordinator's worker-liveness timeout: a fixed 180s threshold sits below the
+	 * measured part cadence on an IO-throttled host, so a worker whose checkpoint is
+	 * still growing gets judged lost purely because a single part outran a threshold
+	 * with no relationship to this host's real transfer speed.
+	 *
+	 * Gated on the same minimum sample count as the fixed-overhead estimate: untrustworthy
+	 * means fewer than PART_OVERHEAD_MIN_SAMPLES accepted samples.
+	 *
+	 * @since 1.42.4
+	 * @return float Seconds, or 0.0 when unmeasured.
+	 */
+	public static function get_max_observed_part_seconds(): float {
+		$fit = \get_option( self::PART_UPLOAD_FIT_OPTION_KEY, [] );
+		if ( ! \is_array( $fit ) || (int) ( $fit['count'] ?? 0 ) < self::PART_OVERHEAD_MIN_SAMPLES ) {
+			return 0.0;
+		}
+
+		return (float) max( 0.0, min( self::MAX_OBSERVED_PART_SECONDS, (float) ( $fit['max_w'] ?? 0.0 ) ) );
 	}
 
 	/**

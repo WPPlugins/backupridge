@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.42.3
+Stable tag: 1.42.4
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -289,6 +289,11 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.42.4 =
+**Parallel-upload worker-liveness timing fix.**
+
+* Fix: The parallel-upload coordinator's worker-liveness timeout was fixed at 180 seconds regardless of how long parts actually take on the current host, so on a slow or IO-throttled host an actively-uploading worker could still accumulate dispatch attempts across separate slow parts and eventually get replaced. The timeout now widens once enough real part uploads have been measured on this host, checkpoint growth clears a worker's accumulated attempts, and parallel uploads are capped at 2 concurrent workers on a measured IO-constrained host where extra concurrency was costing kills without speeding up individual parts.
 
 = 1.42.3 =
 **Parallel-upload and surplus-warning reliability fixes.**
