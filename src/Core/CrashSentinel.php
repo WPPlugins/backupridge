@@ -58,6 +58,20 @@ class CrashSentinel {
 	private const FATAL_ERROR_TYPES = [ E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR ];
 
 	/**
+	 * Fatal message patterns that unconditionally indicate host resource exhaustion
+	 * (OOM/ENOMEM) rather than a broken upgrade -- see #1311. A `Failed opening
+	 * required` fatal is handled separately below because it also fires for a
+	 * genuinely missing file shipped by a broken upgrade; these patterns don't.
+	 *
+	 * @since 1.42.5
+	 */
+	private const RESOURCE_EXHAUSTION_MESSAGE_PATTERNS = [
+		'/Cannot allocate memory/i',
+		'/Allowed memory size of \d+ bytes exhausted/i',
+		'/errno=12/i',
+	];
+
+	/**
 	 * Register hooks. Called once from Plugin::init().
 	 *
 	 * @since 1.41.0
@@ -157,6 +171,17 @@ class CrashSentinel {
 			return;
 		}
 
+		if ( self::is_environmentally_caused( $error ) ) {
+			backupridge_debug_log(
+				\sprintf(
+					'CrashSentinel: suppressed attribution -- fatal "%s" in %s looks resource-exhaustion-shaped, not a broken upgrade.',
+					(string) ( $error['message'] ?? '' ),
+					(string) ( $error['file'] ?? '' )
+				)
+			);
+			return;
+		}
+
 		$plugin_dir = \defined( 'WP_PLUGIN_DIR' ) ? \WP_PLUGIN_DIR : '';
 		$slug       = self::plugin_slug_from_error_file( (string) ( $error['file'] ?? '' ), $plugin_dir );
 		if ( '' === $slug ) {
@@ -236,6 +261,59 @@ class CrashSentinel {
 			return false;
 		}
 		return \in_array( (int) ( $error['type'] ?? 0 ), self::FATAL_ERROR_TYPES, true );
+	}
+
+	/**
+	 * Whether a fatal is shaped like host resource exhaustion (OOM/ENOMEM) rather than
+	 * a broken upgrade -- see #1311. Two classifications:
+	 *
+	 * 1. Message matches one of {@see RESOURCE_EXHAUSTION_MESSAGE_PATTERNS}: always
+	 *    environmental (a memory-limit or ENOMEM message never describes a broken
+	 *    upgrade's own files).
+	 * 2. Message is `Failed opening required '<path>'`: ambiguous on its own -- a
+	 *    broken upgrade that ships a genuinely missing file produces the exact same
+	 *    message. Corroborate by checking whether `<path>` exists and is readable
+	 *    right now; if it does, the earlier open failed for environmental reasons.
+	 *
+	 * @since 1.42.5
+	 *
+	 * @param array<string, mixed>|null $error Result of error_get_last().
+	 * @return bool
+	 */
+	public static function is_environmentally_caused( ?array $error ): bool {
+		$message = (string) ( $error['message'] ?? '' );
+		if ( '' === $message ) {
+			return false;
+		}
+
+		foreach ( self::RESOURCE_EXHAUSTION_MESSAGE_PATTERNS as $pattern ) {
+			if ( 1 === \preg_match( $pattern, $message ) ) {
+				return true;
+			}
+		}
+
+		$missing_path = self::extract_failed_opening_required_path( $message );
+		if ( '' === $missing_path ) {
+			return false;
+		}
+
+		return \file_exists( $missing_path ) && \is_readable( $missing_path );
+	}
+
+	/**
+	 * Extract the quoted path from a `Failed opening required '<path>' (include_path=...)`
+	 * fatal message, or '' if the message isn't that shape.
+	 *
+	 * @since 1.42.5
+	 *
+	 * @param string $message Fatal error message.
+	 * @return string
+	 */
+	public static function extract_failed_opening_required_path( string $message ): string {
+		if ( 1 === \preg_match( "/Failed opening required '([^']+)'/", $message, $matches ) ) {
+			return $matches[1];
+		}
+		return '';
 	}
 
 	/**

@@ -15,6 +15,7 @@ defined( 'ABSPATH' ) || exit;
 // phpcs:disable WordPress.WP.AlternativeFunctions -- Part file rename and temp cleanup require direct unlink/rename.
 
 use BackupRidge\Archive\ArchiveManager;
+use BackupRidge\Archive\PartPathNaming;
 use BackupRidge\Contracts\ArchiveHandlerInterface;
 use BackupRidge\Files\ExclusionManager;
 use BackupRidge\Utils\ArchiveOperationEstimator;
@@ -467,7 +468,7 @@ class FileBackup {
 				if ( \function_exists( 'backupridge_debug_log' ) ) {
 					$info = [];
 					for ( $p = 1; $p <= $part + 2; $p++ ) {
-						$path   = self::building_part_path( $archive_path, $p );
+						$path   = PartPathNaming::for_part( $archive_path . '.building', $p );
 						$info[] = 'p' . $p . '=' . ( \file_exists( $path ) ? ( \filesize( $path ) . 'b' ) : 'MISSING' );
 					}
 					\backupridge_debug_log(
@@ -492,7 +493,7 @@ class FileBackup {
 				// hours in dead reopen gaps). Probing the part's size on disk needs no
 				// archive to be open, so the same marginal-throughput test can be applied
 				// first and the part left untouched on a fresh one.
-				$resume_part_path = self::building_part_path( $archive_path, $part );
+				$resume_part_path = PartPathNaming::for_part( $archive_path . '.building', $part );
 				\clearstatcache( true, $resume_part_path );
 				$resume_part_size  = \file_exists( $resume_part_path ) ? (int) \filesize( $resume_part_path ) : 0;
 				$reopen_too_costly = ! $this->part_size_pinned
@@ -950,7 +951,17 @@ class FileBackup {
 					return []; // Resuming: archive not complete, paths updated on final run.
 				}
 				// Stop and reschedule if memory is low to avoid OOM (next segment starts with fresh process).
-				if ( null !== $this->memory && $this->memory->is_memory_low() && $made_progress ) {
+				//
+				// Two independent signals, checked together (#1313): is_memory_low() sees
+				// only this PHP process against its own memory_limit, which cannot catch a
+				// CloudLinux LVE-style account-wide cap -- the 2026-09-01 field incident hit
+				// exactly that: the account's shared 768 MB PMEM ceiling was exhausted by the
+				// combined footprint of this process, concurrent visitor requests, and MySQL,
+				// while this process's own memory_limit still looked comfortable.
+				// is_host_memory_critical() is the aggregate-pressure signal that view is
+				// missing; either one tripping is reason enough to yield.
+				$host_memory_critical = null !== $this->memory && $this->memory->is_host_memory_critical();
+				if ( null !== $this->memory && $made_progress && ( $this->memory->is_memory_low() || $host_memory_critical ) ) {
 					if ( $total_unflushed_bytes > 0 ) {
 						$this->close_and_record( $handler, $total_unflushed_bytes, $job_id );
 						$total_unflushed_bytes = 0;
@@ -959,6 +970,19 @@ class FileBackup {
 					$checkpoints[ $batch_cp_key ]                 = $i;
 					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					unset( $checkpoints[ $offset_cp_key ] );
+					if ( $host_memory_critical ) {
+						// Forensic breadcrumb for future field incidents (#1313's "profile the
+						// archive phase" ask): peak RSS (includes ZipArchive's own buffers,
+						// which memory_get_usage() cannot see) alongside the event count.
+						$checkpoints['host_memory_pressure_events'] = (int) ( $checkpoints['host_memory_pressure_events'] ?? 0 ) + 1;
+						$peak_rss = $this->memory->get_peak_rss_bytes();
+						if ( null !== $peak_rss ) {
+							$checkpoints['host_memory_pressure_peak_rss_bytes'] = max(
+								(int) ( $checkpoints['host_memory_pressure_peak_rss_bytes'] ?? 0 ),
+								$peak_rss
+							);
+						}
+					}
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					if ( $this->abort_requested_after_handoff_checkpoint( $job_id, $abort_check ) ) {
 						throw new \BackupRidge\Utils\BackupAbortedException( 'Backup aborted by user.' );
@@ -966,7 +990,22 @@ class FileBackup {
 					$this->record_auto_tune( $cumulative_processed );
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
-					$this->status->log( $job_id, 'info', __( 'Memory limit approaching; stopping and scheduling resumption.', 'backupridge' ) );
+					if ( $host_memory_critical ) {
+						$peak_rss = $checkpoints['host_memory_pressure_peak_rss_bytes'] ?? null;
+						$this->status->log(
+							$job_id,
+							'warning',
+							null !== $peak_rss
+								? sprintf(
+									/* translators: %s: peak resident memory this segment, human-readable (e.g. "620 MB"). */
+									__( 'Host memory pressure detected (account/system memory running low, independent of this process\'s own PHP memory_limit); stopping and scheduling resumption. Peak memory this segment: %s.', 'backupridge' ),
+									size_format( (int) $peak_rss, 2 )
+								)
+								: __( 'Host memory pressure detected (account/system memory running low, independent of this process\'s own PHP memory_limit); stopping and scheduling resumption.', 'backupridge' )
+						);
+					} else {
+						$this->status->log( $job_id, 'info', __( 'Memory limit approaching; stopping and scheduling resumption.', 'backupridge' ) );
+					}
 					$this->resumption->schedule_resumption( $job_id );
 					return []; // Resuming: next segment runs in a new process with fresh memory.
 				}
@@ -2825,34 +2864,6 @@ class FileBackup {
 	}
 
 	/**
-	 * On-disk path of a given archive part while the job is still building it.
-	 *
-	 * Every part is written to a ".building" path and only renamed to its final name
-	 * when the job finalizes, so a resuming slice that wants a part's size without
-	 * opening the archive (#724) has to rebuild this name itself. Part 1 is the base
-	 * ".building" path; later parts carry a ".partN" infix inserted before the
-	 * extension, the same rule the handlers use. Kept in one place so the size probe
-	 * and the debug part inventory cannot drift apart.
-	 *
-	 * @since 1.0.0
-	 *
-	 * @param string $archive_path Final archive path (without the ".building" suffix).
-	 * @param int    $part         Part number (1-based).
-	 * @return string Path to that part's ".building" file.
-	 */
-	private static function building_part_path( string $archive_path, int $part ): string {
-		if ( $part <= 1 ) {
-			return $archive_path . '.building';
-		}
-
-		$info      = \pathinfo( $archive_path );
-		$extension = ( ! empty( $info['extension'] ) ) ? '.' . $info['extension'] : '';
-		$part_path = $info['dirname'] . '/' . $info['filename'] . '.part' . $part . $extension;
-
-		return $part_path . '.building';
-	}
-
-	/**
 	 * Record that an uninterruptible archive close/end_batch() is about to start, so a
 	 * host kill mid-operation can be detected on the next resume instead of vanishing
 	 * silently (#661).
@@ -3121,7 +3132,7 @@ class FileBackup {
 	private function measure_rearchive_allowance( ArchiveHandlerInterface $handler, string $archive_path, int $files_added_total, int $rearchive_allowance ): int {
 		$entries_on_disk = 0;
 		for ( $part = 1; ; $part++ ) {
-			$part_path = self::building_part_path( $archive_path, $part );
+			$part_path = PartPathNaming::for_part( $archive_path . '.building', $part );
 			\clearstatcache( true, $part_path );
 			if ( ! \file_exists( $part_path ) ) {
 				break;

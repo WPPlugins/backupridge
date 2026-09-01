@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.42.4
+Stable tag: 1.42.5
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -290,6 +290,13 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.42.5 =
+**CloudLinux memory-pressure detection, resume-forensics part-path fix, and Pro update download fix.**
+
+* Fix: On CloudLinux hosting, a shared account-wide memory cap exhausted by other processes on the account could be misread as a broken plugin upgrade and quarantine a healthy plugin; resource-exhaustion fatals are no longer misattributed, and the backup engine now also detects and reacts to host-wide memory pressure directly, with archive size limits capped by total system RAM.
+* Fix: Backup part file paths were derived differently in two places, causing every part after the first to be misreported as missing during resume forensics and silently weakening two related safeguards; part-path derivation is now unified into a single shared function.
+* Fix: The Pro update "Update Now" button could fail with "Forbidden" due to a stale cached download URL; a fresh URL is now used at download time.
+
 = 1.42.4 =
 **Parallel-upload worker-liveness timing fix.**
 
@@ -315,17 +322,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: The post-completion retention cleanup step is now itself kill-survivable, so it can no longer be left permanently unreached for a job on a host that terminates the process mid-cleanup.
 * Fix: A kill observation that carries no new evidence no longer resets an in-progress kill-window recovery streak, so a real kill late in an otherwise clean run can no longer silently keep the learned window flat.
 
-= 1.42.0 =
-**Native `.wpress` import for AIOWM migrations, self-healing recovery notices, and restore reliability fixes.**
-
-* Feature: BackupRidge can now import `.wpress` files (All-in-One WP Migration exports) directly, free tier, with no size cap — no need to have AIOWM installed.
-* Feature: When a stalled or interrupted backup self-recovers, BackupRidge now sends a "site rescued" notice via the dashboard, email, and webhook.
-* Fix: On hosts where plugin activation runs as a different system user than the web server (for example an automated deploy that runs `wp plugin activate` as root), BackupRidge's backup/log/lock directories could end up unwritable to the live site, silently breaking uploads, `.wpress` imports, and remote storage connections until fixed manually. Activation now sets these directories up correctly regardless of which user runs it.
-* Fix: Restoring a database backup no longer fails with a duplicate-key error when `wp_options` rows already exist.
-* Fix: A cleanup-step failure right after a backup completes can no longer skip the retention pass that follows it.
-* Fix: Kill-window recovery pacing no longer resets from a single below-margin sample.
-* Fix: The restore points widget now has proper styling and no longer shows empty labels for some update targets.
-* Fix: Importing a `.wpress` file now shows the actual rejection reason, and BackupRidge stays active through a foreign-database import.
-* Fix: The pre-update snapshot progress no longer shows a doubled percent sign.
-
-For the complete version history (including 1.41.0 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.42.0 and earlier), see the plugin's SVN changelog.

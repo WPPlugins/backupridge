@@ -422,7 +422,46 @@ class HostCapabilityDetector {
 			$suggestions['archive_max_size_mb'] = min( (int) $suggestions['archive_max_size_mb'], $measured_archive_cap );
 		}
 
+		// Cap archive_max_size_mb on hosts with limited total system RAM (#1313): a
+		// CloudLinux LVE-capped account (768 MB-1 GB PMEM ceilings are common on cheap
+		// shared hosting) can be pushed over its account-wide memory cap by
+		// ZipArchive::close()'s buffering at part rotation even though PHP's own
+		// memory_limit looks fine, because the LVE ceiling covers every concurrent
+		// process on the account, not just this one. Same system-RAM signal
+		// cap_file_batch_size_by_memory() already uses for the files phase, applied
+		// here to the archive phase's own memory-sensitive knob. Deliberately narrower
+		// than that method's tiers -- a part being built is held in memory for the
+		// whole part, not one item at a time -- so smaller thresholds bite here.
+		$suggestions['archive_max_size_mb'] = $this->cap_archive_max_size_by_memory( (int) $suggestions['archive_max_size_mb'] );
+
 		return $suggestions;
+	}
+
+	/**
+	 * Cap archive_max_size_mb by total system RAM (#1313).
+	 *
+	 * @since 1.43.0
+	 *
+	 * @param int $suggested Suggested archive_max_size_mb before this cap.
+	 * @return int Capped archive_max_size_mb.
+	 */
+	private function cap_archive_max_size_by_memory( int $suggested ): int {
+		$system_total_bytes = $this->get_system_ram_bytes();
+		if ( $system_total_bytes <= 0 ) {
+			// System RAM unknown (e.g. /proc/meminfo not readable on LiteSpeed/shared) --
+			// nothing to tighten against; leave the measured/preset value as-is.
+			return $suggested;
+		}
+		if ( $system_total_bytes <= 1024 * 1024 * 1024 ) {
+			return min( $suggested, 40 );
+		}
+		if ( $system_total_bytes <= 2 * 1024 * 1024 * 1024 ) {
+			return min( $suggested, 75 );
+		}
+		if ( $system_total_bytes <= 4 * 1024 * 1024 * 1024 ) {
+			return min( $suggested, 100 );
+		}
+		return $suggested;
 	}
 
 	/**

@@ -191,13 +191,7 @@ trait SplittingTrait {
 	 * @return string File path.
 	 */
 	protected function get_part_path( int $part ): string {
-		if ( 1 === $part ) {
-			return $this->base_path;
-		}
-
-		$info = pathinfo( $this->base_path );
-		$ext  = array_key_exists( 'extension', $info ) && '' !== (string) $info['extension'] ? '.' . $info['extension'] : '';
-		return $info['dirname'] . '/' . $info['filename'] . '.part' . $part . $ext;
+		return PartPathNaming::for_part( $this->base_path, $part );
 	}
 
 	/**
