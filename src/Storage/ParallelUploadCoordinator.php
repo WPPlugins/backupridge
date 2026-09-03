@@ -490,12 +490,30 @@ class ParallelUploadCoordinator {
 		// stale its heartbeat looks (#1297) -- LVE-throttled hosts make a slow-but-uploading
 		// worker the *normal* state on exactly the hosts this coordinator targets, and heartbeat
 		// writes piggyback on the same blocking HTTP calls the throttle is slowing down.
+		//
+		// Seeded from the worker record's persisted `checkpoint_bytes`, not from the destination's
+		// *current* bytes: a resumption yield (#680 run 81 / #1320) ends this run() call entirely
+		// and the next slice constructs a brand-new coordinator, whose worker keeps uploading in
+		// the gap between slices. Seeding from current bytes would fold that gap's growth into the
+		// starting baseline itself, so the new slice's first poll could never see it as growth --
+		// every slice after the first would judge the worker solely on heartbeat and just keep
+		// incrementing its attempt count to MAX_DISPATCH_ATTEMPTS. The persisted value is the last
+		// growth this or an earlier slice actually observed, so growth since then still compares
+		// as growth.
 		$destination_bytes  = [];
 		$progress_last_seen = [];
 		foreach ( $destinations as $destination ) {
-			$destination_bytes[ $destination ] = $this->destination_uploaded_bytes( $job_id, $destination );
+			$record = self::read_worker( $job_id, $destination );
+			// No prior slice has ever observed growth for this destination (including a
+			// destination whose worker has never been dispatched at all) -- current bytes are
+			// this run's own truthful starting point, exactly as before #1320's fix. Only once a
+			// checkpoint has actually been persisted does a *later* slice need to seed from it
+			// instead of from "now".
+			$destination_bytes[ $destination ] = \array_key_exists( 'checkpoint_bytes', $record )
+				? (int) $record['checkpoint_bytes']
+				: $this->destination_uploaded_bytes( $job_id, $destination );
 		}
-		$last_bytes = \array_sum( $destination_bytes );
+		$last_bytes = $this->uploaded_bytes( $job_id, $destinations );
 
 		while ( true ) {
 			if ( null !== $abort_check && $abort_check() ) {
@@ -557,11 +575,17 @@ class ParallelUploadCoordinator {
 					// (#1304) -- growth clears the slate so only a worker that goes quiet for
 					// MAX_DISPATCH_ATTEMPTS *consecutive* checks, with no growth in between, is
 					// ever treated as truly stuck.
+					//
+					// checkpoint_bytes is persisted on every observed growth, not only when there
+					// were attempts to clear, so a *later* resumption slice's own seeding above
+					// always inherits this run's last-known value instead of re-baselining to
+					// whatever the checkpoint happens to be when that later slice starts (#1320).
 					if ( (int) ( $record['attempts'] ?? 0 ) > 0 ) {
-						$record['attempts']      = 0;
-						$records[ $destination ] = $record;
-						self::write_worker( $job_id, $destination, $record );
+						$record['attempts'] = 0;
 					}
+					$record['checkpoint_bytes'] = $current_bytes;
+					$records[ $destination ]    = $record;
+					self::write_worker( $job_id, $destination, $record );
 				}
 
 				if ( $this->is_worker_lost( $record, $progress_last_seen[ $destination ] ?? 0 ) ) {

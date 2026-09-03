@@ -20,6 +20,7 @@ use BackupRidge\Progress\StatusManager;
 use BackupRidge\Retention\RetentionPolicy;
 use BackupRidge\Storage\ParallelUploadCoordinator;
 use BackupRidge\Utils\HostPerformanceProfile;
+use BackupRidge\Utils\KillForensics;
 use BackupRidge\Utils\LockManager;
 use BackupRidge\Utils\ProgressFingerprint;
 use BackupRidge\Utils\ResumptionManager;
@@ -919,16 +920,21 @@ class Scheduler {
 	 * there being room left to shrink; left alone, a host whose real kill window is
 	 * shorter than resume_interval keeps re-losing the same slice indefinitely.
 	 *
-	 * One observation is withheld from the cross-job ceiling: when this job's own parallel
-	 * upload fan-out was recently active (ParallelUploadCoordinator::was_fanout_active_recently(),
+	 * Two observations are withheld from the cross-job ceiling. First, when this job's own
+	 * parallel upload fan-out was recently active (ParallelUploadCoordinator::was_fanout_active_recently(),
 	 * #1056), the kill is plausibly collateral damage from the extra host load the fan-out
 	 * itself created rather than a steady-state measurement of what the host tolerates.
-	 * Blending it in anyway would ratchet the learned window down and reset the
+	 * Second (#1219), when the last checkpoint breadcrumb the killed slice left behind
+	 * shows peak memory near its own memory_limit, the kill is plausibly a kernel/LVE
+	 * memory (PMEM) enforcement kill rather than a time/load-based one -- it says nothing
+	 * about how long this host tolerates a *running* slice, so folding it into the
+	 * time-based ceiling would optimize the wrong variable on memory-constrained hosts.
+	 * Blending either kind in anyway would ratchet the learned window down and reset the
 	 * counter-evidence recovery streak (HostPerformanceProfile::maybe_recover_kill_window())
 	 * on every such night, starving recovery on exactly the hosts that need it most -- the
-	 * failure mode #1056 documents. The interval is still shrunk and the slice-outcome is
-	 * still recorded either way: both are true regardless of cause, only the cross-job
-	 * ceiling is the one thing a self-induced kill must not be allowed to define.
+	 * failure mode #1056 documents and #1219 generalizes. The interval is still shrunk and
+	 * the slice-outcome is still recorded either way: both are true regardless of cause,
+	 * only the cross-job ceiling is the one thing these kills must not be allowed to define.
 	 *
 	 * @since 1.30.0
 	 *
@@ -960,6 +966,12 @@ class Scheduler {
 			}
 		}
 
+		// Kill-forensics breadcrumb (#1219): the last checkpoint the killed slice left
+		// behind, read back and classified so the ceiling-withholding decision below and
+		// the log line can tell a memory-suspect kill apart from a time/load-suspect one.
+		$checkpoints = \get_option( 'backupridge_checkpoints_' . $job_id, [] );
+		$forensics   = KillForensics::classify( \is_array( $checkpoints ) ? $checkpoints : [] );
+
 		// Feed the real, host-observed kill window and the negative outcome back into
 		// the cross-job profile so the next backup does not start optimistic and
 		// re-lose the same slice (#520). Recorded unconditionally (#750): whether or not
@@ -970,13 +982,24 @@ class Scheduler {
 		// incomplete-hand-off detector recognise this kill as already counted (#749).
 		//
 		// The ceiling is skipped when this job's parallel upload fan-out was recently active
-		// (#1056): see this method's docblock for why a self-induced, fan-out-load kill must
-		// not be allowed to pollute the cross-job window or reset its recovery streak.
+		// (#1056) or the last checkpoint is classified memory-suspect (#1219): see this
+		// method's docblock for why neither kind of self-explained kill may pollute the
+		// cross-job window or reset its recovery streak.
 		if ( ParallelUploadCoordinator::was_fanout_active_recently( $job_id ) ) {
 			if ( \function_exists( 'backupridge_debug_log' ) ) {
 				\backupridge_debug_log(
 					\sprintf(
 						'Scheduler kill for job=%s withheld from kill-window ceiling: parallel upload fan-out was recently active (#1056)',
+						$job_id
+					)
+				);
+			}
+		} elseif ( 'memory-suspect' === ( $forensics['classification'] ?? '' ) ) {
+			HostPerformanceProfile::record_memory_suspect_kill();
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log(
+					\sprintf(
+						'Scheduler kill for job=%s withheld from kill-window ceiling: last checkpoint classified memory-suspect (#1219)',
 						$job_id
 					)
 				);
@@ -1000,7 +1023,7 @@ class Scheduler {
 				\__( 'Watchdog: previous slice ended without a hand-off (likely killed by the host before it could hand off); shrinking resumption budget from %1$ds to %2$ds.', 'backupridge' ),
 				$current,
 				$shrunk
-			)
+			) . KillForensics::describe( $forensics )
 		);
 	}
 

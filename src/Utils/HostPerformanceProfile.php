@@ -87,6 +87,18 @@ class HostPerformanceProfile {
 	private const LAST_KILL_KEY_OPTION_KEY = 'backupridge_host_last_counted_kill_key';
 
 	/**
+	 * Option key for the running count of kills whose last checkpoint breadcrumb was
+	 * classified memory-suspect (#1219) -- withheld from the time-based kill-window
+	 * ceiling (KillForensics::classify(), Scheduler::shrink_resume_interval_after_kill())
+	 * because a kernel/LVE memory kill says nothing about a time ceiling. Recorded
+	 * distinctly rather than discarded so a memory-constrained host's kills remain
+	 * visible somewhere (get_summary()) even though they cannot inform the window.
+	 *
+	 * @var string
+	 */
+	private const MEMORY_SUSPECT_KILL_COUNT_OPTION_KEY = 'backupridge_host_memory_suspect_kill_count';
+
+	/**
 	 * Option key for the learned slice survival rate (EMA of 1.0 = voluntary
 	 * hand-off, 0.0 = watchdog-detected kill).
 	 *
@@ -644,6 +656,30 @@ class HostPerformanceProfile {
 	}
 
 	/**
+	 * Record a kill whose last checkpoint breadcrumb was classified memory-suspect
+	 * (#1219) -- a running count, not blended, since this is presence/absence evidence
+	 * of a kernel/LVE memory kill rather than a measurement with a "true value" to
+	 * average toward.
+	 *
+	 * @since 1.43.0
+	 * @return void
+	 */
+	public static function record_memory_suspect_kill(): void {
+		$count = (int) \get_option( self::MEMORY_SUSPECT_KILL_COUNT_OPTION_KEY, 0 );
+		\update_option( self::MEMORY_SUSPECT_KILL_COUNT_OPTION_KEY, $count + 1, false );
+	}
+
+	/**
+	 * Get the running count of kills classified memory-suspect (#1219).
+	 *
+	 * @since 1.43.0
+	 * @return int
+	 */
+	public static function get_memory_suspect_kill_count(): int {
+		return (int) \get_option( self::MEMORY_SUSPECT_KILL_COUNT_OPTION_KEY, 0 );
+	}
+
+	/**
 	 * Record an observed files-per-minute archiving rate for a completed run.
 	 *
 	 * @since 1.0.0
@@ -978,6 +1014,7 @@ class HostPerformanceProfile {
 			'slice_survival_rate'                    => self::get_slice_survival_rate(),
 			'slice_survival_rate_updated'            => self::updated_at_iso( self::SURVIVAL_RATE_UPDATED_OPTION_KEY ),
 			'slice_survival_rate_sample_count'        => self::get_slice_survival_rate_sample_count(),
+			'memory_suspect_kill_count'               => self::get_memory_suspect_kill_count(),
 			'files_per_minute'                       => self::get_files_per_minute(),
 			'files_per_minute_updated'               => self::updated_at_iso( self::FILES_PER_MINUTE_UPDATED_OPTION_KEY ),
 			'files_per_minute_sample_count'          => self::get_files_per_minute_sample_count(),
@@ -1017,6 +1054,7 @@ class HostPerformanceProfile {
 			self::TOLERATED_WINDOW_OPTION_KEY,
 			self::TOLERATED_WINDOW_UPDATED_OPTION_KEY,
 			self::LAST_KILL_KEY_OPTION_KEY,
+			self::MEMORY_SUSPECT_KILL_COUNT_OPTION_KEY,
 			self::SURVIVAL_RATE_OPTION_KEY,
 			self::SURVIVAL_RATE_UPDATED_OPTION_KEY,
 			self::FILES_PER_MINUTE_OPTION_KEY,

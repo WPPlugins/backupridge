@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.42.5
+Stable tag: 1.43.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -289,6 +289,12 @@ Build tools and steps to regenerate the compiled assets:
 PHP dependencies are managed with Composer (`composer install`). No third-party JavaScript libraries are bundled in a minified-only form; all shipped scripts are first-party and their sources are included as described above.
 
 == Changelog ==
+
+= 1.43.0 =
+**Silent-kill forensics, and a checkpoint-growth attempt-clearing fix for parallel uploads.**
+
+* Added: When the host silently kills a backup slice with no PHP-level fatal to classify, the watchdog now reads back the killed slice's last checkpoint and reports whether the kill looks memory-related or time/load-related, so the right remedy (smaller parts vs. shorter slices) isn't guessed at.
+* Fix: Checkpoint-growth attempt-clearing only fired on a parallel upload's first slice; a resumption yield reset the growth baseline so every later slice judged a worker on heartbeat alone, eventually replacing a still-uploading worker. The baseline now persists across slices, so growth keeps being recognized as growth.
 
 = 1.42.5 =
 **CloudLinux memory-pressure detection, resume-forensics part-path fix, and Pro update download fix.**

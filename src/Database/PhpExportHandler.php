@@ -15,6 +15,7 @@ use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Utils\ResumptionRequiredException;
 use BackupRidge\Utils\BackupAbortedException;
 use BackupRidge\Utils\ErrorHandler;
+use BackupRidge\Utils\KillForensics;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -918,6 +919,14 @@ class PhpExportHandler {
 		if ( $this->file_handle ) {
 			fflush( $this->file_handle );
 		}
+		// Kill-forensics breadcrumb (#1219): this is the db phase's hand-off checkpoint,
+		// so it is also the last state the watchdog can classify a silent kill from if
+		// the host never lets this slice reach schedule_resumption()'s own bookkeeping.
+		$checkpoints = KillForensics::stamp(
+			$checkpoints,
+			$this->resumption->get_elapsed_seconds(),
+			KillForensics::describe_db_activity( $checkpoints )
+		);
 		OptionPersistence::persist_with_retry( 'backupridge_checkpoints_' . $job_id, $checkpoints, false );
 		$this->resumption->schedule_resumption( $job_id );
 	}

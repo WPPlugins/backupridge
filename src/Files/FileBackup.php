@@ -23,6 +23,7 @@ use BackupRidge\Utils\BackupThrottle;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionManager;
 use BackupRidge\Utils\MemoryManager;
+use BackupRidge\Utils\KillForensics;
 use BackupRidge\Progress\LogManager;
 use BackupRidge\Progress\StatusManager;
 use BackupRidge\Utils\HostEnvironmentSnapshot;
@@ -3450,6 +3451,13 @@ class FileBackup {
 	 * Writes at most once per CHECKPOINT_THROTTLE_INTERVAL seconds unless $force is true.
 	 * Force when opening archive, scheduling resumption, or completing a component.
 	 *
+	 * Every persisted write is also stamped with a kill-forensics breadcrumb (#1219):
+	 * elapsed time, peak memory, and a short activity description, so that if this is
+	 * the last checkpoint the watchdog ever sees (the host silently killed the process
+	 * before a voluntary hand-off), it can classify the kill as memory-suspect or
+	 * time-suspect from real per-slice data instead of guessing. Piggybacks on this
+	 * existing write -- no new hot-path writes.
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string      $job_id                   Job ID.
@@ -3469,6 +3477,12 @@ class FileBackup {
 		if ( null !== $stall_request_fingerprint && '' !== $stall_request_fingerprint ) {
 			$checkpoints['stall_last_http_start_fingerprint'] = $stall_request_fingerprint;
 		}
+		$checkpoints = KillForensics::stamp(
+			$checkpoints,
+			$this->resumption->get_elapsed_seconds(),
+			KillForensics::describe_archive_activity( $checkpoints, self::CHECKPOINT_ARCHIVE_PART ),
+			$this->memory
+		);
 		OptionPersistence::persist_with_retry( 'backupridge_checkpoints_' . $job_id, $checkpoints, false );
 		$this->last_checkpoint_persist_time = $now;
 	}
