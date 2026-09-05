@@ -76,5 +76,50 @@ defined( 'ABSPATH' ) || exit;
 				<a href="<?php echo esc_url( backupridge_get_upgrade_url( 'gopro-page' ) ); ?>" class="backupridge-btn backupridge-btn--primary" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'View Plans & Pricing', 'backupridge' ); ?></a>
 			</p>
 		</div>
+
+		<div class="backupridge-card" id="backupridge-pro-download-box">
+			<h2 class="backupridge-card__title"><?php esc_html_e( 'Already bought Pro?', 'backupridge' ); ?></h2>
+			<p class="backupridge-card__description">
+				<?php esc_html_e( 'This WordPress.org listing is the free edition. Pro ships as a separate plugin file — enter your license key below to download it.', 'backupridge' ); ?>
+			</p>
+
+			<form action="https://backupridge.com/v1/plugin/download/pro/latest" method="get" target="_blank" rel="noopener noreferrer">
+				<div class="backupridge-form-group">
+					<label for="backupridge-gopro-download-key" class="backupridge-form-group__label">
+						<?php esc_html_e( 'License key', 'backupridge' ); ?>
+					</label>
+					<input type="text" id="backupridge-gopro-download-key" name="key" class="backupridge-input backupridge-input--wide" placeholder="<?php esc_attr_e( 'Enter your license key', 'backupridge' ); ?>" autocomplete="off" required>
+				</div>
+				<p class="backupridge-form-group">
+					<button type="submit" class="backupridge-btn backupridge-btn--primary"><?php esc_html_e( 'Download Pro plugin', 'backupridge' ); ?></button>
+				</p>
+			</form>
+
+			<p class="backupridge-form-group__help">
+				<?php
+				echo wp_kses(
+					sprintf(
+						/* translators: %s: URL to the install-pro documentation page. */
+						__( 'Can\'t find your key, or want the manual download link instead? See <a href="%s" target="_blank" rel="noopener noreferrer">Install BackupRidge Pro</a>.', 'backupridge' ),
+						esc_url( 'https://backupridge.com/docs/install-pro' )
+					),
+					[
+						'a' => [
+							'href'   => [],
+							'target' => [],
+							'rel'    => [],
+						],
+					]
+				);
+				?>
+			</p>
+
+			<p class="backupridge-card__description"><strong><?php esc_html_e( 'After downloading:', 'backupridge' ); ?></strong></p>
+			<ol class="backupridge-form-group__help">
+				<li><?php esc_html_e( 'Go to Plugins → Add New → Upload Plugin.', 'backupridge' ); ?></li>
+				<li><?php esc_html_e( 'Choose the downloaded file, then select "Replace current with uploaded".', 'backupridge' ); ?></li>
+				<li><?php esc_html_e( 'Return to this page and activate BackupRidge Pro.', 'backupridge' ); ?></li>
+			</ol>
+		</div>
 	</div>
 </div>

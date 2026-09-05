@@ -105,6 +105,7 @@
       this.initSetupGuideLanding();
       this.initReviewRequestNotice();
       this.initSiteRescuedNotice();
+      this.initProDownloadNotice();
     },
 
     /**
@@ -146,6 +147,25 @@
         var jobId = notice.getAttribute('data-job-id');
         notice.parentNode.removeChild(notice);
         BackupridgeAdmin.Core.ajax('backupridge_dismiss_site_rescued', { job_id: jobId }, function() {});
+      });
+    },
+
+    /**
+     * server-side by ProDownloadNotice::should_show(), so this lives in core.js
+     * rather than backupridge-dashboard.js in case it ever renders elsewhere.
+     */
+    initProDownloadNotice: function() {
+      var notice = document.getElementById('backupridge-pro-download-notice');
+      if (!notice) {
+        return;
+      }
+      var button = notice.querySelector('[data-backupridge-dismiss-pro-download-notice]');
+      if (!button) {
+        return;
+      }
+      button.addEventListener('click', function() {
+        notice.parentNode.removeChild(notice);
+        BackupridgeAdmin.Core.ajax('backupridge_dismiss_pro_download_notice', {}, function() {});
       });
     },
 

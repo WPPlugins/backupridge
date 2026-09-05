@@ -208,6 +208,7 @@ class Plugin {
 		\add_option( 'backupridge_activated_at', \time(), '', false );
 
 		\BackupRidge\Core\BackupStatsTracker::register();
+		\BackupRidge\Core\RestoreSuccessTracker::register();
 		\BackupRidge\Core\FailureNotifier::register();
 
 		// Load translations on init priority 0 (WP 6.7+) so no __() calls run too early.

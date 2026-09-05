@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.43.0
+Stable tag: 1.44.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -62,6 +62,7 @@ Your archives live in accounts *you* own. There is no vendor cloud in the middle
 * **Custom backup filenames** — Choose a filename prefix (BackupRidge, site URL, or site name) with automatic date/time stamping.
 * **Multi-part downloads** — Download each archive part from the dashboard, or use Download All to queue sequential direct downloads (reliable on shared hosting).
 * **Log viewer** — Browse and download per-job log files directly from the admin UI.
+* **Email notifications** — Optional email after a successful and/or failed backup (you choose), sent to a configurable address that defaults to the site admin email if left blank; the address and which outcomes to notify are in Settings → Notifications.
 * **Webhook notifications** — Optional HTTP POST after a successful and/or failed backup (you choose): generic JSON, Slack incoming webhook, or Discord webhook format; URL, format, and which outcomes to notify are in Settings.
 * **Update-screen warning** — See a notice on WordPress update screens when no backup has been created in the last 24 hours.
 
@@ -174,6 +175,10 @@ Worked example: with daily scheduled backups and no tiered retention, a year of 
 = What is the difference between this plugin and BackupRidge Pro? =
 
 This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Pro](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, advanced webhooks, concurrent backups, and push migration/staging.
+
+= I bought a license. How do I get BackupRidge Pro? =
+
+Pro ships as its own plugin file — it does not live inside this WordPress.org listing, and this free plugin has no license field. On the Pro tab of this plugin, enter your license key under "Already bought Pro?" to download the Pro ZIP, then install it from Plugins → Add New → Upload Plugin, choosing "Replace current with uploaded" when prompted. See [backupridge.com/docs/install-pro](https://backupridge.com/docs/install-pro) for the full walkthrough.
 
 = What happens to my backups if BackupRidge disappears? =
 
@@ -290,6 +295,14 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.44.0 =
+**Second review-request trigger after a successful restore, a free-build "already own Pro?" download path, and dashboard/storage reliability fixes.**
+
+* Added: A second review-request trigger now fires after a user's first successful restore or migration, in addition to the existing backup-count trigger.
+* Fix: The free build's Pro tab now has a license-key download box for anyone who already owns a Pro license, plus a dismissible "Bought Pro?" Dashboard notice.
+* Fix: The dashboard's "Last Backup" status bar now correctly shows jobs that completed with warnings instead of falling back to an older clean run.
+* Fix: A dead worker's redispatch could be blocked behind an unrelated destination's in-process fallback upload for tens of minutes; redispatch is now checked first.
+
 = 1.43.0 =
 **Silent-kill forensics, and a checkpoint-growth attempt-clearing fix for parallel uploads.**
 
@@ -322,10 +335,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: A differential backup left with no restorable copy no longer keeps its full backup baseline exempt from retention indefinitely.
 * Fix: The Backup History "will be pruned next" badge now reflects the actual retention pass size, and count mode now also flags full backups kept only to protect a dependent differential.
 
-= 1.42.1 =
-**Retention and kill-window recovery reliability fixes.**
-
-* Fix: The post-completion retention cleanup step is now itself kill-survivable, so it can no longer be left permanently unreached for a job on a host that terminates the process mid-cleanup.
-* Fix: A kill observation that carries no new evidence no longer resets an in-progress kill-window recovery streak, so a real kill late in an otherwise clean run can no longer silently keep the learned window flat.
-
-For the complete version history (including 1.42.0 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.42.1 and earlier), see the plugin's SVN changelog.

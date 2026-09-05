@@ -43,6 +43,7 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_dismiss_setup_strip', [ $this, 'handle_dismiss_setup_strip' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_offsite_card', [ $this, 'handle_dismiss_offsite_card' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_review_request', [ $this, 'handle_dismiss_review_request' ] );
+		\add_action( 'wp_ajax_backupridge_dismiss_pro_download_notice', [ $this, 'handle_dismiss_pro_download_notice' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_site_rescued', [ $this, 'handle_dismiss_site_rescued' ] );
 		\add_action( 'wp_ajax_backupridge_save_onboarding_step', [ $this, 'handle_save_onboarding_step' ] );
 		\add_action( 'wp_ajax_backupridge_detect_host', [ $this, 'handle_detect_host' ] );
@@ -836,6 +837,17 @@ class SettingsAjaxHandler extends AjaxHandler {
 		}
 
 		$this->send_success( [ 'message' => \__( 'Preference saved.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Persist a permanent dismissal of the "bought Pro?" Dashboard notice (plugin#1326).
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_pro_download_notice(): void {
+		\backupridge_verify_ajax_request();
+		\update_user_meta( \get_current_user_id(), 'backupridge_pro_download_notice_dismissed', 1 );
+		$this->send_success( [ 'message' => \__( 'Dismissed.', 'backupridge' ) ] );
 	}
 
 	/**

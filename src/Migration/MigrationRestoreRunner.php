@@ -153,6 +153,11 @@ class MigrationRestoreRunner {
 			$job['restored_at'] = \time();
 			\update_option( $job_option, $job, false );
 
+			// Migration-receive is always initiated by an admin pairing this site as a
+			// destination -- no automatic-rollback-style path exists here to exclude
+			// (see RestoreAjaxHandler::run_restore_engine_safely() for the restore side).
+			\do_action( 'backupridge_migration_restore_completed', $migration_id );
+
 			// Single-use contract: burn the key now that the restore has landed,
 			// so a leaked key cannot authorize a second full-site-overwrite push.
 			// Deliberately after the 'restored' write, not before: a failure

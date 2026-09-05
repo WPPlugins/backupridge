@@ -181,6 +181,13 @@ class RestoreAjaxHandler extends AjaxHandler {
 	/**
 	 * Run RestoreEngine and provide a safety-net for the failed-status write.
 	 *
+	 * Fires `backupridge_restore_completed` on a clean finish -- this is the only
+	 * call path a user-initiated restore takes (including a #783 pre-update-snapshot
+	 * rollback the user clicked), so it doubles as the "user-initiated" signal
+	 * {@see \BackupRidge\Core\RestoreSuccessTracker} needs for #1336's second
+	 * review-request trigger. The automatic self-healing rollback (#1010/#1011)
+	 * calls `RestoreOrchestrator::start_restore()` directly and never reaches here.
+	 *
 	 * @since 1.24.0
 	 *
 	 * @param string                    $job_id         Job ID.
@@ -203,6 +210,11 @@ class RestoreAjaxHandler extends AjaxHandler {
 			$source_options,
 			$job_override
 		);
+
+		$status = RestoreEngine::get_restore_status( $job_id );
+		if ( 'complete' === ( $status['phase'] ?? '' ) ) {
+			\do_action( 'backupridge_restore_completed', $job_id );
+		}
 	}
 
 	/**

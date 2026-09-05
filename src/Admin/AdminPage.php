@@ -44,6 +44,7 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_settings_drift_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_parallel_uploads_suggestion_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_performance_suggestions_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_pro_download_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_review_request_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_site_rescued_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
@@ -206,6 +207,27 @@ class AdminPage {
 			</p>
 		</div>
 		<?php
+	}
+
+	/**
+	 * build only, pointing at the download box added to the Pro tab.
+	 *
+	 * @since 1.43.1
+	 *
+	 * @return void
+	 */
+	public function maybe_show_pro_download_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge-dashboard' ) ) {
+			return;
+		}
+		if ( ! \BackupRidge\Admin\ProDownloadNotice::should_show() ) {
+			return;
+		}
+		\BackupRidge\Admin\ProDownloadNotice::render();
 	}
 
 	/**
@@ -1656,7 +1678,7 @@ class AdminPage {
 			}
 		}
 		foreach ( $jobs as $job ) {
-			if ( 'complete' === ( $job['status'] ?? '' ) ) {
+			if ( \in_array( $job['status'] ?? '', [ 'complete', 'complete_with_warnings' ], true ) ) {
 				$last_job = $job;
 				break;
 			}
@@ -1671,7 +1693,7 @@ class AdminPage {
 		];
 
 		$last_backup = null;
-		if ( $last_job && 'complete' === ( $last_job['status'] ?? '' ) ) {
+		if ( $last_job && \in_array( $last_job['status'] ?? '', [ 'complete', 'complete_with_warnings' ], true ) ) {
 			$created = (int) ( $last_job['created_at'] ?? 0 );
 			// See BackupListAjaxHandler::format_job_for_display() (#800): completed_at is
 			// immune to metadata-only updates (e.g. pin/unpin) that also bump updated_at.
@@ -1691,7 +1713,7 @@ class AdminPage {
 			$last_backup = [
 				'id'             => $last_job['id'],
 				'date'           => $created,
-				'status'         => 'complete',
+				'status'         => $last_job['status'],
 				'size_bytes'     => $size,
 				'archive_count'  => $count,
 				'duration_sec'   => $completed - $created,

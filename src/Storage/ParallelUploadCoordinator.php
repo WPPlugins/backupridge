@@ -583,6 +583,11 @@ class ParallelUploadCoordinator {
 					if ( (int) ( $record['attempts'] ?? 0 ) > 0 ) {
 						$record['attempts'] = 0;
 					}
+					// Growth is a state change back to "alive" -- the next time this worker looks
+					// lost is a fresh verdict, not a continuation of the one already logged (#1342).
+					if ( ! empty( $record['lost_notified'] ) ) {
+						$record['lost_notified'] = false;
+					}
 					$record['checkpoint_bytes'] = $current_bytes;
 					$records[ $destination ]    = $record;
 					self::write_worker( $job_id, $destination, $record );
@@ -595,7 +600,16 @@ class ParallelUploadCoordinator {
 						$exhausted_evidence[ $destination ] = $current_bytes;
 						continue;
 					}
-					$this->log_liveness_evidence( $job_id, $destination, $record, $current_bytes );
+					// One WARNING for the first verdict, not one per poll (#1342: 44 identical
+					// lines over 47 minutes buried everything else in the log). A state change --
+					// checkpoint growth above, or a fresh dispatch below -- clears the flag so the
+					// *next* time this worker looks lost is logged again.
+					if ( empty( $record['lost_notified'] ) ) {
+						$this->log_liveness_evidence( $job_id, $destination, $record, $current_bytes );
+						$record['lost_notified'] = true;
+						$records[ $destination ] = $record;
+						self::write_worker( $job_id, $destination, $record );
+					}
 					$pending[] = $destination;
 					continue;
 				}
@@ -636,12 +650,14 @@ class ParallelUploadCoordinator {
 				return $results;
 			}
 
-			// Runs synchronously, in this same request — that is the point: it reuses whatever
-			// slice budget is left instead of a background process that just proved unreliable.
-			foreach ( $fallback as $destination ) {
-				$this->run_fallback_upload( $job, $job_id, $destination, $abort_check, $resumption_check, $defer_retry );
-			}
-
+			// Dispatch every still-pending replacement *before* running any in-process fallback
+			// below — dispatch is a cheap non-blocking HTTP fire-and-forget (#33/#1033), while a
+			// fallback upload is a blocking call that can consume this entire slice (or several,
+			// across resumption yields) before returning. Fallback for one destination must never
+			// gate a replacement dispatch for a *different* one: a dead worker holding no other
+			// resource still starved its own re-dispatch for up to 47 minutes behind a concurrent
+			// fallback in the field, logging an identical "looks lost" line on every poll while it
+			// waited for a turn that this ordering never gave it (#1342).
 			foreach ( $pending as $destination ) {
 				if ( $active >= $max_concurrent ) {
 					break;
@@ -650,6 +666,12 @@ class ParallelUploadCoordinator {
 					$dispatched_any = true;
 					++$active;
 				}
+			}
+
+			// Runs synchronously, in this same request — that is the point: it reuses whatever
+			// slice budget is left instead of a background process that just proved unreliable.
+			foreach ( $fallback as $destination ) {
+				$this->run_fallback_upload( $job, $job_id, $destination, $abort_check, $resumption_check, $defer_retry );
 			}
 
 			// At least one worker is now live (surviving from an earlier poll or freshly
@@ -1037,6 +1059,7 @@ class ParallelUploadCoordinator {
 		$record['attempts']      = $attempts;
 		$record['dispatched_at'] = \time();
 		$record['heartbeat']     = \time();
+		$record['lost_notified'] = false;
 		self::write_worker( $job_id, $destination, $record );
 
 		$url = $this->worker_url( $job, $destination );
