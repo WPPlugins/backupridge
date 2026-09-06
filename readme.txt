@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.44.0
+Stable tag: 1.44.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,11 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.44.1 =
+**Slice watchdog reliability fix for slow-host backups.**
+
+* Fix: On a slow host whose backup jobs run with a longer resume interval, the slice watchdog could mistake a healthy, still-running backup slice for a stalled one and restart it repeatedly. The watchdog now scales its expectations to each job's own resume interval and checks whether the process is actually still alive before restarting anything.
+
 = 1.44.0 =
 **Second review-request trigger after a successful restore, a free-build "already own Pro?" download path, and dashboard/storage reliability fixes.**
 
@@ -327,12 +332,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: The parallel-upload coordinator could wrongly declare an actively-uploading worker dead on a slow or throttled host and burn its retry attempts relaunching it; it now also treats growing upload progress as proof the worker is still alive.
 * Fix: A retention "surplus" warning could name a killed-and-retried slice as the cause while its own recorded counter read zero; the counter now always reflects what actually happened, so the warning matches the log.
 
-= 1.42.2 =
-**Retention reliability fixes.**
-
-* Fix: Scheduled retention cleanup now runs without a PHP error introduced by 1.42.1's kill-survivable cleanup change, restoring normal retention passes on every backup job.
-* Fix: Kill-window recovery could stop advancing on a healthy host once its slices settled into a steady cadence, even though the host kept handing off cleanly.
-* Fix: A differential backup left with no restorable copy no longer keeps its full backup baseline exempt from retention indefinitely.
-* Fix: The Backup History "will be pruned next" badge now reflects the actual retention pass size, and count mode now also flags full backups kept only to protect a dependent differential.
-
-For the complete version history (including 1.42.1 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.42.2 and earlier), see the plugin's SVN changelog.

@@ -149,6 +149,43 @@ class Scheduler {
 	private const WATCHDOG_FINALIZE_GRACE = 600;
 
 	/**
+	 * Floor (seconds) for the watchdog's general staleness expectations (the "is this
+	 * lock/heartbeat too old to be alive" window and the "has this job's updated_at gone
+	 * quiet too long" idle threshold). Matches the pre-#1360 fixed constants so a job at
+	 * the default 60s resume_interval keeps its existing prompt dead-slice detection.
+	 */
+	private const WATCHDOG_WINDOW_FLOOR = 120;
+
+	/**
+	 * Extra grace (seconds) added on top of a job's own resume_interval when sizing the
+	 * watchdog's staleness expectations (#1360).
+	 *
+	 * A fixed staleness window cannot survive an adaptive resume_interval that legitimately
+	 * grows toward resume_interval_max (900s) on a slow host: run 87 (#680) showed the
+	 * watchdog killing slices that were 1-2 minutes into a 900s budget, on a metronomic
+	 * 5-minute cadence matching its own fixed window rather than anything the host actually
+	 * did. The same slow-host conditions that grow resume_interval also stretch the gaps
+	 * between activity/lock-heartbeat touches (record_activity() only fires per
+	 * file/table, not on a timer), so the watchdog must expect at least "this slice's own
+	 * budget, plus a grace period" of silence before treating it as stale.
+	 */
+	private const WATCHDOG_INTERVAL_GRACE = 60;
+
+	/**
+	 * Floor (seconds) for the watchdog's tolerance of an already-scheduled resumption
+	 * event that has not fired yet. Unrelated to slice length -- this only covers cron
+	 * dispatch drift -- so it scales far more mildly than the staleness window.
+	 */
+	private const WATCHDOG_PAST_DUE_FLOOR = 45;
+
+	/**
+	 * Fallback resume_interval (seconds) for a job record missing the field entirely.
+	 * Matches SettingsManager's resume_interval_initial default; should not occur in
+	 * practice since every job is created with the field set.
+	 */
+	private const DEFAULT_RESUME_INTERVAL = 60;
+
+	/**
 	 * Default age (seconds, 12h) after which an unclaimed job temp directory is swept.
 	 *
 	 * Deliberately independent of `log_retention_days`: that knob governs diagnostics, and
@@ -493,10 +530,12 @@ class Scheduler {
 		// Clear stale-recovery marker and fingerprint so a future stall gets one recovery attempt.
 		\delete_transient( 'backupridge_stale_recovery_attempted_' . $job_id );
 		\delete_transient( 'backupridge_stale_recovery_fingerprint_' . $job_id );
-		// Clear watchdog retry, first-retry, and fingerprint so next missed resumption gets fresh 15 retries.
-		\delete_transient( 'backupridge_watchdog_retry_' . $job_id );
-		\delete_transient( 'backupridge_watchdog_first_retry_' . $job_id );
-		\delete_transient( 'backupridge_watchdog_first_retry_fingerprint_' . $job_id );
+		// Clear watchdog retry bookkeeping only when there is real evidence this job made
+		// progress since the watchdog last restarted it (#1360) -- see
+		// maybe_clear_watchdog_retry_state() for why an unconditional clear here breaks
+		// down when this very resumption is itself a false-kill restart that gets killed
+		// again moments later.
+		self::maybe_clear_watchdog_retry_state( $job_id, $job );
 
 		try {
 			$this->engine->execute( $job_id );
@@ -745,15 +784,18 @@ class Scheduler {
 		$lock_manager    = new LockManager( $backupridge_dir . '/locks' );
 		$log_manager     = new LogManager( $backupridge_dir . '/logs' );
 
-		$watchdog_window = 120;
-		$past_due_sec    = 45;
-		$min_idle_sec    = 60;
-
 		foreach ( $running as $job ) {
 			$job_id = $job['id'] ?? '';
 			if ( '' === $job_id ) {
 				continue;
 			}
+
+			// #1360: staleness expectations scale with this job's own adaptive
+			// resume_interval instead of a fixed window -- a slice legitimately budgeted
+			// 900s is not dead at 121s just because a fixed 120s constant says so.
+			$watchdog_window = $this->watchdog_staleness_window( $job );
+			$min_idle_sec    = $watchdog_window;
+			$past_due_sec    = $this->watchdog_past_due_seconds( $job );
 
 			if ( $lock_manager->is_lock_active( $job_id, $watchdog_window ) ) {
 				continue;
@@ -788,6 +830,36 @@ class Scheduler {
 			$next_run = \wp_next_scheduled( 'backupridge_backup_resume', [ $job_id, $rc ] );
 			$pending  = $next_run && $next_run >= ( \time() - $past_due_sec );
 			if ( $pending ) {
+				continue;
+			}
+
+			// #1360: a stale lock/heartbeat only proves the owner has not touched them
+			// recently, not that it is gone -- the same ambiguity PR#1298/#1304 resolved
+			// for parallel upload workers by consulting real liveness evidence before
+			// declaring a worker lost. Consult the lock's real owner-PID liveness and the
+			// kill-forensics breadcrumb (#1219) the same way: every "looks lost" verdict is
+			// logged with its evidence, whether or not it proceeds, so a future false-kill
+			// is diagnosable from the job log alone. A verdict with no crash breadcrumb AND
+			// a confirmed-alive owner is inconclusive -- log the suspicion and re-check on
+			// the next tick rather than double-dispatching a slice that may simply be
+			// running long between activity ticks.
+			$owner_alive     = $lock_manager->is_owner_process_alive( $job_id );
+			$raw_checkpoints = \get_option( 'backupridge_checkpoints_' . $job_id, [] );
+			$forensics       = KillForensics::classify( \is_array( $raw_checkpoints ) ? $raw_checkpoints : [] );
+			$has_breadcrumb  = ! empty( $forensics['available'] );
+			$inconclusive    = ( true === $owner_alive ) && ! $has_breadcrumb;
+
+			$this->log_watchdog_liveness_evidence(
+				$log_manager,
+				$job_id,
+				$time_since_update,
+				$watchdog_window,
+				$owner_alive,
+				$has_breadcrumb,
+				! $inconclusive
+			);
+
+			if ( $inconclusive ) {
 				continue;
 			}
 
@@ -904,6 +976,152 @@ class Scheduler {
 		if ( null !== $jqm ) {
 			$jqm->drain_queue();
 		}
+	}
+
+	/**
+	 * Effective watchdog staleness window (seconds) for a job: how long its lock may go
+	 * without a heartbeat, or its record without an updated_at bump, before it looks lost.
+	 *
+	 * Scales with the job's own resume_interval (#1360) instead of a fixed constant --
+	 * see WATCHDOG_INTERVAL_GRACE's docblock for why a fixed window cannot survive an
+	 * adaptive interval that legitimately reaches resume_interval_max on a slow host.
+	 * Floored at WATCHDOG_WINDOW_FLOOR so a job at the 60s default keeps its existing
+	 * prompt dead-slice detection.
+	 *
+	 * @since 1.44.1
+	 *
+	 * @param array<string, mixed> $job Job array.
+	 * @return int Staleness window in seconds.
+	 */
+	private function watchdog_staleness_window( array $job ): int {
+		$resume_interval = (int) ( $job['resume_interval'] ?? self::DEFAULT_RESUME_INTERVAL );
+
+		return \max( self::WATCHDOG_WINDOW_FLOOR, $resume_interval + self::WATCHDOG_INTERVAL_GRACE );
+	}
+
+	/**
+	 * Effective tolerance (seconds) for an already-scheduled resumption event that has not
+	 * fired yet, before the watchdog stops treating it as merely pending.
+	 *
+	 * Scales mildly with resume_interval -- this covers cron dispatch drift, not slice
+	 * length, so it does not need the full budget-plus-grace treatment
+	 * {@see watchdog_staleness_window()} applies.
+	 *
+	 * @since 1.44.1
+	 *
+	 * @param array<string, mixed> $job Job array.
+	 * @return int Past-due tolerance in seconds.
+	 */
+	private function watchdog_past_due_seconds( array $job ): int {
+		$resume_interval = (int) ( $job['resume_interval'] ?? self::DEFAULT_RESUME_INTERVAL );
+
+		return \max( self::WATCHDOG_PAST_DUE_FLOOR, (int) \ceil( $resume_interval * 0.1 ) );
+	}
+
+	/**
+	 * Log the liveness evidence behind a "slice looks lost" watchdog verdict (#1360),
+	 * whether or not it proceeds to a restart.
+	 *
+	 * Same principle as ParallelUploadCoordinator::log_liveness_evidence() (#1297/#1304):
+	 * a stale heartbeat alone is not proof of death, so every verdict must be diagnosable
+	 * from the job's backup log -- including a suspicion that does NOT lead to a restart,
+	 * not only the restarts that follow one.
+	 *
+	 * @since 1.44.1
+	 *
+	 * @param LogManager $log_manager        Log manager for the job's backup log.
+	 * @param string     $job_id             Job ID.
+	 * @param int        $time_since_update  Seconds since the job record was last updated.
+	 * @param int        $watchdog_window    Effective staleness window applied.
+	 * @param bool|null  $owner_alive        Result of LockManager::is_owner_process_alive().
+	 * @param bool       $has_breadcrumb     Whether KillForensics::classify() found a breadcrumb.
+	 * @param bool       $proceeding         Whether the watchdog is proceeding to restart.
+	 * @return void
+	 */
+	private function log_watchdog_liveness_evidence( LogManager $log_manager, string $job_id, int $time_since_update, int $watchdog_window, ?bool $owner_alive, bool $has_breadcrumb, bool $proceeding ): void {
+		if ( null === $owner_alive ) {
+			$owner_state = \__( 'unverifiable', 'backupridge' );
+		} elseif ( $owner_alive ) {
+			$owner_state = \__( 'alive', 'backupridge' );
+		} else {
+			$owner_state = \__( 'not found', 'backupridge' );
+		}
+
+		$log_manager->log(
+			$job_id,
+			'warning',
+			\sprintf(
+				/* translators: 1: idle seconds, 2: staleness window in seconds, 3: owner liveness state, 4: breadcrumb presence, 5: verdict */
+				\__( 'Watchdog: slice looks lost -- idle %1$ds (beyond %2$ds), owner process %3$s, crash breadcrumb %4$s. %5$s', 'backupridge' ),
+				$time_since_update,
+				$watchdog_window,
+				$owner_state,
+				$has_breadcrumb ? \__( 'present', 'backupridge' ) : \__( 'absent', 'backupridge' ),
+				$proceeding
+					? \__( 'Proceeding with restart.', 'backupridge' )
+					: \__( 'No confirmed death and no breadcrumb; treating as inconclusive, not restarting this tick.', 'backupridge' )
+			)
+		);
+	}
+
+	/**
+	 * Clear the watchdog's per-incident retry bookkeeping for a job, but only when there
+	 * is real evidence of forward progress since the watchdog last restarted it (#1360).
+	 *
+	 * Both resume_backup() and BackupEngine::execute() call this at the point a
+	 * resumption actually starts running. Previously they cleared
+	 * backupridge_watchdog_retry_<job_id> unconditionally, on the theory that a
+	 * resumption which got this far earned a fresh set of retries. That reasoning breaks
+	 * when the freshly-dispatched resumption is itself a false-kill restart that gets
+	 * killed again moments later (the loop #1360 reports): the counter resets to 0 every
+	 * time, so every verdict logs "attempt 1 of 15" and the incident never converges on
+	 * either recovery or the WATCHDOG_MAX_RETRIES failure path, even though
+	 * HostPerformanceProfile and unscheduled_restart_count show it is the same continuing
+	 * incident.
+	 *
+	 * Progress is judged the same way the existing retry-exhaustion check already does
+	 * (backupridge_watchdog_first_retry_<job_id> / backupridge_watchdog_first_retry_fingerprint_<job_id>):
+	 * either the job record's updated_at has moved past the value recorded when the
+	 * watchdog first restarted this incident, or the job's ProgressFingerprint has
+	 * changed. No first-retry baseline recorded at all means no watchdog incident is in
+	 * progress for this job (the common case), so clearing is always safe there.
+	 *
+	 * @since 1.44.1
+	 *
+	 * @param string               $job_id Job ID.
+	 * @param array<string, mixed> $job    Job array as read at the start of this resumption.
+	 * @return void
+	 */
+	public static function maybe_clear_watchdog_retry_state( string $job_id, array $job ): void {
+		$retry_key          = 'backupridge_watchdog_retry_' . $job_id;
+		$first_retry_key    = 'backupridge_watchdog_first_retry_' . $job_id;
+		$first_retry_fp_key = 'backupridge_watchdog_first_retry_fingerprint_' . $job_id;
+
+		$first_retry_at = \get_transient( $first_retry_key );
+		if ( false === $first_retry_at || ! \is_numeric( $first_retry_at ) ) {
+			// No watchdog incident baseline recorded -- nothing to gate. Clear
+			// unconditionally so a future missed resumption gets the full retry budget.
+			\delete_transient( $retry_key );
+			\delete_transient( $first_retry_key );
+			\delete_transient( $first_retry_fp_key );
+			return;
+		}
+
+		$job_updated      = (int) ( $job['updated_at'] ?? 0 );
+		$updated_advanced = $job_updated > (int) $first_retry_at;
+
+		$first_retry_fp       = \get_transient( $first_retry_fp_key );
+		$current_fp           = ProgressFingerprint::get( $job_id );
+		$fingerprint_advanced = ( \is_string( $first_retry_fp ) && $current_fp !== $first_retry_fp );
+
+		if ( $updated_advanced || $fingerprint_advanced ) {
+			\delete_transient( $retry_key );
+			\delete_transient( $first_retry_key );
+			\delete_transient( $first_retry_fp_key );
+		}
+		// Otherwise: leave the counters in place so a false-kill restart of this same
+		// segment continues the same incident's attempt count instead of resetting to
+		// "attempt 1 of 15" (#1360).
 	}
 
 	/**

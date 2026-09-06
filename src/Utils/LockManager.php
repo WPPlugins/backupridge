@@ -112,13 +112,29 @@ class LockManager {
 	 * @return bool True if the PID is confirmed to still be running.
 	 */
 	private function is_pid_alive( string $lock_content ): bool {
-		$pid_str = trim( $lock_content );
-		if ( '' === $pid_str || ! ctype_digit( $pid_str ) ) {
+		$pid = self::parse_pid( $lock_content );
+		if ( null === $pid ) {
 			return false;
 		}
-		$pid = (int) $pid_str;
+
+		return true === self::pid_liveness( $pid );
+	}
+
+	/**
+	 * Tri-state liveness check for a specific PID.
+	 *
+	 * Unlike {@see is_pid_alive()}, which collapses "confirmed dead" and "cannot tell"
+	 * into false because both mean "safe to reclaim" for its caller, this distinguishes
+	 * the two: a caller deciding whether a *lock*, not just a stale-looking mtime, still
+	 * has a live owner needs to know when it simply cannot tell (#1360).
+	 *
+	 * @param int $pid Process ID to check.
+	 * @return bool|null True/false when determinable; null when this host offers no
+	 *                    posix/procfs liveness primitive to decide with.
+	 */
+	private static function pid_liveness( int $pid ): ?bool {
 		if ( $pid <= 0 ) {
-			return false;
+			return null;
 		}
 
 		if ( \function_exists( 'posix_kill' ) && \function_exists( 'posix_get_last_error' ) ) {
@@ -134,7 +150,55 @@ class LockManager {
 			return @is_dir( '/proc/' . $pid );
 		}
 
-		return false;
+		return null;
+	}
+
+	/**
+	 * Parse a lock file's raw contents into the PID it records.
+	 *
+	 * @param string $lock_content Raw contents of the lock file (expected to be a PID).
+	 * @return int|null The PID, or null when the contents do not look like one.
+	 */
+	private static function parse_pid( string $lock_content ): ?int {
+		$pid_str = trim( $lock_content );
+		if ( '' === $pid_str || ! ctype_digit( $pid_str ) ) {
+			return null;
+		}
+		$pid = (int) $pid_str;
+
+		return $pid > 0 ? $pid : null;
+	}
+
+	/**
+	 * Whether the process recorded as a job lock's current owner is confirmed alive.
+	 *
+	 * Consulted by the slice watchdog (#1360) as real liveness evidence before declaring a
+	 * stale-*looking* slice dead: a lock file whose mtime has not been touched recently only
+	 * means the owner has not heartbeated -- not that it is gone -- exactly the ambiguity
+	 * PR#1298/#1304 resolved for parallel upload workers by treating checkpoint progress as
+	 * proof of life. This reads the PID directly from the lock file on disk (there is no open
+	 * handle to consult: the watchdog runs in a different request/process than the slice it
+	 * is evaluating).
+	 *
+	 * @since 1.44.1
+	 *
+	 * @param string $job_id Job ID.
+	 * @return bool|null True/false when determinable; null when the lock file is missing,
+	 *                    unreadable, records no PID, or this host offers no posix/procfs
+	 *                    liveness primitive to decide with.
+	 */
+	public function is_owner_process_alive( string $job_id ): ?bool {
+		$path = $this->lock_path( $job_id );
+		if ( ! file_exists( $path ) ) {
+			return null;
+		}
+
+		$pid = self::parse_pid( (string) file_get_contents( $path ) );
+		if ( null === $pid ) {
+			return null;
+		}
+
+		return self::pid_liveness( $pid );
 	}
 
 	/**

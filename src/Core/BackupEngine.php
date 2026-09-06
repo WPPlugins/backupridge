@@ -963,8 +963,12 @@ class BackupEngine {
 			return;
 		}
 
-		// Clear watchdog retry count so this segment gets full retries if the next resumption fails.
-		\delete_transient( 'backupridge_watchdog_retry_' . $job_id );
+		// Clear watchdog retry bookkeeping only when there is real evidence this job made
+		// progress since the watchdog last restarted it (#1360) -- see
+		// Scheduler::maybe_clear_watchdog_retry_state() for why an unconditional clear
+		// here breaks down when this very resumption is itself a false-kill restart that
+		// gets killed again moments later.
+		Scheduler::maybe_clear_watchdog_retry_state( $job_id, $job );
 
 		$this->resumption->init_for_job(
 			$job,
