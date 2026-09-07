@@ -1444,6 +1444,8 @@ class AdminPage {
 				// translators: %s: the reason the restore point failed.
 				'snapshotFailedConfirm' => \__( 'The pre-update restore point could not be created (%s). Continue with the update anyway?', 'backupridge' ),
 				'snapshotFailedUnknown' => \__( 'unknown error', 'backupridge' ),
+				'snapshotStillRunningReason' => \__( 'the restore point is taking longer than expected', 'backupridge' ),
+				'snapshotStatusUnavailableReason' => \__( 'the restore point status could not be checked', 'backupridge' ),
 			],
 		];
 		if ( \current_user_can( \backupridge_admin_capability() ) ) {

@@ -220,6 +220,10 @@ class BackupListAjaxHandler extends AjaxHandler {
 			'includes_database'  => \in_array( 'database', $components, true ),
 			'timestamp'          => (int) ( $job['backup_start_time'] ?? $job['created_at'] ?? 0 ),
 			'pinned'             => '' !== $pin_stem && \BackupRidge\Core\PinManager::is_stem_pinned( $pin_stem ),
+			// Set by PreUpdateSnapshotStampingGuard when the update it precedes proceeded
+			// while this snapshot was still archiving (#1369) -- the widget warns that the
+			// restore point may contain post-update files.
+			'may_include_post_update_files' => ! empty( $metadata['update_proceeded_before_complete'] ),
 		];
 	}
 

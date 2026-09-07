@@ -164,6 +164,22 @@ class PostUpdateHealthChecker {
 	}
 
 	/**
+	 * Terminal-success statuses: {@see find_matching_job()}'s default, and the health
+	 * check / rollback path's precondition.
+	 *
+	 * @since 1.41.0
+	 */
+	private const COMPLETE_STATUSES = [ 'complete', 'complete_with_warnings' ];
+
+	/**
+	 * Non-terminal statuses: a job that hasn't finished (or failed/aborted) yet.
+	 * {@see find_non_terminal_matching_job()}'s status filter (#1369).
+	 *
+	 * @since 1.44.2
+	 */
+	private const NON_TERMINAL_STATUSES = [ 'queued', 'pending', 'running' ];
+
+	/**
 	 * Find the most recent, complete `pre_update` job with the given initiator covering
 	 * any of the given targets.
 	 *
@@ -175,9 +191,41 @@ class PostUpdateHealthChecker {
 	 * @return array<string, mixed>|null
 	 */
 	public static function find_matching_job( TaskManager $task_manager, array $targets, string $initiator = 'interactive' ): ?array {
+		return self::find_job_matching( $task_manager, $targets, $initiator, self::COMPLETE_STATUSES );
+	}
+
+	/**
+	 * Find the most recent, non-terminal (still `queued`/`pending`/`running`) `pre_update`
+	 * job with the given initiator covering any of the given targets -- i.e. a snapshot
+	 * the update it precedes has outrun (#1369).
+	 *
+	 * @since 1.44.2
+	 *
+	 * @param TaskManager                                   $task_manager Task manager.
+	 * @param array<int, array{type: string, slug: string}> $targets      Targets from extract_targets().
+	 * @param string                                        $initiator    'interactive' or 'auto_update'.
+	 * @return array<string, mixed>|null
+	 */
+	public static function find_non_terminal_matching_job( TaskManager $task_manager, array $targets, string $initiator = 'interactive' ): ?array {
+		return self::find_job_matching( $task_manager, $targets, $initiator, self::NON_TERMINAL_STATUSES );
+	}
+
+	/**
+	 * Shared job-list scan behind {@see find_matching_job()} and
+	 * {@see find_non_terminal_matching_job()}.
+	 *
+	 * @since 1.44.2
+	 *
+	 * @param TaskManager                                   $task_manager     Task manager.
+	 * @param array<int, array{type: string, slug: string}> $targets          Targets to match.
+	 * @param string                                        $initiator        'interactive' or 'auto_update'.
+	 * @param array<int, string>                            $allowed_statuses Statuses a matching job may have.
+	 * @return array<string, mixed>|null
+	 */
+	private static function find_job_matching( TaskManager $task_manager, array $targets, string $initiator, array $allowed_statuses ): ?array {
 		$result = $task_manager->list_jobs( 1, 50 );
 		foreach ( $result['jobs'] ?? [] as $job ) {
-			if ( self::job_matches_targets( $job, $targets, $initiator ) ) {
+			if ( self::job_matches_targets( $job, $targets, $initiator, $allowed_statuses ) ) {
 				return $job;
 			}
 		}
@@ -185,22 +233,23 @@ class PostUpdateHealthChecker {
 	}
 
 	/**
-	 * Whether a job is a complete `pre_update` snapshot with the given initiator
-	 * covering at least one of the given targets.
+	 * Whether a job is a `pre_update` snapshot in one of `$allowed_statuses`, with the
+	 * given initiator, covering at least one of the given targets.
 	 *
 	 * @since 1.41.0
 	 *
-	 * @param array<string, mixed>                          $job       Job record.
-	 * @param array<int, array{type: string, slug: string}> $targets   Targets to match.
-	 * @param string                                        $initiator 'interactive' or 'auto_update'.
+	 * @param array<string, mixed>                          $job              Job record.
+	 * @param array<int, array{type: string, slug: string}> $targets          Targets to match.
+	 * @param string                                        $initiator        'interactive' or 'auto_update'.
+	 * @param array<int, string>                            $allowed_statuses Statuses a matching job may have.
 	 * @return bool
 	 */
-	public static function job_matches_targets( array $job, array $targets, string $initiator = 'interactive' ): bool {
+	public static function job_matches_targets( array $job, array $targets, string $initiator = 'interactive', array $allowed_statuses = self::COMPLETE_STATUSES ): bool {
 		if ( 'pre_update' !== ( $job['type'] ?? '' ) ) {
 			return false;
 		}
 		$status = $job['status'] ?? '';
-		if ( ! \in_array( $status, [ 'complete', 'complete_with_warnings' ], true ) ) {
+		if ( ! \in_array( $status, $allowed_statuses, true ) ) {
 			return false;
 		}
 		$metadata = is_array( $job['update_metadata'] ?? null ) ? $job['update_metadata'] : [];

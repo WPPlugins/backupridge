@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.44.1
+Stable tag: 1.44.2
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,13 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.44.2 =
+**Pre-update snapshot confirmation fix and a backup-engine disk-preflight stall fix.**
+
+* Fix: A restore-point snapshot taken automatically before a plugin/theme/core update could let the update through without confirmation if the snapshot job hadn't actually finished yet. Both cases where this could happen now show the existing confirm-and-continue dialog instead of proceeding silently, and a new guard flags any restore point affected by this so the Restore Points widget can warn about it.
+* Fix: The backup engine's disk-preflight size estimate could be interrupted mid-scan on a host with a short PHP time limit and restart the whole phase from zero on every retry. It now checkpoints its progress every few seconds so it survives as one step instead of restarting, and logs what it's scanning along the way.
+* Fix: A restore-time INSERT-statement scanner could misjudge a value ending in an escaped backslash as still inside a quoted string, merging or dropping the rows that followed it.
+
 = 1.44.1 =
 **Slice watchdog reliability fix for slow-host backups.**
 
@@ -321,15 +328,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: Backup part file paths were derived differently in two places, causing every part after the first to be misreported as missing during resume forensics and silently weakening two related safeguards; part-path derivation is now unified into a single shared function.
 * Fix: The Pro update "Update Now" button could fail with "Forbidden" due to a stale cached download URL; a fresh URL is now used at download time.
 
-= 1.42.4 =
-**Parallel-upload worker-liveness timing fix.**
-
-* Fix: The parallel-upload coordinator's worker-liveness timeout was fixed at 180 seconds regardless of how long parts actually take on the current host, so on a slow or IO-throttled host an actively-uploading worker could still accumulate dispatch attempts across separate slow parts and eventually get replaced. The timeout now widens once enough real part uploads have been measured on this host, checkpoint growth clears a worker's accumulated attempts, and parallel uploads are capped at 2 concurrent workers on a measured IO-constrained host where extra concurrency was costing kills without speeding up individual parts.
-
-= 1.42.3 =
-**Parallel-upload and surplus-warning reliability fixes.**
-
-* Fix: The parallel-upload coordinator could wrongly declare an actively-uploading worker dead on a slow or throttled host and burn its retry attempts relaunching it; it now also treats growing upload progress as proof the worker is still alive.
-* Fix: A retention "surplus" warning could name a killed-and-retried slice as the cause while its own recorded counter read zero; the counter now always reflects what actually happened, so the warning matches the log.
-
-For the complete version history (including 1.42.2 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.42.4 and earlier), see the plugin's SVN changelog.

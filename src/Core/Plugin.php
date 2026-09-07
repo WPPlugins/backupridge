@@ -234,6 +234,12 @@ class Plugin {
 		// this early in init(), and the handler itself reads settings/wp_doing_cron() lazily.
 		\BackupRidge\Core\PostUpdateHealthChecker::register_hooks();
 
+		// Flags a pre-update snapshot an update outran (#1369): unlike the health checker
+		// above, this always runs -- it does not gate on the self-healing settings, since
+		// the Restore Points "may include post-update files" warning must stay accurate
+		// regardless of whether self-healing is enabled.
+		\BackupRidge\Core\PreUpdateSnapshotStampingGuard::register_hooks();
+
 		// Crash sentinel (#1011, part of epic #1009): attribute a fatal error on a later
 		// request to a recent background auto-update and auto-quarantine the broken
 		// plugin. Registered unconditionally for the same reason as the guards above --

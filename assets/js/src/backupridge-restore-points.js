@@ -133,6 +133,15 @@
     labelEl.textContent = point.label || 'Pre-update snapshot';
     li.appendChild(labelEl);
 
+    if (point.may_include_post_update_files) {
+      var badge = document.createElement('span');
+      badge.className = 'backupridge-badge backupridge-badge--warning';
+      badge.title = 'The update proceeded before this restore point finished, so it may ' +
+        'contain some post-update files alongside the pre-update database.';
+      badge.textContent = 'may include post-update files';
+      li.appendChild(badge);
+    }
+
     var metaEl = document.createElement('span');
     metaEl.className = 'backupridge-restore-point__meta';
     var initiatorText = 'auto_update' === point.initiator ? 'automatic update' : 'manual update';

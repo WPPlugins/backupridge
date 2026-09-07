@@ -105,6 +105,37 @@ class BackupEngine {
 	private const DISK_PREFLIGHT_WARN_MULTIPLIER = 1.5;
 
 	/**
+	 * How often (seconds of wall-clock time), while walking a component's directory tree
+	 * in estimate_component_size(), to ping the PHP execution timer and refresh the job
+	 * lock via ResumptionManager::record_activity() (#1372).
+	 *
+	 * This walk has no checkpointing -- a phase only ever resumes at whole-phase
+	 * granularity -- so on a large/slow component tree it previously ran with zero
+	 * timeout awareness: nothing reset PHP's own execution-time limit or the lock's
+	 * heartbeat while it counted files. On hosts where set_time_limit() only grants the
+	 * conservative 300s fallback (TimeoutManager::init()), that let a single component
+	 * walk get hard-killed by PHP mid-scan; since init has no partial progress to resume
+	 * from, the next slice restarted the walk from zero, over and over, for as long as the
+	 * tree took to enumerate -- a fully silent stall (#680 run 88: 90-137 minutes, no log
+	 * output) that also starved WP-Cron re-entries into bouncing off the held lock.
+	 * Pinging on the same cadence FileBackup already uses for its own long-running scan
+	 * lets one slice actually finish the walk instead of restarting it indefinitely.
+	 *
+	 * @var int
+	 */
+	private const DISK_PREFLIGHT_ACTIVITY_PING_SECONDS = 5;
+
+	/**
+	 * How often (seconds of wall-clock time) to write a breadcrumb log line while
+	 * estimate_component_size() is still walking a component's directory tree (#1372
+	 * ask 2). Sparser than the activity ping above -- this is purely for a human reading
+	 * the job log to see which component a long init is stuck in, not a liveness signal.
+	 *
+	 * @var int
+	 */
+	private const DISK_PREFLIGHT_BREADCRUMB_SECONDS = 30;
+
+	/**
 	 * Task manager instance
 	 *
 	 * @var TaskManager
@@ -483,10 +514,10 @@ class BackupEngine {
 				// Local-only destinations can never use rolling mode (RollingUploadCoordinator's
 				// own eligibility check) -- surfacing "turn on low-disk mode" for a host that
 				// cannot actually use it would be a dead end, not an offer.
-				$destinations         = is_array( $job['remote_destinations'] ?? null ) ? $job['remote_destinations'] : [];
-				$has_local_dest       = in_array( 'local', $destinations, true );
-				$has_remote_dest      = ! empty( array_diff( $destinations, [ 'local' ] ) );
-				$rolling_would_help   = $has_remote_dest && ! $has_local_dest && ! RollingUploadCoordinator::is_enabled();
+				$destinations       = is_array( $job['remote_destinations'] ?? null ) ? $job['remote_destinations'] : [];
+				$has_local_dest     = in_array( 'local', $destinations, true );
+				$has_remote_dest    = ! empty( array_diff( $destinations, [ 'local' ] ) );
+				$rolling_would_help = $has_remote_dest && ! $has_local_dest && ! RollingUploadCoordinator::is_enabled();
 				if ( $rolling_would_help ) {
 					throw new \RuntimeException(
 						sprintf(
@@ -692,6 +723,11 @@ class BackupEngine {
 				\RecursiveIteratorIterator::LEAVES_ONLY
 			);
 
+			$file_count      = 0;
+			$scan_started_at = microtime( true );
+			$last_ping_at    = $scan_started_at;
+			$last_crumb_at   = $scan_started_at;
+
 			foreach ( $iterator as $file ) {
 				if ( ! $file->isFile() ) {
 					continue;
@@ -717,6 +753,32 @@ class BackupEngine {
 
 				if ( ! $excluded_by_component && $size > 0 ) {
 					$total += $size;
+				}
+				++$file_count;
+
+				// This walk has no partial-progress checkpoint -- init only ever resumes at
+				// whole-phase granularity -- so a large/slow tree must survive as one slice
+				// instead of getting silently killed and restarted from zero (#1372). Ping on
+				// wall-clock time, not a file-count stride: a slow (e.g. network) filesystem can
+				// take this long to enumerate even a modest file count.
+				$now = microtime( true );
+				if ( $now - $last_ping_at >= self::DISK_PREFLIGHT_ACTIVITY_PING_SECONDS ) {
+					$this->resumption->record_activity();
+					$last_ping_at = $now;
+				}
+				if ( '' !== $job_id && $now - $last_crumb_at >= self::DISK_PREFLIGHT_BREADCRUMB_SECONDS ) {
+					$this->status->log(
+						$job_id,
+						'info',
+						sprintf(
+							/* translators: 1: component name, 2: number of files scanned so far, 3: elapsed seconds */
+							__( 'Estimating backup size: still scanning %1$s (%2$d files, %3$ds elapsed)...', 'backupridge' ),
+							$component,
+							$file_count,
+							(int) round( $now - $scan_started_at )
+						)
+					);
+					$last_crumb_at = $now;
 				}
 			}
 		} catch ( \Throwable $e ) {
@@ -938,16 +1000,48 @@ class BackupEngine {
 			}
 		);
 
-		$window = (int) ( $job['resume_interval'] ?? 120 );
+		// resume_interval (a lock shouldn't be assumed stale before at least one legitimate
+		// slice's worth of time has passed) but, once contention starts, grows via the
+		// dedicated lock_backoff_interval field below rather than by overwriting
+		// resume_interval itself -- see the backoff branch's comment for why (#1372).
+		$base_window    = (int) ( $job['resume_interval'] ?? 120 );
+		$backoff_window = (int) ( $job['lock_backoff_interval'] ?? 0 );
+		$window         = max( $base_window, $backoff_window );
 		if ( ! $this->lock->acquire( $job_id, $window ) ) {
-			// Another process active; increase interval and back off.
+			// Another process still holds this job's lock; increase the backoff window and
+			// return without doing any work. This used to overwrite the job's persisted
+			// resume_interval directly -- but resume_interval also sizes every future slice's
+			// execution budget (ResumptionManager::init_for_job() -> TimeoutManager::init()),
+			// so a few bounces caused by the job's OWN long-running slice (e.g. #1372's
+			// unbounded init-phase disk-preflight walk) ratcheted the interval to its 900s max
+			// and left it there for the rest of the run, well past the point contention
+			// actually cleared. lock_backoff_interval is a separate field so contention backoff
+			// can never leak into legitimate slice sizing, which stays governed solely by
+			// ResumptionManager::adjust_interval()'s own, more careful logic.
 			$settings     = get_option( 'backupridge_settings', [] );
 			$new_interval = min(
 				$window + 120,
 				(int) ( $settings['resume_interval_max'] ?? 900 )
 			);
-			$this->task_manager->update_job( $job_id, [ 'resume_interval' => $new_interval ] );
+			$this->task_manager->update_job( $job_id, [ 'lock_backoff_interval' => $new_interval ] );
+			$this->status->log(
+				$job_id,
+				'info',
+				sprintf(
+					/* translators: 1: how long the lock has been considered active for, in seconds, 2: seconds to wait before the next retry is allowed to reclaim it */
+					__( 'Another process still holds this job\'s lock (active window %1$ds); backing off, next retry window %2$ds.', 'backupridge' ),
+					$window,
+					$new_interval
+				)
+			);
 			return;
+		}
+
+		// Lock acquired: any prior contention has cleared, so drop the backoff window rather
+		// than letting it linger and inflate the overlap window on some unrelated future
+		// contention episode.
+		if ( $backoff_window > 0 ) {
+			$this->task_manager->update_job( $job_id, [ 'lock_backoff_interval' => 0 ] );
 		}
 
 		// Reload after lock acquisition so we do not proceed with stale in-memory state.

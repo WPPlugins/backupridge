@@ -3189,15 +3189,25 @@ class RestoreEngine {
 		$in_double = false;
 
 		for ( $i = 0; $i < $length; ++$i ) {
-			$ch   = $values_part[ $i ];
-			$prev = $i > 0 ? $values_part[ $i - 1 ] : '';
+			$ch = $values_part[ $i ];
 
-			if ( "'" === $ch && '\\' !== $prev && ! $in_double ) {
+			if ( ( $in_single || $in_double ) && '\\' === $ch ) {
+				// Escaped char (including an escaped backslash or an escaped quote):
+				// consume both bytes as a pair without inspecting the second byte,
+				// same pair-consuming scan SqlStatementValueRemapper::remap() uses.
+				// A single-byte "is the previous char a backslash" check misreads a
+				// value ending in an escaped backslash ('...\\') as still inside the
+				// string, since the closing quote's preceding byte is itself a '\'.
+				++$i;
+				continue;
+			}
+
+			if ( "'" === $ch && ! $in_double ) {
 				$in_single = ! $in_single;
 				continue;
 			}
 
-			if ( '"' === $ch && '\\' !== $prev && ! $in_single ) {
+			if ( '"' === $ch && ! $in_single ) {
 				$in_double = ! $in_double;
 				continue;
 			}

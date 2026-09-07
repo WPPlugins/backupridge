@@ -19,7 +19,8 @@
 
   var cfg = backupridgeAdmin.preUpdate;
   var POLL_INTERVAL_MS = 2000;
-  var MAX_POLL_MS = 5 * 60 * 1000;
+  var MAX_POLL_MS = 20 * 60 * 1000;
+  var MAX_CONSECUTIVE_POLL_ERRORS = 3;
   var NO_STATUS_GRACE_MS = 4000;
   var TERMINAL_SUCCESS = ['complete', 'complete_with_warnings'];
   var TERMINAL_FAILURE = ['failed', 'aborted'];
@@ -61,6 +62,13 @@
    * Poll backupridge_get_status until the job reaches a terminal state, or degrade
    * gracefully (fixed grace period) when status polling isn't available to this user
    * (edge case: a custom role with update capabilities but not manage_options).
+   *
+   * Every other exit path fails *closed*: the poll cap and a run of consecutive status
+   * errors (client timeout, host 5xx, nonce/cap rejection) surface the same confirm
+   * dialog a terminal `failed`/`aborted` job gets, instead of silently letting the
+   * update proceed while the snapshot is still archiving (#1369). A single transient
+   * error just retries -- one dropped admin-ajax poll on a slow host shouldn't force
+   * the dialog on an otherwise-healthy snapshot.
    */
   function pollUntilDone(jobId, statusEl, onDone) {
     if (!cfg.mainNonce) {
@@ -68,9 +76,10 @@
       return;
     }
     var startedAt = Date.now();
+    var consecutiveErrors = 0;
     function tick() {
       if (Date.now() - startedAt > MAX_POLL_MS) {
-        onDone(true);
+        onDone(confirmProceedAfterFailure(t('snapshotStillRunningReason', 'the restore point is taking longer than expected')));
         return;
       }
       backupridgeAdmin.Core.ajax(
@@ -78,9 +87,15 @@
         { job_id: jobId },
         function(response) {
           if (!response || !response.success) {
-            onDone(true);
+            consecutiveErrors++;
+            if (consecutiveErrors < MAX_CONSECUTIVE_POLL_ERRORS) {
+              setTimeout(tick, POLL_INTERVAL_MS);
+              return;
+            }
+            onDone(confirmProceedAfterFailure(t('snapshotStatusUnavailableReason', 'the restore point status could not be checked')));
             return;
           }
+          consecutiveErrors = 0;
           var data = response.data || {};
           if (TERMINAL_SUCCESS.indexOf(data.status) !== -1) {
             onDone(true);
