@@ -60,7 +60,6 @@ defined( 'ABSPATH' ) || exit;
 							__( 'Selective push: sync database only or files only', 'backupridge' ),
 						],
 						'campaign'    => 'offer-migration-staging',
-						'plan'        => 'business',
 					]
 				);
 				?>

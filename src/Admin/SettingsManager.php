@@ -1820,16 +1820,21 @@ class SettingsManager {
 
 	/**
 	 *
-	 * is ignored, not an error. Pro build with advanced_retention disabled (e.g. a lapsed
-	 * license): falls back to count mode using the stored retention_count so a policy the
-	 * user can no longer see or edit is never enforced. Pro build with the gate enabled and
-	 * retention_mode = 'gfs': returns the stored GFS spec.
+	 * (e.g. a lapsed license): a persisted `retention_mode = 'gfs'` is never silently replaced
+	 * with a guessed count -- that would be an unannounced policy change that can delete
+	 * archives GFS was keeping (plugin#1380 finding #1). Instead this fails closed to
+	 * `mode: 'gfs_inactive'` with an all-zero spec, which {@see \BackupRidge\Retention\RetentionPolicy}
+	 * already treats as "keep everything" (its no-policy safety net), until the user explicitly
+	 * picks a count (plugin#1388). Pro build with the gate enabled and retention_mode = 'gfs':
+	 * returns the stored GFS spec as before.
 	 *
-	 * through to the count-mode return below, matching "retention_mode is ignored, not
+	 * through to the `gfs_inactive` return below, matching "a build that cannot enforce GFS
 	 *
 	 * @since 1.40.0 Accepts an optional `$settings` override so callers can resolve the policy a
 	 *                candidate settings array (not yet, or never, persisted) would produce -- e.g.
 	 *                comparing the previous and about-to-be-saved policy at save time (#1090).
+	 * @since 1.44.3 Fails closed to `gfs_inactive` (keep everything) instead of silently
+	 *                substituting count mode when GFS cannot be enforced (plugin#1388).
 	 *
 	 * @param array<string, mixed>|null $settings Optional settings to resolve against instead of the
 	 *                                             currently-persisted option. Defaults to null (current).
@@ -1842,7 +1847,22 @@ class SettingsManager {
 		$mode  = isset( $settings['retention_mode'] ) ? (string) $settings['retention_mode'] : $defaults['retention_mode'];
 		$count = isset( $settings['retention_count'] ) ? (int) $settings['retention_count'] : (int) $defaults['retention_count'];
 
+		// persisted 'gfs' mode resolves to "keep everything", never to a guessed count.
+		$gfs_inactive_policy = [
+			'mode'          => 'gfs_inactive',
+			'retention_gfs' => [
+				'last'    => 0,
+				'daily'   => 0,
+				'weekly'  => 0,
+				'monthly' => 0,
+				'yearly'  => 0,
+			],
+		];
 
+
+		if ( 'gfs' === $mode ) {
+			return $gfs_inactive_policy;
+		}
 
 		return [
 			'mode'            => 'count',
@@ -1861,6 +1881,9 @@ class SettingsManager {
 	 * @since 1.30.0
 	 * @since 1.40.0 Accepts an optional `$settings` override, forwarded to
 	 *               {@see get_effective_retention_policy()} (#1090).
+	 * @since 1.44.3 Also folds the `gfs_inactive` mode's all-zero spec through unchanged --
+	 *               {@see \BackupRidge\Retention\RetentionPolicy} already treats an all-zero
+	 *               spec as "keep everything" (plugin#1388).
 	 *
 	 * @param array<string, mixed>|null $settings Optional settings to resolve against instead of the
 	 *                                             currently-persisted option. Defaults to null (current).
@@ -1869,7 +1892,7 @@ class SettingsManager {
 	public static function get_effective_retention_spec( ?array $settings = null ): array {
 		$policy = self::get_effective_retention_policy( $settings );
 
-		if ( 'gfs' === $policy['mode'] && isset( $policy['retention_gfs'] ) ) {
+		if ( isset( $policy['retention_gfs'] ) ) {
 			return $policy['retention_gfs'];
 		}
 

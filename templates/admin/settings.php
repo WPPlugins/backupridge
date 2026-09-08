@@ -341,7 +341,6 @@ defined( 'ABSPATH' ) || exit;
 										__( 'Per-schedule components, storage targets, and retention.', 'backupridge' ),
 									),
 									'campaign'    => 'offer-schedules',
-									'plan'        => 'business',
 								)
 							);
 							?>

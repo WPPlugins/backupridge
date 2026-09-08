@@ -2129,6 +2129,16 @@ class Scheduler {
 		// 7. Test storage connections and mark providers available/unavailable.
 		\do_action( 'backupridge_storage_connection_check' );
 
+		// AdvancedScheduler never registers to consume 'backupridge_scheduled_backup' events,
+		// but WP-Cron reschedules a recurring event's next run regardless of whether anything
+		// is hooked to it -- any events left over from before a downgrade would otherwise keep
+		// firing into the void forever. The hook name is hardcoded (matching
+		// Deactivator::CRON_HOOKS) rather than referencing AdvancedScheduler::HOOK, since that
+		// advanced schedules unless a licensed Pro build's gate says otherwise.
+		$scheduling_gate_enabled = false;
+		if ( ! $scheduling_gate_enabled ) {
+			\wp_unschedule_hook( 'backupridge_scheduled_backup' );
+		}
 	}
 
 	/**

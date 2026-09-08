@@ -109,9 +109,9 @@ class BackupEngine {
 	 * in estimate_component_size(), to ping the PHP execution timer and refresh the job
 	 * lock via ResumptionManager::record_activity() (#1372).
 	 *
-	 * This walk has no checkpointing -- a phase only ever resumes at whole-phase
-	 * granularity -- so on a large/slow component tree it previously ran with zero
-	 * timeout awareness: nothing reset PHP's own execution-time limit or the lock's
+	 * This walk originally had no checkpointing at all -- a phase only ever resumed at
+	 * whole-phase granularity -- so on a large/slow component tree it previously ran with
+	 * zero timeout awareness: nothing reset PHP's own execution-time limit or the lock's
 	 * heartbeat while it counted files. On hosts where set_time_limit() only grants the
 	 * conservative 300s fallback (TimeoutManager::init()), that let a single component
 	 * walk get hard-killed by PHP mid-scan; since init has no partial progress to resume
@@ -120,6 +120,13 @@ class BackupEngine {
 	 * output) that also starved WP-Cron re-entries into bouncing off the held lock.
 	 * Pinging on the same cadence FileBackup already uses for its own long-running scan
 	 * lets one slice actually finish the walk instead of restarting it indefinitely.
+	 *
+	 * On sites whose component trees are too large to enumerate even in one activity-ping-
+	 * extended slice, the ping alone was not enough (#1396: #680 run 90 restarted the same
+	 * `uploads` component's walk from file 0 nine times in an hour). estimate_component_size()
+	 * now also checkpoints per top-level child of the component root (see
+	 * get_size_estimate_checkpoint()/save_size_estimate_checkpoint()), so a kill mid-walk only
+	 * loses the one child directory that was in progress, not the whole component.
 	 *
 	 * @var int
 	 */
@@ -134,6 +141,24 @@ class BackupEngine {
 	 * @var int
 	 */
 	private const DISK_PREFLIGHT_BREADCRUMB_SECONDS = 30;
+
+	/**
+	 * Cumulative wall-clock budget (seconds), tracked across every slice via the
+	 * persisted size-estimate checkpoint, for the whole disk-preflight size estimate
+	 * (all components combined) before giving up on exact sizing (#1396).
+	 *
+	 * The per-component checkpoint (see get_size_estimate_checkpoint()) already lets a
+	 * slow/huge site make forward progress across slices instead of restarting from
+	 * zero, but a pathological tree (millions of files, a slow network filesystem) could
+	 * still take unbounded wall-clock time to finish exactly. Once this budget is
+	 * exhausted, any component not yet fully sized is frozen at its best available
+	 * estimate (the partial total counted so far, or the flat 50 MB fallback if nothing
+	 * was counted yet) so `init` always proceeds to `db` instead of stalling forever just
+	 * to size a progress bar.
+	 *
+	 * @var int
+	 */
+	private const DISK_PREFLIGHT_MAX_TOTAL_ESTIMATE_SECONDS = 1200;
 
 	/**
 	 * Task manager instance
@@ -602,17 +627,101 @@ class BackupEngine {
 			'wp_core'          => 'wp_core',
 		];
 
-		$job_id = $job['id'] ?? '';
+		$job_id = (string) ( $job['id'] ?? '' );
+		$state  = '' !== $job_id ? $this->get_size_estimate_checkpoint( $job_id ) : [];
+		if ( '' !== $job_id && empty( $state['started_at'] ) ) {
+			// Start the cumulative budget clock on the very first attempt for this job and
+			// persist it immediately, so it survives across every later slice/restart (#1396).
+			$state['started_at'] = time();
+			$this->save_size_estimate_checkpoint( $job_id, $state );
+		}
+		$deadline = ! empty( $state['started_at'] )
+			? (int) $state['started_at'] + self::DISK_PREFLIGHT_MAX_TOTAL_ESTIMATE_SECONDS
+			: PHP_INT_MAX;
+
+		$budget_message_logged = false;
+
 		foreach ( $file_components as $key => $component ) {
-			if ( ! empty( $components[ $key ] ) ) {
-				$root = $this->get_component_root( $component );
-				if ( $root && \is_dir( $root ) ) {
-					$total += $this->estimate_component_size( $root, $component, $components, $job_id );
-				}
+			if ( empty( $components[ $key ] ) ) {
+				continue;
 			}
+			$root = $this->get_component_root( $component );
+			if ( ! $root || ! \is_dir( $root ) ) {
+				continue;
+			}
+
+			$comp_state = $state['components'][ $component ] ?? [];
+			if ( ! empty( $comp_state['complete'] ) ) {
+				// Already fully sized (or frozen at an approximate size) in an earlier
+				// slice -- use the cached total rather than walking the tree again (#1396).
+				$total += (int) $comp_state['total_size'];
+				continue;
+			}
+
+			if ( '' !== $job_id && time() >= $deadline ) {
+				// at its best available estimate instead of walking any further (#1396).
+				$fallback_size                     = ! empty( $comp_state['total_size'] ) ? (int) $comp_state['total_size'] : 50 * 1024 * 1024;
+				$comp_state['complete']            = true;
+				$comp_state['total_size']          = $fallback_size;
+				$state['components'][ $component ] = $comp_state;
+				$this->save_size_estimate_checkpoint( $job_id, $state );
+				$total += $fallback_size;
+
+				if ( ! $budget_message_logged ) {
+					$this->status->log(
+						$job_id,
+						'warning',
+						__( 'Size estimation exceeded its time budget; using an approximate size for the remaining components so the backup can proceed.', 'backupridge' )
+					);
+					$budget_message_logged = true;
+				}
+				continue;
+			}
+
+			$total += $this->estimate_component_size( $root, $component, $components, $job_id, $state );
 		}
 
 		return $total > 0 ? $total : 1024 * 1024; // Minimum 1 MB.
+	}
+
+	/**
+	 * Load this job's persisted size-estimate checkpoint (#1396).
+	 *
+	 * Stored under the same per-job `backupridge_checkpoints_{job_id}` option every other
+	 * BackupEngine/FileBackup checkpoint uses, rather than a separate file, since the
+	 * per-component state is small (a handful of top-level directory names and their
+	 * counted size/file count -- never a full file list).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return array{started_at?: int, components?: array<string, array{complete?: bool, total_size?: int, file_count?: int, done_children?: array<string, array{size: int, count: int}>}>} Checkpoint state, or an empty array if none exists yet.
+	 */
+	private function get_size_estimate_checkpoint( string $job_id ): array {
+		$checkpoints = \get_option( 'backupridge_checkpoints_' . $job_id, [] );
+		if ( ! \is_array( $checkpoints ) ) {
+			return [];
+		}
+		$state = $checkpoints['size_estimate'] ?? [];
+		return \is_array( $state ) ? $state : [];
+	}
+
+	/**
+	 * Persist this job's size-estimate checkpoint (#1396).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string               $job_id Job ID.
+	 * @param array<string, mixed> $state  Checkpoint state (see get_size_estimate_checkpoint()).
+	 * @return void
+	 */
+	private function save_size_estimate_checkpoint( string $job_id, array $state ): void {
+		$checkpoints = \get_option( 'backupridge_checkpoints_' . $job_id, [] );
+		if ( ! \is_array( $checkpoints ) ) {
+			$checkpoints = [];
+		}
+		$checkpoints['size_estimate'] = $state;
+		\update_option( 'backupridge_checkpoints_' . $job_id, $checkpoints, false );
 	}
 
 	/**
@@ -650,16 +759,24 @@ class BackupEngine {
 	 * Uses a quick recursive scan to sum file sizes. Applies the same exclusion
 	 * patterns as the actual backup process to ensure accurate estimates.
 	 *
+	 * Checkpoints per top-level child of $root (#1396): each direct child (file or
+	 * subdirectory) of the component root is summed once, then recorded in the job's
+	 * persisted size-estimate checkpoint before moving to the next child. If this slice
+	 * is killed mid-component, the next slice skips every child already recorded and
+	 * only re-walks the one that was in progress, instead of restarting the whole
+	 * component from file 0 (#680 run 90 saw the same `uploads` walk restart nine times
+	 * in an hour with no checkpoint at all).
+	 *
 	 * @since 1.0.0
 	 *
 	 * @param string               $root       Root directory path.
 	 * @param string               $component  Component name (for logging context).
 	 * @param array<string, mixed> $components All selected components (for component-specific exclusions).
-	 * @param string               $job_id     Job ID (for backup log when fallback is used).
+	 * @param string               $job_id     Job ID (for backup log when fallback is used, and to key the checkpoint).
+	 * @param array<string, mixed> $state      This job's size-estimate checkpoint (see get_size_estimate_checkpoint()); updated and persisted in place as children complete.
 	 * @return int Estimated size in bytes.
 	 */
-	private function estimate_component_size( string $root, string $component, array $components, string $job_id ): int {
-		$total = 0;
+	private function estimate_component_size( string $root, string $component, array $components, string $job_id, array &$state ): int {
 		// Use same path normalization as FileScanner (no realpath) so path comparison with
 		// exclude_prefixes matches the actual backup; realpath would resolve symlinks and can
 		// produce a path format that does not match WP_CONTENT_DIR etc.
@@ -696,71 +813,111 @@ class BackupEngine {
 			}
 		}
 
-		try {
-			// Do not use CATCH_GET_CHILD: when init runs with limited permissions, skipping
-			// every unreadable subdir would yield a tiny partial total (e.g. 917 KB) while the
-			// backup (often a different process) can read all dirs. On first unreadable dir we
-			// throw and use the 50 MB fallback so the progress bar stays usable.
-			// Skip descending into this plugin's build directory to avoid permission-denied
-			// on dev setups (ExclusionManager also excludes it from the backup).
-			$inner    = new \RecursiveDirectoryIterator( $root, \RecursiveDirectoryIterator::SKIP_DOTS );
-			$filter   = new class( $inner ) extends \RecursiveFilterIterator {
-				/**
-				 * Accept file unless it is under this plugin's build directory.
-				 *
-				 * @return bool True to accept the current file.
-				 */
-				public function accept(): bool {
-					$c = $this->current();
-					if ( $c->isDir() && \str_contains( \wp_normalize_path( $c->getPathname() ), '/backupridge/build/' ) ) {
-						return false;
-					}
-					return true;
-				}
-			};
-			$iterator = new \RecursiveIteratorIterator(
-				$filter,
-				\RecursiveIteratorIterator::LEAVES_ONLY
-			);
+		$comp_state    = \is_array( $state['components'][ $component ] ?? null ) ? $state['components'][ $component ] : [];
+		$done_children = \is_array( $comp_state['done_children'] ?? null ) ? $comp_state['done_children'] : [];
+		$total         = (int) ( $comp_state['total_size'] ?? 0 );
+		$file_count    = (int) ( $comp_state['file_count'] ?? 0 );
 
-			$file_count      = 0;
+		// Do not use CATCH_GET_CHILD: when init runs with limited permissions, skipping
+		// every unreadable subdir would yield a tiny partial total (e.g. 917 KB) while the
+		// backup (often a different process) can read all dirs. On the root itself being
+		// unlistable, use the 50 MB fallback so the progress bar stays usable.
+		$entries = @\scandir( $root );
+		if ( false === $entries ) {
+			return $this->finalize_component_estimate_failure(
+				$component,
+				$job_id,
+				new \RuntimeException( \sprintf( 'Unable to list directory: %s', $root ) ),
+				$comp_state,
+				$state,
+				$total,
+				$file_count
+			);
+		}
+		\sort( $entries ); // Deterministic order so "already-done children" line up across slices.
+
+		try {
+
 			$scan_started_at = microtime( true );
 			$last_ping_at    = $scan_started_at;
 			$last_crumb_at   = $scan_started_at;
 
-			foreach ( $iterator as $file ) {
-				if ( ! $file->isFile() ) {
+			foreach ( $entries as $entry ) {
+				if ( '.' === $entry || '..' === $entry ) {
+					continue;
+				}
+				if ( isset( $done_children[ $entry ] ) ) {
+					// Already summed and checkpointed in an earlier slice -- do not re-walk it (#1396).
 					continue;
 				}
 
-				$file_path = \wp_normalize_path( $file->getPathname() );
-				// Use resolved size so symlinks count target size (matches bytes written to archive).
-				$size = (int) @\filesize( $file_path );
+				$entry_path = $root . '/' . $entry;
+				$norm_path  = \wp_normalize_path( $entry_path );
 
-				// Use the same exclusion logic as the actual backup.
-				if ( $exclusion_manager->is_excluded( $file_path, $size ) ) {
-					continue;
-				}
+				// Skip descending into this plugin's build directory to avoid permission-denied
+				// on dev setups (ExclusionManager also excludes it from the backup).
+				if ( \is_dir( $entry_path ) && \str_contains( $norm_path, '/backupridge/build' ) ) {
+					$done_children[ $entry ] = [
+						'size'  => 0,
+						'count' => 0,
+					];
+				} elseif ( \is_dir( $entry_path ) ) {
+					$child                   = $this->estimate_subtree_size(
+						$entry_path,
+						$exclusion_manager,
+						$exclude_prefixes,
+						$component,
+						$job_id,
+						$scan_started_at,
+						$last_ping_at,
+						$last_crumb_at,
+						$file_count
+					);
+					$total                  += $child['size'];
+					$file_count             += $child['count'];
+					$done_children[ $entry ] = $child;
+				} else {
+					// Use resolved size so symlinks count target size (matches bytes written to archive).
+					$size = (int) @\filesize( $entry_path );
 
-				// Apply component-specific exclusions.
-				$excluded_by_component = false;
-				foreach ( $exclude_prefixes as $prefix ) {
-					if ( '' !== $prefix && \str_starts_with( $file_path, $prefix . '/' ) ) {
-						$excluded_by_component = true;
-						break;
+					// Use the same exclusion logic as the actual backup.
+					if ( $exclusion_manager->is_excluded( $norm_path, $size ) ) {
+						$done_children[ $entry ] = [
+							'size'  => 0,
+							'count' => 0,
+						];
+					} else {
+						$excluded_by_component = false;
+						foreach ( $exclude_prefixes as $prefix ) {
+							if ( '' !== $prefix && \str_starts_with( $norm_path, $prefix . '/' ) ) {
+								$excluded_by_component = true;
+								break;
+							}
+						}
+
+						$entry_size = ( ! $excluded_by_component && $size > 0 ) ? $size : 0;
+						$total     += $entry_size;
+						++$file_count;
+						$done_children[ $entry ] = [
+							'size'  => $entry_size,
+							'count' => 1,
+						];
 					}
 				}
 
-				if ( ! $excluded_by_component && $size > 0 ) {
-					$total += $size;
+				// Checkpoint after every top-level child finishes (#1396): this is the
+				// resumption granularity -- a kill mid-walk only loses the one child in
+				// progress when this loop resumed, not everything counted before it.
+				$comp_state['done_children']       = $done_children;
+				$comp_state['total_size']          = $total;
+				$comp_state['file_count']          = $file_count;
+				$state['components'][ $component ] = $comp_state;
+				if ( '' !== $job_id ) {
+					$this->save_size_estimate_checkpoint( $job_id, $state );
 				}
-				++$file_count;
 
-				// This walk has no partial-progress checkpoint -- init only ever resumes at
-				// whole-phase granularity -- so a large/slow tree must survive as one slice
-				// instead of getting silently killed and restarted from zero (#1372). Ping on
-				// wall-clock time, not a file-count stride: a slow (e.g. network) filesystem can
-				// take this long to enumerate even a modest file count.
+				// Ping on wall-clock time, not a file-count stride: a slow (e.g. network)
+				// filesystem can take this long to enumerate even a modest file count (#1372).
 				$now = microtime( true );
 				if ( $now - $last_ping_at >= self::DISK_PREFLIGHT_ACTIVITY_PING_SECONDS ) {
 					$this->resumption->record_activity();
@@ -782,18 +939,166 @@ class BackupEngine {
 				}
 			}
 		} catch ( \Throwable $e ) {
-			// If scanning fails, fall back to a conservative estimate and log to backup log.
-			if ( \function_exists( 'backupridge_debug_log' ) ) {
-				\backupridge_debug_log( \sprintf( 'Failed to estimate size for component %s: %s', $component, $e->getMessage() ) );
-			}
-			if ( '' !== $job_id ) {
-				$message = $this->format_estimation_failure_message( $component, $e );
-				$this->status->log( $job_id, 'warning', $message );
-			}
-			return 50 * 1024 * 1024; // Fallback: 50 MB per component.
+			return $this->finalize_component_estimate_failure( $component, $job_id, $e, $comp_state, $state, $total, $file_count );
+		}
+
+		$comp_state['complete']            = true;
+		$comp_state['total_size']          = $total;
+		$comp_state['file_count']          = $file_count;
+		$state['components'][ $component ] = $comp_state;
+		if ( '' !== $job_id ) {
+			$this->save_size_estimate_checkpoint( $job_id, $state );
 		}
 
 		return $total;
+	}
+
+	/**
+	 * unreadable path does not keep re-triggering the same failure on every slice
+	 * (#1396: checkpointing an outright failure the same way a successful component
+	 * is checkpointed, instead of leaving it to retry from scratch indefinitely).
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string               $component  Component name.
+	 * @param string               $job_id     Job ID (for backup log; checkpoint is skipped when empty).
+	 * @param \Throwable           $e          The error that stopped the walk.
+	 * @param array<string, mixed> $comp_state This component's checkpoint entry so far.
+	 * @param array<string, mixed> $state      This job's whole size-estimate checkpoint; updated and persisted in place.
+	 * @param int                  $total      Bytes already counted for this component before the failure.
+	 * @param int                  $file_count Files already counted for this component before the failure.
+	 * @return int The frozen fallback total (bytes).
+	 */
+	private function finalize_component_estimate_failure( string $component, string $job_id, \Throwable $e, array $comp_state, array &$state, int $total, int $file_count ): int {
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log( \sprintf( 'Failed to estimate size for component %s: %s', $component, $e->getMessage() ) );
+		}
+		if ( '' !== $job_id ) {
+			$message = $this->format_estimation_failure_message( $component, $e );
+			$this->status->log( $job_id, 'warning', $message );
+		}
+		$fallback_total                    = $total > 0 ? $total : 50 * 1024 * 1024; // Fallback: 50 MB per component.
+		$comp_state['complete']            = true;
+		$comp_state['total_size']          = $fallback_total;
+		$comp_state['file_count']          = $file_count;
+		$state['components'][ $component ] = $comp_state;
+		if ( '' !== $job_id ) {
+			$this->save_size_estimate_checkpoint( $job_id, $state );
+		}
+		return $fallback_total;
+	}
+
+	/**
+	 * Sum the size of one top-level child subtree of a component root (#1396).
+	 *
+	 * Split out of estimate_component_size() so that method can checkpoint after every
+	 * direct child of the component root finishes, instead of only after the whole
+	 * component's recursive walk completes. Applies the same exclusion rules and the
+	 * same activity-ping / breadcrumb cadence (#1372) as the walk previously applied
+	 * to the whole component, just scoped to one child directory at a time; the ping/
+	 * breadcrumb timer state is threaded through by reference so the cadence is
+	 * continuous across children within one component, not reset per child.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string             $subtree_root     Absolute path to the child directory to sum.
+	 * @param ExclusionManager   $exclusion_manager Shared exclusion manager (same instance as the actual backup uses).
+	 * @param array<int, string> $exclude_prefixes Component-specific exclusion prefixes (to avoid double-counting).
+	 * @param string             $component        Component name (for logging context).
+	 * @param string             $job_id           Job ID (for breadcrumb logging).
+	 * @param float              $scan_started_at  Wall-clock time (microtime) the whole component's walk started, for breadcrumb elapsed-time display.
+	 * @param float              $last_ping_at     Wall-clock time of the last record_activity() ping; updated by reference.
+	 * @param float              $last_crumb_at    Wall-clock time of the last breadcrumb log line; updated by reference.
+	 * @param int                $file_count_so_far Files already counted for this component before this child, for breadcrumb display.
+	 * @return array{size: int, count: int} This child's summed size and file count.
+	 */
+	private function estimate_subtree_size(
+		string $subtree_root,
+		ExclusionManager $exclusion_manager,
+		array $exclude_prefixes,
+		string $component,
+		string $job_id,
+		float $scan_started_at,
+		float &$last_ping_at,
+		float &$last_crumb_at,
+		int $file_count_so_far
+	): array {
+		$total = 0;
+		$count = 0;
+
+		$inner    = new \RecursiveDirectoryIterator( $subtree_root, \RecursiveDirectoryIterator::SKIP_DOTS );
+		$filter   = new class( $inner ) extends \RecursiveFilterIterator {
+			/**
+			 * Accept file unless it is under this plugin's build directory.
+			 *
+			 * @return bool True to accept the current file.
+			 */
+			public function accept(): bool {
+				$c = $this->current();
+				if ( $c->isDir() && \str_contains( \wp_normalize_path( $c->getPathname() ), '/backupridge/build/' ) ) {
+					return false;
+				}
+				return true;
+			}
+		};
+		$iterator = new \RecursiveIteratorIterator(
+			$filter,
+			\RecursiveIteratorIterator::LEAVES_ONLY
+		);
+
+		foreach ( $iterator as $file ) {
+			if ( ! $file->isFile() ) {
+				continue;
+			}
+
+			$file_path = \wp_normalize_path( $file->getPathname() );
+			// Use resolved size so symlinks count target size (matches bytes written to archive).
+			$size = (int) @\filesize( $file_path );
+
+			// Use the same exclusion logic as the actual backup.
+			if ( $exclusion_manager->is_excluded( $file_path, $size ) ) {
+				continue;
+			}
+
+			// Apply component-specific exclusions.
+			$excluded_by_component = false;
+			foreach ( $exclude_prefixes as $prefix ) {
+				if ( '' !== $prefix && \str_starts_with( $file_path, $prefix . '/' ) ) {
+					$excluded_by_component = true;
+					break;
+				}
+			}
+
+			if ( ! $excluded_by_component && $size > 0 ) {
+				$total += $size;
+			}
+			++$count;
+
+			$now = microtime( true );
+			if ( $now - $last_ping_at >= self::DISK_PREFLIGHT_ACTIVITY_PING_SECONDS ) {
+				$this->resumption->record_activity();
+				$last_ping_at = $now;
+			}
+			if ( '' !== $job_id && $now - $last_crumb_at >= self::DISK_PREFLIGHT_BREADCRUMB_SECONDS ) {
+				$this->status->log(
+					$job_id,
+					'info',
+					sprintf(
+						/* translators: 1: component name, 2: number of files scanned so far, 3: elapsed seconds */
+						__( 'Estimating backup size: still scanning %1$s (%2$d files, %3$ds elapsed)...', 'backupridge' ),
+						$component,
+						$file_count_so_far + $count,
+						(int) round( $now - $scan_started_at )
+					)
+				);
+				$last_crumb_at = $now;
+			}
+		}
+
+		return [
+			'size'  => $total,
+			'count' => $count,
+		];
 	}
 
 	/**

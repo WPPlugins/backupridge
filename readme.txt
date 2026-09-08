@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.44.2
+Stable tag: 1.45.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,14 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.45.0 =
+**Every Pro license now unlocks every Pro feature, plus two downgrade-safety fixes.**
+
+* Changed: Every valid BackupRidge Pro license now unlocks every Pro feature, regardless of plan tier. Plans now differ only by how many sites you can license, not by feature set.
+* Fix: A site that downgraded from Pro to Free, or let its license lapse, while using GFS retention had that choice silently reinterpreted as a bare 3-backup count. Retention now fails closed to "keep everything" until the admin picks a count, with a persistent notice explaining why. Orphaned schedules from a downgrade now also surface a persistent notice instead of failing silently.
+* Fix: A schedule active before a deactivate/reactivate cycle (most commonly a Free-to-Pro upgrade) could silently never run again. Activation now reconciles cron from the persisted schedule.
+* Fix: The disk-preflight size-estimation walk could still restart a single oversized component from file 0 on retry. It now checkpoints per top-level child and time-budgets any still-incomplete component instead of stalling indefinitely.
+
 = 1.44.2 =
 **Pre-update snapshot confirmation fix and a backup-engine disk-preflight stall fix.**
 
@@ -321,11 +329,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Added: When the host silently kills a backup slice with no PHP-level fatal to classify, the watchdog now reads back the killed slice's last checkpoint and reports whether the kill looks memory-related or time/load-related, so the right remedy (smaller parts vs. shorter slices) isn't guessed at.
 * Fix: Checkpoint-growth attempt-clearing only fired on a parallel upload's first slice; a resumption yield reset the growth baseline so every later slice judged a worker on heartbeat alone, eventually replacing a still-uploading worker. The baseline now persists across slices, so growth keeps being recognized as growth.
 
-= 1.42.5 =
-**CloudLinux memory-pressure detection, resume-forensics part-path fix, and Pro update download fix.**
-
-* Fix: On CloudLinux hosting, a shared account-wide memory cap exhausted by other processes on the account could be misread as a broken plugin upgrade and quarantine a healthy plugin; resource-exhaustion fatals are no longer misattributed, and the backup engine now also detects and reacts to host-wide memory pressure directly, with archive size limits capped by total system RAM.
-* Fix: Backup part file paths were derived differently in two places, causing every part after the first to be misreported as missing during resume forensics and silently weakening two related safeguards; part-path derivation is now unified into a single shared function.
-* Fix: The Pro update "Update Now" button could fail with "Forbidden" due to a stale cached download URL; a fresh URL is now used at download time.
-
-For the complete version history (including 1.42.4 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.42.5 and earlier), see the plugin's SVN changelog.

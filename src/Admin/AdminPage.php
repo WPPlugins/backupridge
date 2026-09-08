@@ -49,6 +49,8 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_site_rescued_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_capped_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_gfs_retention_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_schedules_notice' ] );
 
 		\add_filter(
 			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
@@ -702,6 +704,123 @@ class AdminPage {
 		\update_user_meta( \get_current_user_id(), 'backupridge_retention_capped_notice_dismissed_time', $dismiss_time );
 		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
 		exit;
+	}
+
+	/**
+	 * class-exists-and-licensed check {@see \BackupRidge\Admin\SettingsManager::get_effective_retention_policy()}
+	 * already makes inline, factored out here so the downgrade notices below (plugin#1388, part
+	 * of epic #1380) can ask the identical question for `advanced_retention` and
+	 * `advanced_scheduling` without duplicating the class_exists() guard.
+	 *
+	 * @since 1.44.3
+	 *
+	 * feature active.
+	 *
+	 * @return bool
+	 */
+	private static function feature_gate_enabled( string $feature ): bool {
+		return false;
+	}
+
+	/**
+	 * Persistent notice (plugin#1380 finding #1 / plugin#1388): a site that saved
+	 * lapse, would otherwise have that choice silently reinterpreted as count-mode-N by
+	 * {@see \BackupRidge\Admin\SettingsManager::get_effective_retention_policy()} and start
+	 * deleting archives GFS was keeping. That method now fails closed to keeping everything
+	 * instead -- this notice is the other half: telling the admin why nothing old is being
+	 * pruned, so a silent "policy accidentally became unlimited" isn't traded for a silent
+	 * "policy accidentally became unlimited and nobody knows why". Deliberately has no dismiss
+	 * action: it must keep showing until the admin actually picks a count (or re-licenses).
+	 *
+	 * @since 1.44.3
+	 *
+	 * @return void
+	 */
+	public function maybe_show_downgraded_gfs_retention_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		if ( self::feature_gate_enabled( 'advanced_retention' ) ) {
+			return;
+		}
+		$settings = \get_option( 'backupridge_settings', [] );
+		if ( ! \is_array( $settings ) || ! isset( $settings['retention_mode'] ) || 'gfs' !== $settings['retention_mode'] ) {
+			return;
+		}
+		$settings_url = \admin_url( 'admin.php?page=backupridge-settings#backupridge-retention' );
+		?>
+		<div class="notice notice-warning backupridge-downgraded-gfs-retention-notice">
+			<p>
+				<strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong>
+				<?php \esc_html_e( 'Your Generational (GFS) retention policy requires an active Pro license and is currently inactive. To avoid deleting backups you meant to keep, old backups are NOT being automatically pruned until you choose a keep-count.', 'backupridge' ); ?>
+				<a href="<?php echo \esc_url( $settings_url ); ?>"><?php \esc_html_e( 'Review retention settings', 'backupridge' ); ?></a>
+			</p>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Persistent notice (plugin#1380 finding #2 / plugin#1388): a site with enabled entries in
+	 * license lapse gets zero backups from those schedules forever, with nothing else to run
+	 * licensed Pro build. Only the single Basic Schedule (Settings > Schedule) still runs.
+	 * Deliberately has no dismiss action: silently losing every scheduled backup is exactly the
+	 * failure mode this notice exists to prevent going unnoticed.
+	 *
+	 * @since 1.44.3
+	 *
+	 * @return void
+	 */
+	public function maybe_show_downgraded_schedules_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		if ( self::feature_gate_enabled( 'advanced_scheduling' ) ) {
+			return;
+		}
+		$schedules = \get_option( 'backupridge_schedules', [] );
+		if ( ! \is_array( $schedules ) ) {
+			return;
+		}
+		$enabled_count = 0;
+		foreach ( $schedules as $schedule ) {
+			if ( \is_array( $schedule ) && ! empty( $schedule['enabled'] ) ) {
+				++$enabled_count;
+			}
+		}
+		if ( 0 === $enabled_count ) {
+			return;
+		}
+		$settings_url = \admin_url( 'admin.php?page=backupridge-settings#backupridge-schedule' );
+		?>
+		<div class="notice notice-warning backupridge-downgraded-schedules-notice">
+			<p>
+				<strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong>
+				<?php
+				echo \esc_html(
+					\sprintf(
+						/* translators: %d: number of inactive advanced schedules. */
+						\_n(
+							'%d advanced schedule requires an active Pro license and is not running. Only the Basic Schedule below is currently active.',
+							'%d advanced schedules require an active Pro license and are not running. Only the Basic Schedule below is currently active.',
+							$enabled_count,
+							'backupridge'
+						),
+						$enabled_count
+					)
+				);
+				?>
+				<a href="<?php echo \esc_url( $settings_url ); ?>"><?php \esc_html_e( 'Review the Basic Schedule', 'backupridge' ); ?></a>
+			</p>
+		</div>
+		<?php
 	}
 
 	/**
@@ -2631,18 +2750,6 @@ class AdminPage {
 			'scheduleActionEnable'                => \__( 'Enable', 'backupridge' ),
 			'scheduleActionRunNow'                => \__( 'Run now', 'backupridge' ),
 			'scheduleActionDelete'                => \__( 'Delete', 'backupridge' ),
-
-			// Plan-tier upgrade prompts (issue #902): shown instead of the "License inactive"
-			// copy when the license is valid but the plan doesn't include the feature.
-			'planUpgradeRequiredTitle'             => \__( 'Upgrade required', 'backupridge' ),
-			/* translators: %s: current plan name, e.g. "Personal" */
-			'advancedSchedulingTierGated'          => \__( 'Advanced schedules require the Business or Agency plan. Your license is on the %s plan.', 'backupridge' ),
-			/* translators: %s: current plan name, e.g. "Personal" */
-			'advancedRetentionTierGated'           => \__( 'Tiered retention (GFS) requires the Business or Agency plan. Your license is on the %s plan.', 'backupridge' ),
-			'planUpgradeButton'                    => \__( 'Upgrade plan', 'backupridge' ),
-			'planTierPersonal'                     => \__( 'Personal', 'backupridge' ),
-			'planTierBusiness'                     => \__( 'Business', 'backupridge' ),
-			'planTierAgency'                       => \__( 'Agency', 'backupridge' ),
 
 			// Pro license page (AJAX + toast).
 			'licenseActivating'          => \__( 'Activating license…', 'backupridge' ),
