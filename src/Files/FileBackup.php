@@ -1452,8 +1452,14 @@ class FileBackup {
 			// one PHP array. Below, this same on-disk content is what identity
 			// verification compares against; embedding it also carries it inside the
 			// archive itself, for a restore-time preflight to use later.
+			//
+			// Every enabled file component, not array_keys( $component_index ): that scan
+			// cache only ever holds components a *prior* segment has not already finished
+			// (#603), so on the final slice of a multi-resumption job it silently drops
+			// every component that finished earlier -- their identity manifests still sit
+			// on disk in full but would never be embedded, verified, or cleaned up (#1409).
 			$identity_entry_names = [];
-			foreach ( array_keys( $component_index ) as $identity_component ) {
+			foreach ( $this->get_enabled_file_component_keys( $components ) as $identity_component ) {
 				$identity_content = $this->read_identity_manifest_raw( $job, $identity_component );
 				if ( '' === $identity_content ) {
 					continue;
@@ -1488,8 +1494,7 @@ class FileBackup {
 				@\unlink( $manifest_path );
 			}
 			// Remove per-component manifest files (v2 split format).
-			$all_comp_keys = [ 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
-			foreach ( $all_comp_keys as $comp_key ) {
+			foreach ( $this->get_file_component_keys() as $comp_key ) {
 				$comp_manifest = $manifest_dir . '/scan_manifest_' . $comp_key . '.dat';
 				if ( \file_exists( $comp_manifest ) ) {
 					// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
@@ -1547,14 +1552,19 @@ class FileBackup {
 			// this point on reports the file phase as done rather than in progress (#740).
 			$this->status->preserve_file_phase_session_totals();
 
-			$this->verify_archive_entry_count( $job_id, $handler, $archive_path, $paths, $files_added_total, $embedded_files, $db_entries_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $files_skipped_total, $job, array_keys( $component_index ), $identity_entry_names, (int) ( $checkpoints['unfinished_close_kills'] ?? 0 ) );
+			// Every enabled file component (#1409), not array_keys( $component_index ) --
+			// see the embed step above for why that scan cache under-reports on a
+			// multi-resumption job's final slice.
+			$enabled_identity_components = $this->get_enabled_file_component_keys( $components );
+
+			$this->verify_archive_entry_count( $job_id, $handler, $archive_path, $paths, $files_added_total, $embedded_files, $db_entries_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ), $files_skipped_total, $job, $enabled_identity_components, $identity_entry_names, (int) ( $checkpoints['unfinished_close_kills'] ?? 0 ) );
 
 			// The identity manifests fed into the embed step and verification above are
 			// no longer needed on disk once a successful run has used them, mirroring the
 			// scan manifest cleanup above (#885). The per-component watermark (#1131) is
 			// only ever written for a rolling-upload job, but deleting it unconditionally
 			// is a harmless no-op for every other job (the file never existed).
-			foreach ( array_keys( $component_index ) as $identity_component ) {
+			foreach ( $enabled_identity_components as $identity_component ) {
 				$this->delete_identity_manifest( $job, $identity_component );
 				$this->delete_identity_watermark( $job, $identity_component );
 			}
@@ -3533,6 +3543,46 @@ class FileBackup {
 	}
 
 	/**
+	 * Canonical list of file components a job can process (excludes 'database',
+	 * which has its own identity path). Single source of truth so a per-slice
+	 * subset like $component_index -- deliberately narrowed to exclude components
+	 * a prior segment already finished (#603) -- is never mistaken for "every
+	 * component this job touched" by identity embed/verify/cleanup call sites (#1409).
+	 *
+	 * @since 1.45.1
+	 *
+	 * @return string[]
+	 */
+	private function get_file_component_keys(): array {
+		return [ 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
+	}
+
+	/**
+	 * Every file component enabled for this job, regardless of which of them
+	 * a prior resumption segment already finished. Unlike array_keys() on the
+	 * scan-cache $component_index (which only ever holds components still
+	 * pending this slice, see #603), this stays complete across every slice of
+	 * a multi-resumption job -- the identity manifest .dat file for an
+	 * already-finished component still sits on disk and still needs to be
+	 * embedded, verified, and cleaned up at finalize time (#1409).
+	 *
+	 * @since 1.45.1
+	 *
+	 * @param array<string, bool> $components Enabled components from job.
+	 * @return string[]
+	 */
+	private function get_enabled_file_component_keys( array $components ): array {
+		return array_values(
+			array_filter(
+				$this->get_file_component_keys(),
+				static function ( string $component ) use ( $components ): bool {
+					return ! empty( $components[ $component ] );
+				}
+			)
+		);
+	}
+
+	/**
 	 * Check if any file components (non-database) are enabled
 	 *
 	 * @param array<string, bool> $components Component configuration.
@@ -3562,9 +3612,8 @@ class FileBackup {
 	 * @return int Total bytes (database + file components).
 	 */
 	private function compute_bytes_total_for_files_phase( $manifest, array $component_index, array $components, array $job ): int {
-		$total               = 0;
-		$file_component_keys = [ 'themes', 'plugins', 'mu_plugins', 'uploads', 'wp_content_other', 'wp_core' ];
-		foreach ( $file_component_keys as $c ) {
+		$total = 0;
+		foreach ( $this->get_file_component_keys() as $c ) {
 			if ( empty( $components[ $c ] ) ) {
 				continue;
 			}

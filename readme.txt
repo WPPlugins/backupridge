@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.45.0
+Stable tag: 1.45.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,12 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.45.1 =
+**Two reliability fixes: an archive verification false alarm, and a pre-update tab-close warning.**
+
+* Fix: Archive verification's per-component identity tracking was dropping data from components an earlier resumption slice had already finished, so the final slice of a large multi-part backup could raise a false "appear more times than expected" warning naming most of the archive, even though the archive itself was correct and complete. Identity tracking now survives every resumption slice.
+* Fix: An in-progress pre-update restore point only finishes if the browser tab that started it stays open; switching away could silently strand the update with no error. The status message now tells you to keep the tab open, and the tab title carries a warning cue for the duration.
+
 = 1.45.0 =
 **Every Pro license now unlocks every Pro feature, plus two downgrade-safety fixes.**
 
@@ -323,10 +329,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: The dashboard's "Last Backup" status bar now correctly shows jobs that completed with warnings instead of falling back to an older clean run.
 * Fix: A dead worker's redispatch could be blocked behind an unrelated destination's in-process fallback upload for tens of minutes; redispatch is now checked first.
 
-= 1.43.0 =
-**Silent-kill forensics, and a checkpoint-growth attempt-clearing fix for parallel uploads.**
-
-* Added: When the host silently kills a backup slice with no PHP-level fatal to classify, the watchdog now reads back the killed slice's last checkpoint and reports whether the kill looks memory-related or time/load-related, so the right remedy (smaller parts vs. shorter slices) isn't guessed at.
-* Fix: Checkpoint-growth attempt-clearing only fired on a parallel upload's first slice; a resumption yield reset the growth baseline so every later slice judged a worker on heartbeat alone, eventually replacing a still-uploading worker. The baseline now persists across slices, so growth keeps being recognized as growth.
-
-For the complete version history (including 1.42.5 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.43.0 and earlier), see the plugin's SVN changelog.

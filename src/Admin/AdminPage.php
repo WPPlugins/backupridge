@@ -1557,14 +1557,18 @@ class AdminPage {
 		$pre_update = [
 			'nonce' => \wp_create_nonce( 'backupridge_pre_update_nonce' ),
 			'i18n'  => [
-				'snapshotInProgress' => \__( 'Creating restore point…', 'backupridge' ),
+				'snapshotInProgress' => \__( 'Creating restore point… Keep this browser tab open until this finishes.', 'backupridge' ),
 				// translators: %d: percent complete (0-100).
-				'snapshotInProgressPct' => \__( 'Creating restore point… (%d%)', 'backupridge' ),
+				'snapshotInProgressPct' => \__( 'Creating restore point… (%d%) Keep this browser tab open until this finishes.', 'backupridge' ),
 				// translators: %s: the reason the restore point failed.
 				'snapshotFailedConfirm' => \__( 'The pre-update restore point could not be created (%s). Continue with the update anyway?', 'backupridge' ),
 				'snapshotFailedUnknown' => \__( 'unknown error', 'backupridge' ),
 				'snapshotStillRunningReason' => \__( 'the restore point is taking longer than expected', 'backupridge' ),
 				'snapshotStatusUnavailableReason' => \__( 'the restore point status could not be checked', 'backupridge' ),
+				// The tab-title prefix applied while polling (#1405): switching to another tab is
+				// what leaves the real update stuck forever, since the replay only happens from
+				// inside this page's own JS -- a visible cue in the tab strip is a cheap safeguard.
+				'snapshotTabTitlePrefix' => \__( '⏳ Restore point in progress — ', 'backupridge' ),
 			],
 		];
 		if ( \current_user_can( \backupridge_admin_capability() ) ) {

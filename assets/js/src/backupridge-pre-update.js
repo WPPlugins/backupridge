@@ -28,9 +28,30 @@
   var bypassEl = null;
   var bypassForm = null;
   var pending = false;
+  var originalTitle = null;
 
   function t(key, fallback) {
     return (cfg.i18n && cfg.i18n[key]) ? cfg.i18n[key] : fallback;
+  }
+
+  /**
+   * Prefix the browser tab's title while a snapshot is being polled, so switching away to
+   * another tab (the exact scenario that leaves the real update stuck forever, since the
+   * replay only happens from inside this page's own JS -- see #1405) still gives a visible
+   * cue in the tab strip / task switcher to come back once it's done.
+   */
+  function markTabTitle() {
+    if (null === originalTitle) {
+      originalTitle = document.title;
+      document.title = t('snapshotTabTitlePrefix', '⏳ Restore point in progress — ') + originalTitle;
+    }
+  }
+
+  function restoreTabTitle() {
+    if (null !== originalTitle) {
+      document.title = originalTitle;
+      originalTitle = null;
+    }
   }
 
   function confirmProceedAfterFailure(reasonText) {
@@ -71,6 +92,7 @@
    * the dialog on an otherwise-healthy snapshot.
    */
   function pollUntilDone(jobId, statusEl, onDone) {
+    markTabTitle();
     if (!cfg.mainNonce) {
       setTimeout(function() { onDone(true); }, NO_STATUS_GRACE_MS);
       return;
@@ -107,8 +129,8 @@
           }
           var pct = typeof data.overall_progress === 'number' ? Math.round(data.overall_progress) : null;
           updateStatus(statusEl, null !== pct
-            ? t('snapshotInProgressPct', 'Creating restore point… (%d%)').replace('%d', String(pct))
-            : t('snapshotInProgress', 'Creating restore point…'));
+            ? t('snapshotInProgressPct', 'Creating restore point… (%d%) Keep this browser tab open until this finishes.').replace('%d', String(pct))
+            : t('snapshotInProgress', 'Creating restore point… Keep this browser tab open until this finishes.'));
           setTimeout(tick, POLL_INTERVAL_MS);
         },
         { nonce: cfg.mainNonce, suppressSlowFeedback: true, timeout: 15000 }
@@ -132,11 +154,12 @@
       return;
     }
     pending = true;
-    var statusEl = showStatus(anchorEl, t('snapshotInProgress', 'Creating restore point…'));
+    var statusEl = showStatus(anchorEl, t('snapshotInProgress', 'Creating restore point… Keep this browser tab open until this finishes.'));
 
     function finish(proceed) {
       pending = false;
       removeStatus(statusEl);
+      restoreTabTitle();
       onDone(proceed);
     }
 
