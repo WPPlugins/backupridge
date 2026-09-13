@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.45.1
+Stable tag: 1.45.2
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,11 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.45.2 =
+**A licensing reliability fix for memory-constrained hosts.**
+
+* Fix: On hosts that enforce strict memory limits, a transient failure loading Pro licensing classes during a background update check could be misread as "not installed," skipping the safeguard that keeps the free WordPress.org build from ever being installed over an active Pro license. Update-check registration no longer depends on the class already being loaded, a failed license lookup is now treated as "still licensed," and a second, independent safeguard blocks the free package from installing over a licensed site regardless of how the first check behaves.
+
 = 1.45.1 =
 **Two reliability fixes: an archive verification false alarm, and a pre-update tab-close warning.**
 
@@ -321,12 +326,4 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 * Fix: On a slow host whose backup jobs run with a longer resume interval, the slice watchdog could mistake a healthy, still-running backup slice for a stalled one and restart it repeatedly. The watchdog now scales its expectations to each job's own resume interval and checks whether the process is actually still alive before restarting anything.
 
-= 1.44.0 =
-**Second review-request trigger after a successful restore, a free-build "already own Pro?" download path, and dashboard/storage reliability fixes.**
-
-* Added: A second review-request trigger now fires after a user's first successful restore or migration, in addition to the existing backup-count trigger.
-* Fix: The free build's Pro tab now has a license-key download box for anyone who already owns a Pro license, plus a dismissible "Bought Pro?" Dashboard notice.
-* Fix: The dashboard's "Last Backup" status bar now correctly shows jobs that completed with warnings instead of falling back to an older clean run.
-* Fix: A dead worker's redispatch could be blocked behind an unrelated destination's in-process fallback upload for tens of minutes; redispatch is now checked first.
-
-For the complete version history (including 1.43.0 and earlier), see the plugin's SVN changelog.
+For the complete version history (including 1.44.0 and earlier), see the plugin's SVN changelog.

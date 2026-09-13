@@ -1391,3 +1391,4 @@ function backupridge_render_feature_offer( array $args ): void {
 		require $backupridge_partial;
 	}
 }
+
