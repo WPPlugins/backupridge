@@ -216,6 +216,14 @@ class RestoreEngine {
 		try {
 			$source = $source_options['source'] ?? 'local';
 
+			// the extractor, which would blame the file with "Failed to open archive" (#1391).
+			if ( 'upload' !== $source && EncryptedArchiveGuard::should_refuse( $job ) ) {
+				$error = EncryptedArchiveGuard::refusal_message();
+				$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error, 'error_code' => EncryptedArchiveGuard::ERROR_CODE ] );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
+				throw new \RuntimeException( $error );
+			}
+
 			// Preflight (#886): a local archive can degrade after a successful, verified
 			// backup -- storage-side corruption, retention pruning a part out from under
 			// the job record, a part deleted by hand. resolve_archive_paths() below would

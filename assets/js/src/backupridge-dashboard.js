@@ -2599,6 +2599,9 @@
       var pinnedBadge = job.pinned
         ? '<span class="backupridge-badge backupridge-badge--pinned" title="' + domEscapeAttr(t('pin', 'Pin (keep forever)')) + '"><span class="dashicons dashicons-sticky"></span> ' + domEscapeHtml(t('pinned_badge', 'Pinned')) + '</span>'
         : '';
+      var encryptedBadge = job.encrypted
+        ? '<span class="backupridge-badge backupridge-badge--encrypted" title="' + domEscapeAttr(job.encrypted_restore_blocked ? t('encrypted_badge_blocked_title', 'Encrypted backup. Restoring it requires BackupRidge Pro.') : t('encrypted_badge_title', 'Backup archives are encrypted.')) + '"><span class="dashicons dashicons-lock"></span> ' + domEscapeHtml(t('encrypted_badge', 'Encrypted')) + '</span>'
+        : '';
       // GFS retention tier badge (#414): legible after the fact, not just at configuration
       // time. Absent (null) outside GFS mode and for runs kept only via keep-last/no-policy.
       var retentionTierLabels = {
@@ -2630,7 +2633,7 @@
       var sizeTitleAttr = ptsTitle ? ' title="' + domEscapeAttr(ptsTitle) + '"' : '';
       row.innerHTML =
         '<td><input type="checkbox" class="backupridge-history-row-select" data-job-id="' + job.id + '" aria-label="' + t('select_backup_row', 'Select') + '"></td>' +
-        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + (pinnedBadge ? ' ' + pinnedBadge : '') + (retentionTierBadge ? ' ' + retentionTierBadge : '') + (retentionDeleteBadge ? ' ' + retentionDeleteBadge : '') + '</div></td>' +
+        '<td><div class="backupridge-backup-name" title="' + titleEsc + '">' + name + '</div>' + note + failureNote + '<div class="backupridge-backup-meta">' + domEscapeHtml(dateStr) + ' · ' + domEscapeHtml(timeStr) + ' · ' + domEscapeHtml(typeStr) + (rolePill ? ' ' + rolePill : '') + (pinnedBadge ? ' ' + pinnedBadge : '') + (encryptedBadge ? ' ' + encryptedBadge : '') + (retentionTierBadge ? ' ' + retentionTierBadge : '') + (retentionDeleteBadge ? ' ' + retentionDeleteBadge : '') + '</div></td>' +
         '<td>' + componentsStr + '</td>' +
         '<td class="backupridge-cell-duration">' + durationStr + '</td>' +
         '<td class="backupridge-cell-size"' + sizeTitleAttr + '>' + sizeStr + '</td>' +
@@ -3854,6 +3857,11 @@
       if (response.success && response.data && response.data.job_id) {
         backupridgeAdmin.State.currentJobId = response.data.job_id;
 
+        // backup still runs to the usable destinations; tell the user which were dropped.
+        if (Array.isArray(response.data.warnings) && response.data.warnings.length && backupridgeAdmin.Toast) {
+          backupridgeAdmin.Toast.show('warning', t('backupWarningsPrefix', 'Backup started, with a warning:') + ' ' + response.data.warnings.join(' '));
+        }
+
         if (response.data.status === 'queued') {
           backupridgeAdmin.Dashboard.hideActiveBackupPanel();
           backupridgeAdmin.Dashboard.showBackupForm();
@@ -3907,7 +3915,8 @@
     });
 
     // Get checked destinations
-    form.querySelectorAll('input[name="destinations[]"]:checked').forEach(function(checkbox) {
+    // Skip disabled (unavailable) destinations — a disabled-but-checked box must not be submitted (#1389).
+    form.querySelectorAll('input[name="destinations[]"]:checked:not(:disabled)').forEach(function(checkbox) {
       destinations.push(checkbox.value);
     });
 
@@ -6257,6 +6266,7 @@
     if (!modal) return;
 
     this.resetRestoreModalLayout();
+    this.restoreBlockedByEncryption = false;
     var nameCell = row.querySelector('.backupridge-backup-name');
     var backupName = nameCell ? nameCell.textContent.trim() : jobId;
     if (backupNameEl) {
@@ -6319,6 +6329,27 @@
       }
       self.currentRestoreAvailability = res.data;
       var data = res.data;
+      // Encrypted backup on a build that cannot decrypt (#1391): explain it up front rather than
+      // letting the restore fail later with a generic "Failed to open archive".
+      if (data.encrypted_blocked) {
+        self.restoreBlockedByEncryption = true;
+        if (startBtn) {
+          startBtn.disabled = true;
+        }
+        if (statusMsg) {
+          statusMsg.textContent = data.encrypted_message || t('encrypted_restore_requires_pro', 'This backup is encrypted. Restoring it requires BackupRidge Pro.');
+          if (data.key_export_url) {
+            var keyLink = document.createElement('a');
+            keyLink.href = data.key_export_url;
+            keyLink.className = 'button button-secondary';
+            keyLink.style.marginLeft = '8px';
+            keyLink.textContent = t('encrypted_download_key', 'Download encryption key');
+            statusMsg.appendChild(document.createElement('br'));
+            statusMsg.appendChild(keyLink);
+          }
+          statusMsg.style.display = '';
+        }
+      }
       var incWarn = document.getElementById('backupridge-restore-incremental-warning');
       var incPlan = document.getElementById('backupridge-restore-incremental-plan');
       var chain = data.incremental_chain || null;
@@ -6470,6 +6501,7 @@
   backupridgeAdmin.Dashboard.handleRestoreStart = function() {
     var jobId = this.currentRestoreJobId;
     if (!jobId) return;
+    if (this.restoreBlockedByEncryption) return;
 
     var components = {};
     var compIds = [ 'backupridge-restore-database', 'backupridge-restore-themes', 'backupridge-restore-plugins', 'backupridge-restore-mu-plugins', 'backupridge-restore-uploads', 'backupridge-restore-other', 'backupridge-restore-core' ];

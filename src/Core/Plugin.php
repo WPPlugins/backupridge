@@ -255,12 +255,22 @@ class Plugin {
 		// admin notice (#1060), separate from the generic failure notice above.
 		\BackupRidge\Storage\RetentionCappedNotifier::register_hooks();
 
+		// Pro (#995), so if a downgrade already happened -- via #1415's original bug, a
+		// manual ZIP replace, or anything else -- this is what tells the site owner.
+		// Called directly (not hooked) so it also runs on the front-end/WP-Cron
+		// requests this init() already fires from, not just wp-admin loads; is_applicable()
+		\BackupRidge\Core\FreeBuildLicenseNotifier::maybe_notify();
+
 		if ( is_admin() ) {
 			$admin_page = new \BackupRidge\Admin\AdminPage();
 			$admin_page->register_menu();
 
 			$migration_admin_page = new \BackupRidge\Admin\MigrationAdminPage();
 			$migration_admin_page->register_hooks();
+
+			// Recovery notice for an interactive pre-update snapshot whose update never ran
+			// because the requesting browser tab went away (#1407).
+			\BackupRidge\Core\PreUpdateStalledUpdates::register_hooks();
 
 			\add_action( 'admin_init', [ $this, 'maybe_migrate_legacy_storage_to_uploads' ] );
 			\add_action( 'admin_notices', [ $this, 'maybe_render_storage_migration_notice' ] );
@@ -748,9 +758,13 @@ class Plugin {
 			return;
 		}
 
-		echo '<div class="notice notice-warning"><p>' .
-			\esc_html__( 'BackupRidge detected cron-trigger authentication via URL query key. For better security, switch your system cron to use the X-BackupRidge-Cron-Key header so secrets are not written to server logs.', 'backupridge' ) .
-			'</p></div>';
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'    => \__( 'BackupRidge: cron trigger sends its key in the URL', 'backupridge' ),
+				'severity' => 'warning',
+				'details'  => \__( 'BackupRidge detected cron-trigger authentication via URL query key. For better security, switch your system cron to use the X-BackupRidge-Cron-Key header so secrets are not written to server logs.', 'backupridge' ),
+			]
+		);
 	}
 
 	/**
@@ -1141,15 +1155,25 @@ class Plugin {
 
 		if ( '1' === $notice ) {
 			\delete_transient( self::STORAGE_MIGRATION_NOTICE_KEY );
-			echo '<div class="notice notice-success is-dismissible"><p>' .
-				\esc_html__( 'BackupRidge moved legacy backup data to uploads/backupridge for WordPress.org compliance.', 'backupridge' ) .
-				'</p></div>';
+			\BackupRidge\Admin\NoticeRenderer::render(
+				[
+					'title'       => \__( 'BackupRidge: legacy backup data moved to uploads/backupridge', 'backupridge' ),
+					'severity'    => 'success',
+					'dismissible' => true,
+					'details'     => \__( 'BackupRidge moved legacy backup data to uploads/backupridge for WordPress.org compliance.', 'backupridge' ),
+				]
+			);
 			return;
 		}
 
-		echo '<div class="notice notice-info is-dismissible"><p>' .
-			\esc_html__( 'BackupRidge is migrating legacy backup data in the background. Backups remain available during migration.', 'backupridge' ) .
-			'</p></div>';
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'       => \__( 'BackupRidge: migrating legacy backup data in the background', 'backupridge' ),
+				'severity'    => 'info',
+				'dismissible' => true,
+				'details'     => \__( 'BackupRidge is migrating legacy backup data in the background. Backups remain available during migration.', 'backupridge' ),
+			]
+		);
 	}
 
 	/**

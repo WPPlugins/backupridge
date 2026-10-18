@@ -69,7 +69,12 @@ class ArchiveAvailability {
 				$remote_available[ $provider_id ] = false;
 				continue;
 			}
-			// Provider is configured, enabled, and has remote paths for this job.
+			// this build, so the restore/download would throw mid-flight (#1389).
+			if ( ! \BackupRidge\Storage\StorageManager::is_provider_type_usable( (string) ( $config['type'] ?? '' ) ) ) {
+				$remote_available[ $provider_id ] = false;
+				continue;
+			}
+			// Provider is configured, enabled, has a usable type, and has remote paths for this job.
 			$remote_available[ $provider_id ] = true;
 		}
 

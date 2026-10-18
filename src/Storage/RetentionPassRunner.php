@@ -35,7 +35,7 @@ use BackupRidge\Progress\StatusManager;
  *   `backupridge_retention_error` (visible in the job log) instead of crash-looping; the
  *   daily `backupridge_cleanup` sweep remains the backstop for it.
  *
- * All retention events raised during a pass (`backupridge_retention_error`,
+ * All retention events raised during a pass (`backupridge_retention_error`, `_capped` (#1270),
  * `_orphan_files`, `_baseline_protected`, and the `_pass_summary` added by #1146) are written
  * to the owning job's log for the duration of the pass — including cron re-entries, which is
  * why the listener wiring lives here and not in BackupEngine (#424 moved here by #1146).
@@ -299,6 +299,19 @@ class RetentionPassRunner {
 					'' !== $label ? \sprintf( 'Retention (%s): %s', $label, $message ) : \sprintf( 'Retention: %s', $message )
 				);
 			},
+			'backupridge_retention_capped'             => static function ( string $provider_id, AbstractProvider $provider, array $deferred_keys, int $planned, int $partition_size, int $capped_count ) use ( $status, $job_id ): void {
+				$status->log(
+					$job_id,
+					'info',
+					\sprintf(
+						'Retention (%s): deletion cap: %d of %d runs were due for deletion; pruned the oldest %d (half the partition), remainder deferred to the next pass',
+						$provider->get_display_name(),
+						$planned,
+						$partition_size,
+						$capped_count
+					)
+				);
+			},
 			'backupridge_retention_orphan_files'       => static function ( array $orphan_groups, AbstractProvider $provider ) use ( $status, $job_id ): void {
 				$scoped = StorageManager::scope_orphan_groups_for_log( $orphan_groups );
 				$detail = $scoped['keys'];
@@ -342,7 +355,7 @@ class RetentionPassRunner {
 		];
 
 		foreach ( $listeners as $hook => $callback ) {
-			\add_action( $hook, $callback, 10, 3 );
+			\add_action( $hook, $callback, 10, 6 );
 		}
 
 		return $listeners;

@@ -174,6 +174,16 @@ class StorageManager {
 	];
 
 	/**
+	 * Share of a destination's used space, in percent, at which reclaimable orphan bytes are
+	 * called out in the quota pre-flight message (#1424).
+	 *
+	 * @since 1.46.0
+	 *
+	 * @var int
+	 */
+	private const ORPHAN_ADVISORY_MIN_PERCENT = 10;
+
+	/**
 	 * Option name backing {@see dismiss_orphan_group()}: `{provider_id: {key: true}}`.
 	 *
 	 * @since 1.30.0
@@ -526,7 +536,8 @@ class StorageManager {
 					$free_bytes   = \max( 0, (int) $quota['total'] - (int) $quota['used'] );
 					if ( $needed_bytes > $free_bytes ) {
 						$retention_count = (int) ( $p_settings['retention_count'] ?? 3 );
-						$message         = $this->build_quota_shortfall_message( $provider_id, $config, $quota, $needed_bytes, $retention_count, $archive_total_bytes );
+						$orphan_bytes    = $this->reclaimable_orphan_bytes( $last_provider, $provider_id );
+						$message         = $this->build_quota_shortfall_message( $provider_id, $config, $quota, $needed_bytes, $retention_count, $archive_total_bytes, $orphan_bytes );
 						if ( \function_exists( 'backupridge_debug_log' ) ) {
 							\backupridge_debug_log(
 								\sprintf( 'StorageManager upload_all: provider %s quota pre-flight failed -- %s', $provider_id, $message )
@@ -1474,21 +1485,13 @@ class StorageManager {
 					$capped_delete    = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
 					$deferred_keys    = \array_slice( $candidate_delete, count( $capped_delete ) );
 					$candidate_delete = $capped_delete;
-					\do_action(
-						'backupridge_retention_error',
-						\sprintf(
-							'deletion cap: %d of %d runs were due for deletion; capping this pass to the oldest %d (half the partition), remainder deferred to the next run',
-							$planned,
-							$partition_size,
-							count( $candidate_delete )
-						),
-						$provider
-					);
-					// Separate from the error above (#1060): a capped-but-converging pass is not
-					// a failure needing investigation, it's a backlog draining as designed --
-					// AdminPage renders it as an actionable notice (list the deferred runs, offer
-					// a one-click "prune them now" override) rather than the generic failure
-					// warning {@see \BackupRidge\Storage\RetentionErrorNotifier} shows.
+					// Deliberately not also raised as backupridge_retention_error (#1270): a
+					// capped-but-converging pass is not a failure needing investigation, it's a
+					// backlog draining as designed, and raising both put a "failed, resolve this"
+					// and an "expected, no action" notice on the dashboard for one occurrence.
+					// AdminPage renders this as an actionable notice (list the deferred runs, offer
+					// a one-click "prune them now" override); the job log line comes from
+					// RetentionPassRunner's own listener for this event.
 					\do_action(
 						'backupridge_retention_capped',
 						$provider_id,
@@ -1798,6 +1801,7 @@ class StorageManager {
 			try {
 				$provider = $this->instantiate_provider( $config );
 			} catch ( \Throwable $e ) {
+				$this->report_retention_provider_unavailable( $provider_id, $config, $e );
 				return; // Provider unavailable; best-effort.
 			}
 
@@ -1818,6 +1822,49 @@ class StorageManager {
 	}
 
 	/**
+	 * Destination ids already reported as un-instantiable in the current retention run (#1389).
+	 *
+	 * @var array<string, true>
+	 */
+	private array $retention_unavailable_reported = [];
+
+	/**
+	 * Surface a destination whose provider could not be built during remote retention.
+	 *
+	 * so their remote archives grew unbounded with no signal (#1389, epic #1380 finding 4).
+	 * Reported once per run per destination via `backupridge_retention_error`.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @param string               $provider_id Destination id.
+	 * @param array<string, mixed> $config      Destination config.
+	 * @param \Throwable           $error       Instantiation failure.
+	 * @return void
+	 */
+	private function report_retention_provider_unavailable( string $provider_id, array $config, \Throwable $error ): void {
+		if ( isset( $this->retention_unavailable_reported[ $provider_id ] ) ) {
+			return;
+		}
+		$this->retention_unavailable_reported[ $provider_id ] = true;
+
+		$type   = (string) ( $config['type'] ?? '' );
+		$name   = isset( $config['name'] ) && '' !== (string) $config['name'] ? (string) $config['name'] : $provider_id;
+		$reason = self::is_provider_type_usable( $type )
+			? $error->getMessage()
+			: self::get_invalid_provider_type_message( $type );
+
+		\do_action(
+			'backupridge_retention_error',
+			sprintf(
+				/* translators: 1: destination name, 2: reason */
+				\__( 'Remote retention skipped for "%1$s": %2$s Old backups on this destination are not being pruned.', 'backupridge' ),
+				$name,
+				$reason
+			)
+		);
+	}
+
+	/**
 	 * Enforce remote retention across every currently configured storage provider, independent
 	 * of any single job.
 	 *
@@ -1831,6 +1878,7 @@ class StorageManager {
 	 * @return void
 	 */
 	public function enforce_retention_for_configured_providers(): void {
+		$this->retention_unavailable_reported = []; // New run: report each destination once again.
 		try {
 			$context = $this->get_retention_context();
 
@@ -1841,6 +1889,7 @@ class StorageManager {
 				try {
 					$provider = $this->instantiate_provider( $config );
 				} catch ( \Throwable $e ) {
+					$this->report_retention_provider_unavailable( (string) $provider_id, $config, $e );
 					continue;
 				}
 				$this->enforce_retention(
@@ -2005,24 +2054,29 @@ class StorageManager {
 	 * {@see \BackupRidge\Core\PinManager}, the same source of truth {@see enforce_retention()}
 	 * already consults — a pinned stem's remote copies are never touched here.
 	 *
-	 * Best-effort throughout: a specific provider being unreachable (revoked credentials,
-	 * network error, #427 list_files() now throwing instead of returning []) does not stop the
-	 * caller from deleting the local job record; failures are logged, never fatal.
+	 * Never throws: a specific provider being unreachable (revoked credentials, network error,
+	 * #427 list_files() now throwing instead of returning [], an unregistered provider type)
+	 * is reported in the return value instead, so the caller can decide what to do with the
+	 * local job record. Deleting that record while a remote copy survives turns the copy into a
+	 * permanent orphan (#1422), so the caller should defer the prune for any destination listed.
+	 * Disabled or no-longer-configured destinations are intentional skips, not failures.
 	 *
 	 * @since 1.30.0
+	 * @since 1.45.3 Returns the IDs of destinations that could not be fully cleaned (#1422).
 	 *
 	 * @param string             $stem         Archive stem (backup_name_stem, without part suffix or extension).
 	 * @param array<int, string> $destinations Provider IDs the job uploaded to (job['remote_destinations']).
-	 * @return void
+	 * @return array<int, string> Provider IDs whose remote copies could not be deleted; empty when all succeeded or were skipped.
 	 */
-	public function delete_remote_archives_for_stem( string $stem, array $destinations ): void {
+	public function delete_remote_archives_for_stem( string $stem, array $destinations ): array {
 		if ( '' === $stem || empty( $destinations ) ) {
-			return;
+			return [];
 		}
 		if ( \BackupRidge\Core\PinManager::is_stem_pinned( $stem ) ) {
-			return;
+			return [];
 		}
 
+		$failed    = [];
 		$providers = $this->get_configured_providers();
 
 		foreach ( $destinations as $provider_id ) {
@@ -2048,6 +2102,7 @@ class StorageManager {
 						)
 					);
 				}
+				$failed[] = $provider_id;
 				continue;
 			}
 
@@ -2072,9 +2127,14 @@ class StorageManager {
 							)
 						);
 					}
+					if ( ! \in_array( $provider_id, $failed, true ) ) {
+						$failed[] = $provider_id;
+					}
 				}
 			}
 		}
+
+		return $failed;
 	}
 
 	/**
@@ -2728,8 +2788,107 @@ class StorageManager {
 		}
 		// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
 
+		return $this->delete_orphan_group_files( $provider, $group );
+	}
+
+	/**
+	 * Orphan groups a bulk prune may delete, and the ones it must leave alone (#1424).
+	 *
+	 * Starts from the same {@see find_orphan_groups()} classification the per-group delete uses,
+	 * so the two can never disagree about what is "confidently this site's own leftover", then
+	 * narrows it: only {@see self::DELETABLE_ORPHAN_CLASSES}, never a stem the user pinned as
+	 * "keep forever" (#421) and never a group they chose to Ignore (#460). Everything is scoped
+	 * to the provider's own folder because the listing already is (#982/#990).
+	 *
+	 * Same empty-trusted-stem guard as {@see delete_orphan_group()}: an unreadable job history
+	 * would otherwise classify every remote group as an orphan.
+	 *
+	 * @since 1.46.0
+	 *
+	 * @param AbstractProvider $provider    Storage provider to plan against.
+	 * @param string           $provider_id Provider ID, to look up dismissed groups.
+	 * @return array{groups: array<int, array<string, mixed>>, bytes: int, skipped_pinned: int} Prunable groups (as from find_orphan_groups()), their total size, and how many pinned groups were held back.
+	 *
+	 * @throws \RuntimeException If job history cannot be read.
+	 */
+	public function plan_orphan_prune( AbstractProvider $provider, string $provider_id ): array {
+		if ( [] === array_keys( $this->get_complete_job_run_map() ) ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the AJAX handler before output.
+			throw new \RuntimeException( \__( 'Cannot verify this site\'s backup history right now, so no remote files can be deleted. Try again shortly.', 'backupridge' ) );
+		}
+
+		$groups         = [];
+		$bytes          = 0;
+		$skipped_pinned = 0;
+		foreach ( $this->find_orphan_groups( $provider ) as $group ) {
+			if ( ! \in_array( $group['classification'], self::DELETABLE_ORPHAN_CLASSES, true ) ) {
+				continue;
+			}
+			if ( $this->is_orphan_group_dismissed( $provider_id, (string) $group['key'] ) ) {
+				continue;
+			}
+			if ( \BackupRidge\Core\PinManager::is_stem_pinned( (string) $group['key'] ) ) {
+				++$skipped_pinned;
+				continue;
+			}
+			$groups[] = $group;
+			$bytes   += (int) $group['total_size'];
+		}
+
+		return [
+			'groups'         => $groups,
+			'bytes'          => $bytes,
+			'skipped_pinned' => $skipped_pinned,
+		];
+	}
+
+	/**
+	 * Delete every group {@see plan_orphan_prune()} would offer (#1424).
+	 *
+	 * Best-effort per group: one group failing (quota API hiccup, permissions) does not stop the
+	 * rest, and its file errors are returned so the caller can report a partial reclaim honestly.
+	 *
+	 * @since 1.46.0
+	 *
+	 * @param AbstractProvider $provider    Storage provider to prune.
+	 * @param string           $provider_id Provider ID.
+	 *
+	 * @throws \RuntimeException If job history cannot be read.
+	 */
+	public function prune_orphan_groups( AbstractProvider $provider, string $provider_id ): array {
+		$plan   = $this->plan_orphan_prune( $provider, $provider_id );
+		$result = [
+			'deleted_groups' => 0,
+			'freed_bytes'    => 0,
+			'skipped_pinned' => $plan['skipped_pinned'],
+			'errors'         => [],
+		];
+
+		foreach ( $plan['groups'] as $group ) {
+			$errors = $this->delete_orphan_group_files( $provider, $group );
+			if ( [] === $errors ) {
+				++$result['deleted_groups'];
+				$result['freed_bytes'] += (int) $group['total_size'];
+				continue;
+			}
+			$result['errors'] = \array_merge( $result['errors'], $errors );
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Delete every file id of one already-vetted orphan group.
+	 *
+	 * @since 1.46.0
+	 *
+	 * @param AbstractProvider     $provider Storage provider to delete from.
+	 * @param array<string, mixed> $group    Group as returned by {@see find_orphan_groups()}.
+	 * @return string[] Per-file error messages; empty when every file was deleted.
+	 */
+	private function delete_orphan_group_files( AbstractProvider $provider, array $group ): array {
 		$errors = [];
-		foreach ( $group['ids'] as $id ) {
+		foreach ( (array) $group['ids'] as $id ) {
 			if ( ! \is_string( $id ) || '' === $id ) {
 				continue;
 			}
@@ -2743,6 +2902,26 @@ class StorageManager {
 		}
 
 		return $errors;
+	}
+
+	/**
+	 * Bytes held by orphan groups a prune could reclaim, for the quota advisory (#1424).
+	 *
+	 * Never throws: this only decorates an error message, so an unreadable history or a failed
+	 * listing reads as "nothing to report" rather than masking the real quota failure.
+	 *
+	 * @since 1.46.0
+	 *
+	 * @param AbstractProvider $provider    Storage provider.
+	 * @param string           $provider_id Provider ID.
+	 * @return int Reclaimable bytes; 0 when none or unknown.
+	 */
+	private function reclaimable_orphan_bytes( AbstractProvider $provider, string $provider_id ): int {
+		try {
+			return $this->plan_orphan_prune( $provider, $provider_id )['bytes'];
+		} catch ( \Throwable $e ) {
+			return 0;
+		}
 	}
 
 	/**
@@ -3371,9 +3550,10 @@ class StorageManager {
 	 * @param int                          $needed_bytes        Bytes still pending upload to this destination.
 	 * @param int                          $retention_count     Global retention keep-count setting.
 	 * @param int                          $recent_backup_bytes Size of the current job's archive set, as a stand-in for "a recent backup".
+	 * @param int                          $orphan_bytes        Bytes held by orphan groups a prune could reclaim (#1424); 0 when none or unknown.
 	 * @return string
 	 */
-	private function build_quota_shortfall_message( string $provider_id, array $config, array $quota, int $needed_bytes, int $retention_count, int $recent_backup_bytes ): string {
+	private function build_quota_shortfall_message( string $provider_id, array $config, array $quota, int $needed_bytes, int $retention_count, int $recent_backup_bytes, int $orphan_bytes = 0 ): string {
 		$free_bytes = \max( 0, $quota['total'] - $quota['used'] );
 		$name       = (string) ( $config['name'] ?? '' );
 		$label      = '' !== $name ? $name : (string) ( $config['type'] ?? $provider_id );
@@ -3385,6 +3565,16 @@ class StorageManager {
 			\size_format( $free_bytes, 1 ),
 			\size_format( $needed_bytes, 1 )
 		);
+
+		// Say so once they are a material share of what's used, and point at the way out (#1424).
+		if ( $orphan_bytes > 0 && $quota['used'] > 0 && ( $orphan_bytes * 100 ) >= ( $quota['used'] * self::ORPHAN_ADVISORY_MIN_PERCENT ) ) {
+			$message .= ' ' . \sprintf(
+				/* translators: 1: bytes held by orphaned backup files, 2: bytes used at the destination */
+				\__( 'About %1$s of the %2$s used here is leftover backup files this site no longer tracks, and retention cannot remove them. In Storage, choose "Find backups in this storage", then delete the leftovers to reclaim that space.', 'backupridge' ),
+				\size_format( $orphan_bytes, 1 ),
+				\size_format( $quota['used'], 1 )
+			);
+		}
 
 		if ( $retention_count > 0 && $recent_backup_bytes > 0 && ( $retention_count * $recent_backup_bytes ) > $quota['total'] ) {
 			$message .= ' ' . \sprintf(
@@ -4170,6 +4360,54 @@ class StorageManager {
 			'This cloud storage provider requires BackupRidge Pro.',
 			'backupridge'
 		);
+	}
+
+	/**
+	 * Whether a stored provider type is instantiable in this build.
+	 *
+	 * downgrade, and for unknown types (#1389, epic #1380).
+	 *
+	 * @since 1.45.3
+	 *
+	 * @param string $provider_type Provider type key.
+	 * @return bool
+	 */
+	public static function is_provider_type_usable( string $provider_type ): bool {
+		return '' !== $provider_type && isset( self::get_provider_map()[ $provider_type ] );
+	}
+
+	/**
+	 * Split stored provider configs into ones this build can use and ones it cannot.
+	 *
+	 * The UI boundary uses this so a Pro-typed destination left behind by a downgrade is never
+	 * offered as a selectable/checkable destination (#1389). Locked entries carry only what the
+	 * "Requires Pro" card needs (name, type, message) — never credentials.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @param array<string, mixed> $providers Stored `storage_providers` setting.
+	 * @return array{usable: array<string, mixed>, locked: array<string, array{name: string, type: string, message: string}>}
+	 */
+	public static function partition_providers_by_type( array $providers ): array {
+		$usable = [];
+		$locked = [];
+		foreach ( $providers as $provider_id => $config ) {
+			$type = is_array( $config ) ? (string) ( $config['type'] ?? '' ) : '';
+			if ( ! is_array( $config ) || self::is_provider_type_usable( $type ) ) {
+				$usable[ $provider_id ] = $config;
+				continue;
+			}
+			$name                   = isset( $config['name'] ) ? (string) $config['name'] : '';
+			$locked[ $provider_id ] = [
+				'name'    => '' !== $name ? $name : (string) $provider_id,
+				'type'    => $type,
+				'message' => self::get_invalid_provider_type_message( $type ),
+			];
+		}
+		return [
+			'usable' => $usable,
+			'locked' => $locked,
+		];
 	}
 
 	/**

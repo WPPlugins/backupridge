@@ -52,6 +52,22 @@ class Scheduler {
 	private TaskManager $task_manager;
 
 	/**
+	 * Destinations whose remote delete already failed during this Scheduler instance's lifetime
+	 * (one request/pass), keyed by provider ID, so later records skip the retry (#1422).
+	 *
+	 * @var array<string, true>
+	 */
+	private array $remote_delete_failed_destinations = [];
+
+	/**
+	 * How long a pruned job is kept while its remote copies cannot be deleted before the prune
+	 * proceeds anyway (#1422). Filterable via `backupridge_remote_delete_give_up_seconds`.
+	 *
+	 * @var int
+	 */
+	private const REMOTE_DELETE_GIVE_UP_SECONDS = 30 * \DAY_IN_SECONDS;
+
+	/**
 	 * Constructor
 	 *
 	 * @param BackupEngine $engine       Backup engine instance.
@@ -2808,6 +2824,11 @@ class Scheduler {
 	 * stem never has to outlive its last local trace. This ordering applies equally to
 	 * {@see purge_old_failed_jobs()}, which also calls this method.
 	 *
+	 * That ordering only helps if the remote delete actually succeeded (#1422): when a
+	 * destination is unreachable the whole job (record, local files, log) is kept and retried on
+	 * the next pass, up to {@see REMOTE_DELETE_GIVE_UP_SECONDS}, after which the prune proceeds
+	 * with a loud job-log warning rather than pinning the record forever.
+	 *
 	 * @param array<string, mixed> $job Job array.
 	 * @return void
 	 */
@@ -2817,7 +2838,10 @@ class Scheduler {
 			return;
 		}
 
-		$this->delete_remote_archives_before_job_record_removed( $job );
+		$failed_destinations = $this->delete_remote_archives_before_job_record_removed( $job );
+		if ( ! empty( $failed_destinations ) && $this->defer_job_removal_for_failed_remote_delete( $job, $failed_destinations ) ) {
+			return;
+		}
 
 		// Remove the job record first. If the database layer fails, do not delete archive files
 		// (avoids orphaned UI entries or missing files when delete_option silently fails).
@@ -2858,30 +2882,112 @@ class Scheduler {
 	}
 
 	/**
-	 * Delete a job's remote archive copies before its local job record is removed (#409 item 4).
+	 * Decide whether a pruned job must be kept because its remote copies could not be deleted (#1422).
 	 *
-	 * Best-effort and non-fatal: a failure here (unreachable provider, StorageManager
-	 * unavailable) must never block deletion of the local job record, log, or temp dir — it is
-	 * only logged for diagnostics.
+	 * Records the first-failure timestamp on the job, writes the outcome to the job's own log
+	 * (the debug log is off in production) and raises `backupridge_retention_error` for the admin
+	 * notice. Returns false once the give-up window has elapsed, so a permanently dead
+	 * destination (revoked app, deleted account) cannot pin records forever; that prune is
+	 * logged as an accepted orphan instead of being silent.
 	 *
-	 * @since 1.30.0
+	 * @since 1.45.3
 	 *
-	 * @param array<string, mixed> $job Job array (uses 'backup_name_stem'/'backup_name' and 'remote_destinations').
+	 * @param array<string, mixed> $job                 Job array.
+	 * @param array<int, string>   $failed_destinations Provider IDs whose remote copies survive.
+	 * @return bool True when the caller must keep the job; false when it may proceed with the prune.
+	 */
+	private function defer_job_removal_for_failed_remote_delete( array $job, array $failed_destinations ): bool {
+		$job_id  = (string) ( $job['id'] ?? '' );
+		$now     = \time();
+		$since   = (int) ( $job['remote_delete_pending_since'] ?? 0 );
+		$window  = \max( 0, (int) \apply_filters( 'backupridge_remote_delete_give_up_seconds', self::REMOTE_DELETE_GIVE_UP_SECONDS ) );
+		$dests   = \implode( ', ', $failed_destinations );
+		$give_up = $since > 0 && ( $now - $since ) >= $window;
+
+		if ( $give_up ) {
+			$message = \sprintf(
+				'Retention: giving up on deleting remote copies of this backup from %s after %d days; removing the record anyway. Any surviving copies are now orphaned; delete them at the destination manually.',
+				$dests,
+				(int) \floor( ( $now - $since ) / \DAY_IN_SECONDS )
+			);
+			$this->log_job_retention_message( $job_id, LogManager::LEVEL_WARNING, $message );
+			\do_action( 'backupridge_retention_error', $message );
+			return false;
+		}
+
+		if ( 0 === $since ) {
+			$this->task_manager->update_job( $job_id, [ 'remote_delete_pending_since' => $now ] );
+		}
+
+		$message = \sprintf(
+			'Retention: this backup is due for deletion but its remote copies could not be removed from %s. Keeping the record so they are not orphaned; will retry on the next retention pass.',
+			$dests
+		);
+		$this->log_job_retention_message( $job_id, LogManager::LEVEL_WARNING, $message );
+		\do_action( 'backupridge_retention_error', $message );
+
+		return true;
+	}
+
+	/**
+	 * Append a retention message to a job's own log (best-effort).
+	 *
+	 * @since 1.45.3
+	 *
+	 * @param string $job_id  Job ID.
+	 * @param string $level   LogManager level constant.
+	 * @param string $message Message.
 	 * @return void
 	 */
-	private function delete_remote_archives_before_job_record_removed( array $job ): void {
+	private function log_job_retention_message( string $job_id, string $level, string $message ): void {
+		$logs_dir = $this->get_backupridge_dir() . '/logs';
+		if ( '' === $job_id || ! \is_dir( $logs_dir ) ) {
+			return;
+		}
+		( new LogManager( $logs_dir ) )->log( $job_id, $level, $message );
+	}
+
+	/**
+	 * Delete a job's remote archive copies before its local job record is removed (#409 item 4).
+	 *
+	 * Never throws. Returns the destinations that could not be cleaned so
+	 * {@see delete_job_with_files()} can keep the record instead of orphaning the remote copy
+	 * (#1422). A destination that already failed earlier in this Scheduler instance's pass is
+	 * not re-tried for later records — one dead provider would otherwise cost a full timeout per
+	 * pruned record on a kill-prone host — but still counts as failed for them.
+	 *
+	 * @since 1.30.0
+	 * @since 1.45.3 Returns failed destination IDs (#1422).
+	 *
+	 * @param array<string, mixed> $job Job array (uses 'backup_name_stem'/'backup_name' and 'remote_destinations').
+	 * @return array<int, string> Provider IDs whose remote copies survive.
+	 */
+	private function delete_remote_archives_before_job_record_removed( array $job ): array {
 		$stem = (string) ( $job['backup_name_stem'] ?? $job['backup_name'] ?? '' );
 		if ( '' === $stem ) {
-			return;
+			return [];
 		}
 		$destinations = $job['remote_destinations'] ?? [];
 		if ( ! is_array( $destinations ) || empty( $destinations ) ) {
-			return;
+			return [];
+		}
+
+		$known_dead = [];
+		$attempt    = [];
+		foreach ( $destinations as $destination ) {
+			if ( \is_string( $destination ) && isset( $this->remote_delete_failed_destinations[ $destination ] ) ) {
+				$known_dead[] = $destination;
+			} else {
+				$attempt[] = $destination;
+			}
+		}
+		if ( empty( $attempt ) ) {
+			return $known_dead;
 		}
 
 		try {
 			$storage_manager = $this->engine->get_storage_manager();
-			$storage_manager->delete_remote_archives_for_stem( $stem, $destinations );
+			$failed          = $storage_manager->delete_remote_archives_for_stem( $stem, $attempt );
 		} catch ( \Throwable $e ) {
 			if ( \function_exists( 'backupridge_debug_log' ) ) {
 				\backupridge_debug_log(
@@ -2893,7 +2999,14 @@ class Scheduler {
 					)
 				);
 			}
+			$failed = \array_values( \array_filter( $attempt, 'is_string' ) );
 		}
+
+		foreach ( $failed as $destination ) {
+			$this->remote_delete_failed_destinations[ $destination ] = true;
+		}
+
+		return \array_merge( $known_dead, $failed );
 	}
 
 	/**

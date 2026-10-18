@@ -173,18 +173,43 @@ class ReviewRequestNotice {
 		$message = 'restore' === self::evaluate_trigger()
 			? \__( 'Your restore just completed! A quick review helps other WordPress users trust BackupRidge with theirs.', 'backupridge' )
 			: \__( 'Glad BackupRidge has been keeping your site safe! A quick review helps other WordPress users find it.', 'backupridge' );
-		?>
-		<div class="notice notice-info backupridge-review-request-notice" id="backupridge-review-request-notice">
-			<p>
-				<?php echo \esc_html( $message ); ?>
-			</p>
-			<p class="backupridge-review-request-notice__actions">
-				<a href="<?php echo esc_url( self::REVIEW_URL ); ?>" target="_blank" rel="noopener noreferrer" class="button button-primary"><?php esc_html_e( 'Leave a review', 'backupridge' ); ?></a>
-				<button type="button" class="button-link" data-backupridge-review-action="already_did"><?php esc_html_e( 'I already did', 'backupridge' ); ?></button>
-				<button type="button" class="button-link" data-backupridge-review-action="snooze"><?php esc_html_e( 'Maybe later', 'backupridge' ); ?></button>
-				<button type="button" class="button-link" data-backupridge-review-action="dismiss"><?php esc_html_e( 'No thanks', 'backupridge' ); ?></button>
-			</p>
-		</div>
-		<?php
+		NoticeRenderer::render(
+			[
+				'title'    => \__( 'Enjoying BackupRidge? A quick review helps', 'backupridge' ),
+				'severity' => 'info',
+				'id'       => 'backupridge-review-request-notice',
+				'class'    => 'backupridge-review-request-notice',
+				'details'  => $message,
+				'actions'  => [
+					[
+						'label'   => \__( 'Leave a review', 'backupridge' ),
+						'url'     => self::REVIEW_URL,
+						'primary' => true,
+						'attrs'   => [
+							'target' => '_blank',
+							'rel'    => 'noopener noreferrer',
+						],
+					],
+					[
+						'label'  => \__( 'I already did', 'backupridge' ),
+						'button' => true,
+						'link'   => true,
+						'attrs'  => [ 'data-backupridge-review-action' => 'already_did' ],
+					],
+					[
+						'label'  => \__( 'Maybe later', 'backupridge' ),
+						'button' => true,
+						'link'   => true,
+						'attrs'  => [ 'data-backupridge-review-action' => 'snooze' ],
+					],
+					[
+						'label'  => \__( 'No thanks', 'backupridge' ),
+						'button' => true,
+						'link'   => true,
+						'attrs'  => [ 'data-backupridge-review-action' => 'dismiss' ],
+					],
+				],
+			]
+		);
 	}
 }

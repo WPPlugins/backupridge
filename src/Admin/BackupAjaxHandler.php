@@ -359,24 +359,36 @@ class BackupAjaxHandler extends AjaxHandler {
 		$destinations   = \array_map( 'sanitize_text_field', \wp_unslash( $_POST['destinations'] ?? [] ) );
 		$note           = \sanitize_text_field( \wp_unslash( $_POST['note'] ?? '' ) );
 
-		$provider_map  = \BackupRidge\Storage\StorageManager::get_provider_map();
-		$allowed_types = array_keys( $provider_map );
-		$settings      = $this->settings_manager->get_all();
-		$providers     = isset( $settings['storage_providers'] ) && is_array( $settings['storage_providers'] ) ? $settings['storage_providers'] : [];
+		$provider_map     = \BackupRidge\Storage\StorageManager::get_provider_map();
+		$allowed_types    = array_keys( $provider_map );
+		$settings         = $this->settings_manager->get_all();
+		$providers        = isset( $settings['storage_providers'] ) && is_array( $settings['storage_providers'] ) ? $settings['storage_providers'] : [];
+		$skipped_warnings = [];
+		$usable_selected  = [];
 		foreach ( $destinations as $dest_id ) {
-			if ( '' === $dest_id || 'local' === $dest_id ) {
+			if ( '' === $dest_id ) {
+				continue;
+			}
+			if ( 'local' === $dest_id ) {
+				$usable_selected[] = $dest_id;
 				continue;
 			}
 			$provider = $providers[ $dest_id ] ?? null;
 			$type     = is_array( $provider ) && isset( $provider['type'] ) ? $provider['type'] : '';
 			if ( '' === $type || ! \in_array( $type, $allowed_types, true ) ) {
-				$this->send_error(
-					\__( 'The storage provider type for this destination is not supported. Please remove it or reconfigure.', 'backupridge' ),
-					403
+				// destination with a warning instead of refusing the whole job; refused below only
+				// when no usable destination remains (#1389, #1377).
+				$provider_name      = is_array( $provider ) && isset( $provider['name'] ) ? (string) $provider['name'] : $dest_id;
+				$skipped_warnings[] = sprintf(
+					/* translators: 1: storage destination name, 2: reason */
+					\__( 'Skipped destination "%1$s": %2$s', 'backupridge' ),
+					$provider_name,
+					\BackupRidge\Storage\StorageManager::get_invalid_provider_type_message( (string) $type )
 				);
-				return;
+				continue;
 			}
-			$dest_status = is_array( $provider ) ? ( $provider['status'] ?? '' ) : '';
+			$usable_selected[] = $dest_id;
+			$dest_status       = is_array( $provider ) ? ( $provider['status'] ?? '' ) : '';
 			if ( 'unavailable' === $dest_status || 'key_mismatch' === $dest_status ) {
 				$provider_name = isset( $provider['name'] ) ? (string) $provider['name'] : $dest_id;
 				$this->send_error(
@@ -389,6 +401,17 @@ class BackupAjaxHandler extends AjaxHandler {
 				);
 				return;
 			}
+		}
+
+		if ( ! empty( $skipped_warnings ) ) {
+			if ( empty( $usable_selected ) ) {
+				$this->send_error(
+					\__( 'The storage provider type for this destination is not supported. Please remove it or reconfigure.', 'backupridge' ),
+					403
+				);
+				return;
+			}
+			$destinations = $usable_selected;
 		}
 
 		$components = [];
@@ -442,6 +465,7 @@ class BackupAjaxHandler extends AjaxHandler {
 					'job_id'         => $job['id'],
 					'status'         => 'queued',
 					'queue_position' => $position,
+					'warnings'       => $skipped_warnings,
 				]
 			);
 			return;
@@ -467,7 +491,7 @@ class BackupAjaxHandler extends AjaxHandler {
 		}
 
 		// $response is wp_json_encode() output — XSS-safe.
-		$response = \wp_json_encode( [ 'success' => true, 'data' => [ 'job_id' => $job['id'] ] ] );
+		$response = \wp_json_encode( [ 'success' => true, 'data' => [ 'job_id' => $job['id'], 'warnings' => $skipped_warnings ] ] );
 		$length   = \strlen( $response );
 		if ( ! \headers_sent() ) {
 			\header( 'Content-Length: ' . $length, true );

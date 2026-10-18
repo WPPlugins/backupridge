@@ -2539,7 +2539,9 @@
     const scheduleStorageInputs = form.querySelectorAll('input[name="schedule_storage[]"]');
     if (scheduleStorageInputs.length) {
       const scheduleStorage = [];
-      form.querySelectorAll('input[name="schedule_storage[]"]:checked').forEach(function(inp) {
+      // Never submit disabled inputs: an unavailable destination renders checked+disabled, and
+      // submitting it makes validate() reject every save (soft-lock, #1389).
+      form.querySelectorAll('input[name="schedule_storage[]"]:checked:not(:disabled)').forEach(function(inp) {
         scheduleStorage.push(inp.value);
       });
       data.schedule_storage = scheduleStorage;

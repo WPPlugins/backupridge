@@ -687,6 +687,11 @@ class BackupListAjaxHandler extends AjaxHandler {
 			$storage = array_merge( $storage, $job['remote_destinations'] );
 		}
 
+		// Encrypted badge (#1391): stamped flag, or the backup-time settings snapshot for older
+		// jobs. `encrypted_restore_blocked` is true only on a build that cannot decrypt.
+		$job['encrypted']                 = \BackupRidge\Restore\EncryptedArchiveGuard::is_encrypted_job( $job );
+		$job['encrypted_restore_blocked'] = \BackupRidge\Restore\EncryptedArchiveGuard::should_refuse( $job );
+
 		$job['duration_seconds'] = $duration;
 		$job['size_bytes']       = $size;
 		$job['archive_count']    = $archive_count;

@@ -77,18 +77,31 @@ class SiteRescuedNotice {
 			\rawurlencode( (string) $record['job_id'] ),
 			\admin_url( 'admin.php?page=backupridge-dashboard' )
 		) . '#backupridge-restore-points-card';
-		?>
-		<div class="notice notice-warning backupridge-site-rescued-notice" id="backupridge-site-rescued-notice" data-job-id="<?php echo \esc_attr( (string) $record['job_id'] ); ?>">
-			<p>
-				<strong><?php \esc_html_e( 'Your site was rescued', 'backupridge' ); ?></strong><br>
-				<?php echo \esc_html( $action_message ); ?>
-				<?php \esc_html_e( 'The database was not touched -- only files.', 'backupridge' ); ?>
-			</p>
-			<p class="backupridge-site-rescued-notice__actions">
-				<a href="<?php echo \esc_url( $restore_point_url ); ?>" class="button button-primary"><?php \esc_html_e( 'Open restore point', 'backupridge' ); ?></a>
-				<button type="button" class="button-link" data-backupridge-dismiss-rescue><?php \esc_html_e( 'Dismiss', 'backupridge' ); ?></button>
-			</p>
-		</div>
-		<?php
+		NoticeRenderer::render(
+			[
+				'title'       => \__( 'BackupRidge: your site was rescued after an update', 'backupridge' ),
+				'severity'    => 'warning',
+				'id'          => 'backupridge-site-rescued-notice',
+				'class'       => 'backupridge-site-rescued-notice',
+				'attrs'       => [ 'data-job-id' => (string) $record['job_id'] ],
+				'details'     => [
+					$action_message . ' ' . \__( 'The database was not touched -- only files.', 'backupridge' ),
+				],
+				'recorded_at' => (int) ( $record['detected_at'] ?? 0 ),
+				'actions'     => [
+					[
+						'label'   => \__( 'Open restore point', 'backupridge' ),
+						'url'     => $restore_point_url,
+						'primary' => true,
+					],
+					[
+						'label'  => \__( 'Dismiss', 'backupridge' ),
+						'button' => true,
+						'link'   => true,
+						'attrs'  => [ 'data-backupridge-dismiss-rescue' => true ],
+					],
+				],
+			]
+		);
 	}
 }

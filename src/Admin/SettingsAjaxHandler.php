@@ -1043,4 +1043,58 @@ class SettingsAjaxHandler extends AjaxHandler {
 		\wp_die( 'ok' );
 	}
 
+	/**
+	 * Handle export_encryption_key request: download the archive-encryption key as a
+	 * small text file (#775). Without a saved copy of this key, encrypted backups are
+	 * permanently unrecoverable once the site/server is lost.
+	 *
+	 * @since 1.34.0
+	 *
+	 * @return void
+	 */
+	public function handle_export_encryption_key(): void {
+		\backupridge_verify_download_request();
+
+		// way to keep access to already-encrypted local backups. Nonce + capability are enforced by
+		// backupridge_verify_download_request() above. Read-only: never mints a key, never logs it.
+		$key = \BackupRidge\Restore\EncryptedArchiveGuard::read_key_hex();
+		if ( '' === $key ) {
+			\wp_die( \esc_html__( 'No archive encryption key is stored on this site.', 'backupridge' ), '', 404 );
+		}
+		\BackupRidge\Utils\OptionPersistence::persist_with_retry( 'backupridge_archive_encryption_key_exported', true, false );
+
+		$site = \function_exists( 'home_url' ) ? \wp_parse_url( \home_url(), PHP_URL_HOST ) : '';
+		$site = \is_string( $site ) && '' !== $site ? $site : 'site';
+
+		$contents  = "BackupRidge archive encryption key\n";
+		$contents .= 'Site: ' . $site . "\n";
+		$contents .= 'Exported: ' . \gmdate( 'Y-m-d H:i:s' ) . " UTC\n\n";
+		$contents .= $key . "\n\n";
+		$contents .= "Keep this file safe and private. Anyone with this key can decrypt your backup archives.\n";
+		$contents .= "If you lose this key, encrypted backups cannot be recovered -- not even by BackupRidge support.\n";
+		$contents .= "To restore an encrypted backup on a new site, install BackupRidge Pro and paste this key into BackupRidge -> Settings -> Encryption before restoring.\n";
+
+		$filename = 'backupridge-encryption-key-' . \sanitize_file_name( $site ) . '-' . \gmdate( 'Ymd-His' ) . '.txt';
+
+		if ( ! \headers_sent() ) {
+			\header( 'Content-Type: text/plain; charset=utf-8' );
+			\header( 'Content-Disposition: attachment; filename="' . \esc_attr( $filename ) . '"' );
+			\header( 'Content-Length: ' . (string) \strlen( $contents ) );
+			\header( 'Cache-Control: no-cache, must-revalidate' );
+			\header( 'Referrer-Policy: no-referrer' );
+			\header( 'X-Robots-Tag: noindex, nofollow' );
+		}
+
+		// fwrite (not echo) a plain-text, non-HTML response: nothing here needs HTML escaping,
+		// and echo of a dynamic string is what WPCS's output-escaping sniff watches for.
+		// phpcs:disable WordPress.WP.AlternativeFunctions -- Writing directly to php://output; WP_Filesystem has no output-stream equivalent.
+		$handle = \fopen( 'php://output', 'wb' );
+		if ( false !== $handle ) {
+			\fwrite( $handle, $contents );
+			\fclose( $handle );
+		}
+		// phpcs:enable WordPress.WP.AlternativeFunctions
+		$this->exit_after_raw_response();
+	}
+
 }

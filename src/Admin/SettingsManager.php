@@ -364,9 +364,14 @@ class SettingsManager {
 		}
 
 		\delete_transient( self::LOCAL_BACKUP_SUBDIR_NOTICE_KEY );
-		echo '<div class="notice notice-warning is-dismissible"><p>' .
-			\esc_html__( 'BackupRidge reset a legacy custom backup path to comply with WordPress.org policy. You can set an optional subfolder under uploads/backupridge in Settings.', 'backupridge' ) .
-			'</p></div>';
+		NoticeRenderer::render(
+			[
+				'title'       => \__( 'BackupRidge: legacy custom backup path was reset', 'backupridge' ),
+				'severity'    => 'warning',
+				'dismissible' => true,
+				'details'     => \__( 'BackupRidge reset a legacy custom backup path to comply with WordPress.org policy. You can set an optional subfolder under uploads/backupridge in Settings.', 'backupridge' ),
+			]
+		);
 	}
 
 	/**
@@ -454,21 +459,24 @@ class SettingsManager {
 			return;
 		}
 
-		$list = implode( ', ', array_map( static fn( string $n ) => \esc_html( $n ), $names ) );
-		echo '<div class="notice notice-error"><p>' .
-			\wp_kses(
-				sprintf(
-					/* translators: 1: comma-separated list of provider names, 2: URL to BackupRidge storage settings page */
-					\__( '<strong>BackupRidge — Encryption key mismatch:</strong> The credentials for the following storage providers could not be decrypted (the site\'s encryption key has changed since they were saved): %1$s. Please go to <a href="%2$s">BackupRidge → Storage</a> and re-enter the credentials for each affected provider.', 'backupridge' ),
-					$list,
-					\esc_url( \admin_url( 'admin.php?page=backupridge-storage' ) )
+		NoticeRenderer::render(
+			[
+				'title'    => \__( 'BackupRidge: encryption key mismatch -- storage credentials cannot be read', 'backupridge' ),
+				'severity' => 'error',
+				'details'  => \sprintf(
+					/* translators: %s: comma-separated list of provider names */
+					\__( 'The credentials for the following storage providers could not be decrypted (the site\'s encryption key has changed since they were saved): %s. Please re-enter the credentials for each affected provider.', 'backupridge' ),
+					\implode( ', ', $names )
 				),
-				[
-					'strong' => [],
-					'a'      => [ 'href' => [] ],
-				]
-			) .
-			'</p></div>';
+				'actions'  => [
+					[
+						'label'   => \__( 'Open Remote Storage', 'backupridge' ),
+						'url'     => \admin_url( 'admin.php?page=backupridge-storage' ),
+						'primary' => true,
+					],
+				],
+			]
+		);
 	}
 
 
@@ -1365,10 +1373,10 @@ class SettingsManager {
 
 		// Validate max_concurrent_backups (1-3).
 		if ( isset( $input['max_concurrent_backups'] ) ) {
-			$validated['max_concurrent_backups'] = min( 3, max( 1, absint( $input['max_concurrent_backups'] ) ) );
-
-			// valid license. JobQueueManager::get_max_concurrent() re-checks the same gate
-			// at read time as a defense-in-depth backstop (stale option, direct import).
+			// to the clamped submitted value, inside the block, only when entitled.
+			// JobQueueManager::get_max_concurrent() re-checks the same gate at read time as a
+			// defense-in-depth backstop (stale option, direct import).
+			$validated['max_concurrent_backups'] = 1;
 
 		}
 

@@ -141,6 +141,19 @@ class StatusManager {
 	private const DEFAULT_HEALTH_ADVISORY_MAX_PHASE_PROGRESS_PERCENT = 90.0;
 
 	/**
+	 * Minimum phase-progress percentage before the ETA-exceeds-threshold advisory may
+	 * fire (#1353). Early slices are dominated by DB export and scan overhead with
+	 * near-zero archive-byte progress, so a rate extrapolated from them says nothing
+	 * about steady state: run 86 warned "projected to take more than 7 days" 11 minutes
+	 * into a run that finished in 3h 59m. Gates only the ETA signal -- decay detection is
+	 * unaffected -- and only the advisory; the ETA itself is still published. Filterable
+	 * via `backupridge_health_advisory_min_phase_progress_percent`.
+	 *
+	 * @var float
+	 */
+	private const DEFAULT_HEALTH_ADVISORY_MIN_PHASE_PROGRESS_PERCENT = 5.0;
+
+	/**
 	 * Site-wide (not per-job) option holding the fingerprint of the last health
 	 * advisory logged at WARNING and when it was logged (#1007). The dedup above
 	 * (health_advisory_logged, HEALTH_ADVISORY_RELOG_INTERVAL_SECONDS) lives in
@@ -1586,10 +1599,17 @@ class StatusManager {
 		$degraded                             = DegradationDetector::is_degrading( $rate_series );
 		$this->status['degradation_detected'] = $degraded;
 
-		$threshold_hours       = (float) \apply_filters( 'backupridge_eta_warning_threshold_hours', self::DEFAULT_ETA_WARNING_THRESHOLD_HOURS );
-		$eta_exceeds_threshold = null !== $eta_seconds && $eta_seconds > ( $threshold_hours * HOUR_IN_SECONDS );
-
 		$phase_progress_percent = (float) ( $this->status['phase_progress'] ?? 0.0 );
+		$min_advisory_percent   = (float) \apply_filters(
+			'backupridge_health_advisory_min_phase_progress_percent',
+			self::DEFAULT_HEALTH_ADVISORY_MIN_PHASE_PROGRESS_PERCENT
+		);
+
+		$threshold_hours       = (float) \apply_filters( 'backupridge_eta_warning_threshold_hours', self::DEFAULT_ETA_WARNING_THRESHOLD_HOURS );
+		$eta_exceeds_threshold = null !== $eta_seconds
+			&& $phase_progress_percent >= $min_advisory_percent
+			&& $eta_seconds > ( $threshold_hours * HOUR_IN_SECONDS );
+
 		$max_advisory_percent   = (float) \apply_filters(
 			'backupridge_health_advisory_max_phase_progress_percent',
 			self::DEFAULT_HEALTH_ADVISORY_MAX_PHASE_PROGRESS_PERCENT

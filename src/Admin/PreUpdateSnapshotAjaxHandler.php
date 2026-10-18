@@ -8,6 +8,7 @@
 namespace BackupRidge\Admin;
 
 use BackupRidge\Core\PreUpdateSnapshotManager;
+use BackupRidge\Core\PreUpdateStalledUpdates;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -99,10 +100,19 @@ class PreUpdateSnapshotAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		// Record which exact update each target is being snapshotted for, so a snapshot that
+		// finishes after the requesting tab is gone can be recognised as "update never ran"
+		// (#1407) rather than looking like any other finished backup.
+		$targets = PreUpdateStalledUpdates::enrich_targets( $targets );
+
 		$include_database = ! empty( $settings['pre_update_snapshot_include_database'] );
 		$components       = PreUpdateSnapshotManager::build_components_for_targets( $targets, $include_database );
 
-		$recent = PreUpdateSnapshotManager::find_recent_covering_job( $this->task_manager, $components );
+		// A finished snapshot whose update never ran also covers an immediate retry, however
+		// long ago it finished (up to the stalled-update cap), so the retry proceeds at once
+		// instead of snapshotting a second time once the freshness window has passed.
+		$recent = PreUpdateSnapshotManager::find_recent_covering_job( $this->task_manager, $components )
+			?? PreUpdateStalledUpdates::find_covering_job( $this->task_manager, $targets );
 		if ( null !== $recent ) {
 			$this->send_success(
 				[

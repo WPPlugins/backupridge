@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.45.2
+Stable tag: 1.46.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,16 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.46.0 =
+**Clean up leftover remote backups, clearer notices, and smoother Pro-to-Free downgrades.**
+
+* New: "Delete all leftover backups" under Storage clears backups a destination still holds that BackupRidge no longer tracks, showing how many and how much space first. Pinned and ignored backups are never touched.
+* New: After a Pro-to-Free downgrade, notices explain which Pro settings are inactive and flag a leftover Pro license. Encrypted backups are labelled, with a clear message and key download on Free.
+* Improved: Admin notices share one compact layout with details behind a toggle.
+* Fix: An update started while you switched tabs during the pre-update restore point now resumes on the next admin page load.
+* Fix: Backups whose remote copies could not be deleted are retried instead of being left behind.
+* Fix: Pro-only destinations no longer block Backup Now or Settings on Free, and several misleading warnings were quietened.
+
 = 1.45.2 =
 **A licensing reliability fix for memory-constrained hosts.**
 
@@ -321,9 +331,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: The backup engine's disk-preflight size estimate could be interrupted mid-scan on a host with a short PHP time limit and restart the whole phase from zero on every retry. It now checkpoints its progress every few seconds so it survives as one step instead of restarting, and logs what it's scanning along the way.
 * Fix: A restore-time INSERT-statement scanner could misjudge a value ending in an escaped backslash as still inside a quoted string, merging or dropping the rows that followed it.
 
-= 1.44.1 =
-**Slice watchdog reliability fix for slow-host backups.**
-
-* Fix: On a slow host whose backup jobs run with a longer resume interval, the slice watchdog could mistake a healthy, still-running backup slice for a stalled one and restart it repeatedly. The watchdog now scales its expectations to each job's own resume interval and checks whether the process is actually still alive before restarting anything.
-
-For the complete version history (including 1.44.0 and earlier), see the plugin's SVN changelog.

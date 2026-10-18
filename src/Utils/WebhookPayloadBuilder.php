@@ -11,6 +11,7 @@
 
 namespace BackupRidge\Utils;
 
+use BackupRidge\Core\FreeBuildLicenseNotifier;
 use BackupRidge\Core\RescueRecordStore;
 
 defined( 'ABSPATH' ) || exit;
@@ -139,6 +140,9 @@ class WebhookPayloadBuilder {
 		if ( 'site_rescued' === ( $job['status'] ?? '' ) ) {
 			return self::encode_site_rescued( $format, $job );
 		}
+		if ( 'free_build_license_orphaned' === ( $job['status'] ?? '' ) ) {
+			return self::encode_free_build_license_orphaned( $format, $job );
+		}
 		$duration = self::job_duration_seconds( $job );
 		$size     = self::job_total_size_bytes( $job );
 		$payload  = [
@@ -241,6 +245,43 @@ class WebhookPayloadBuilder {
 		}
 
 		$content = \sprintf( "**%s**\n%s", \__( 'BackupRidge rescued your site', 'backupridge' ), $body );
+		$content = self::truncate_discord_content( $content );
+		return (string) \wp_json_encode( [ 'content' => $content ] );
+	}
+
+	/**
+	 * downgrade it cannot self-heal from (#995). Kept separate from {@see encode_job()}'s
+	 * normal branch for the same reason as {@see encode_site_rescued()}: size/duration
+	 * are meaningless here.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @param string               $format Already-normalized format.
+	 * @return string JSON string for {@see wp_remote_post()} body.
+	 */
+	private static function encode_free_build_license_orphaned( string $format, array $job ): string {
+		$message = FreeBuildLicenseNotifier::message();
+		$site    = \home_url( '/' );
+
+		if ( self::FORMAT_GENERIC === $format ) {
+			return (string) \wp_json_encode(
+				[
+					'job_id'    => (string) ( $job['id'] ?? '' ),
+					'status'    => 'free_build_license_orphaned',
+					'message'   => $message,
+					'timestamp' => \time(),
+				]
+			);
+		}
+
+		$body = \sprintf( "%s\n%s: %s", $message, \__( 'Site', 'backupridge' ), $site );
+
+		if ( self::FORMAT_SLACK === $format ) {
+			$text = \sprintf( "*%s*\n%s", \__( 'BackupRidge Pro license detected on a Free build', 'backupridge' ), $body );
+			return (string) \wp_json_encode( [ 'text' => $text ] );
+		}
+
+		$content = \sprintf( "**%s**\n%s", \__( 'BackupRidge Pro license detected on a Free build', 'backupridge' ), $body );
 		$content = self::truncate_discord_content( $content );
 		return (string) \wp_json_encode( [ 'content' => $content ] );
 	}

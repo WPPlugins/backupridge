@@ -493,8 +493,10 @@
     var gridHeader = document.getElementById('backupridge-storage-grid-header');
     if (!grid || !window.backupridgeAdmin || !window.backupridgeAdmin.settings) return;
     var providers = window.backupridgeAdmin.settings.storage_providers || {};
+    // them out of storage_providers and lists them here so they render as inert cards.
+    var lockedProviders = window.backupridgeAdmin.settings.storage_providers_locked || {};
     grid.innerHTML = '';
-    if (Object.keys(providers).length === 0) {
+    if (Object.keys(providers).length === 0 && Object.keys(lockedProviders).length === 0) {
       grid.style.display = 'none';
       if (gridHeader) gridHeader.style.display = 'none';
       if (emptyState) emptyState.style.display = 'block';
@@ -546,6 +548,28 @@
         '<button type="button" class="backupridge-btn backupridge-btn--secondary backupridge-btn--sm backupridge-storage-test" data-provider-id="' + idAttr + '">' + t('testConnection', 'Test Connection') + '</button></div>' +
         '<div class="backupridge-storage-card__orphans" data-provider-id="' + idAttr + '" style="display: none;"></div>';
       grid.appendChild(card);
+    });
+    Object.keys(lockedProviders).forEach(function(id) {
+      var lp = lockedProviders[id] || {};
+      var lpName = lp.name ? lp.name : id;
+      var lpType = lp.type ? (typeLabels[lp.type] || lp.type) : '';
+      var lpIdAttr = escapeAttrBr(id);
+      // lp.message is server-produced get_invalid_provider_type_message() text.
+      var lpMessage = lp.message ? String(lp.message) : t('requiresProCardHint', 'This destination requires BackupRidge Pro.');
+      var lockedCard = document.createElement('div');
+      lockedCard.className = 'backupridge-storage-card backupridge-storage-card--locked';
+      lockedCard.setAttribute('data-provider-id', id);
+      lockedCard.innerHTML = '<div class="backupridge-storage-card__header">' +
+        '<div class="backupridge-storage-card__icon">' + getProviderIconFromModal(String(lp.type || '').toLowerCase()) + '</div>' +
+        '<div class="backupridge-storage-card__title-group"><h3 class="backupridge-storage-card__title">' + escapeHtmlBr(lpName) + '</h3>' +
+        '<span class="backupridge-badge backupridge-badge--warning">' + escapeHtmlBr(t('requiresProBadge', 'Requires Pro')) + '</span></div>' +
+        '<div class="backupridge-storage-card__actions">' +
+        '<button type="button" class="backupridge-btn backupridge-btn--icon backupridge-storage-delete" aria-label="' + escapeAttrBr(t('delete', 'Delete')) + '" data-provider-id="' + lpIdAttr + '"><span class="dashicons dashicons-trash" aria-hidden="true"></span></button></div></div>' +
+        '<div class="backupridge-storage-card__body">' +
+        '<div class="backupridge-storage-card__detail"><strong>' + t('typeLabel', 'Type:') + '</strong> <span>' + escapeHtmlBr(lpType) + '</span></div>' +
+        '<div class="backupridge-storage-card__detail">' + escapeHtmlBr(lpMessage) + '</div>' +
+        '<div class="backupridge-storage-card__detail">' + escapeHtmlBr(t('requiresProCardHint', 'This destination was set up with BackupRidge Pro. It is inactive here and backups are not sent to it. You can remove it, or reinstall BackupRidge Pro to use it again.')) + '</div></div>';
+      grid.appendChild(lockedCard);
     });
     bindCardActions();
   }
@@ -624,6 +648,9 @@
         if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('success', res.data && res.data.message ? res.data.message : t('storage_provider_removed', 'Provider removed.'));
         if (window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers) {
           delete window.backupridgeAdmin.settings.storage_providers[id];
+        }
+        if (window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers_locked) {
+          delete window.backupridgeAdmin.settings.storage_providers_locked[id];
         }
         refreshGrid();
       } else {
@@ -718,7 +745,13 @@
         '<td>' + adoptBtn + ' ' + adoptForeignBtn + ' ' + deleteBtn + ' ' + ignoreBtn + '</td>' +
         '</tr>';
     }).join('');
-    panel.innerHTML = '<div class="backupridge-table-container"><table class="backupridge-table backupridge-table--orphans">' +
+    // Bulk reclaim (#1424): only when at least one row is deletable. The click handler asks the
+    // server for a fresh preview and confirms with the real count/size before deleting anything.
+    var hasDeletable = groups.some(function(g) { return ORPHAN_DELETABLE_CLASSES.indexOf(g.classification) !== -1; });
+    var pruneBar = hasDeletable
+      ? '<p><button type="button" class="backupridge-btn backupridge-btn--danger backupridge-btn--sm backupridge-orphan-prune-all" data-provider-id="' + escapeAttrBr(providerId) + '">' + t('orphanPruneAll', 'Delete all leftover backups…') + '</button></p>'
+      : '';
+    panel.innerHTML = pruneBar + '<div class="backupridge-table-container"><table class="backupridge-table backupridge-table--orphans">' +
       '<thead><tr>' +
       '<th>' + t('orphanColGroup', 'Backup') + '</th>' +
       '<th>' + t('orphanColClass', 'Status') + '</th>' +
@@ -739,6 +772,59 @@
     });
     panel.querySelectorAll('.backupridge-orphan-ignore').forEach(function(btn) {
       btn.addEventListener('click', handleDismissOrphanClick);
+    });
+    panel.querySelectorAll('.backupridge-orphan-prune-all').forEach(function(btn) {
+      btn.addEventListener('click', handlePruneAllOrphansClick);
+    });
+  }
+
+  /**
+   * Handle "Delete all leftover backups" (#1424). Two requests: a preview that deletes nothing,
+   * then — after the user confirms the server's real count and size — the delete itself. The
+   * server decides what is deletable (pinned and ignored groups are never included), so this
+   * only relays the numbers. Re-runs the scan afterwards so the table shows what remains.
+   *
+   * @param {Event} e Click event from a .backupridge-orphan-prune-all button.
+   * @returns {void}
+   */
+  function handlePruneAllOrphansClick(e) {
+    var btn = e.currentTarget;
+    var providerId = btn.getAttribute('data-provider-id');
+    if (!providerId) return;
+    btn.disabled = true;
+    var toastError = function(res, fallback) {
+      var msg = (res && res.data && res.data.message) ? res.data.message : fallback;
+      if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('error', msg);
+    };
+    backupridgeAdmin.Core.ajax('backupridge_prune_remote_orphans', { provider_id: providerId }, function(preview) {
+      if (!preview || !preview.success) {
+        btn.disabled = false;
+        toastError(preview, t('orphanPruneFailed', 'Could not delete leftover backups.'));
+        return;
+      }
+      var count = preview.data.group_count || 0;
+      if (count === 0) {
+        btn.disabled = false;
+        if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show('info', t('orphanPruneNothing', 'Nothing here can be safely deleted.'));
+        return;
+      }
+      var prompt = t('orphanPruneConfirm', 'Delete %1$d leftover backup(s), freeing about %2$s? Backups you pinned or chose to ignore are kept. This cannot be undone.')
+        .replace('%1$d', count)
+        .replace('%2$s', formatBytes(preview.data.bytes || 0));
+      if (!window.confirm(prompt)) {
+        btn.disabled = false;
+        return;
+      }
+      backupridgeAdmin.Core.ajax('backupridge_prune_remote_orphans', { provider_id: providerId, confirm: 1 }, function(res) {
+        btn.disabled = false;
+        if (res && res.success) {
+          if (backupridgeAdmin.Toast) backupridgeAdmin.Toast.show(res.data.partial ? 'warning' : 'success', res.data.message || t('orphanDeleted', 'Orphaned files deleted.'));
+          var scanBtn = document.querySelector('.backupridge-storage-scan-orphans[data-provider-id="' + providerId + '"]');
+          if (scanBtn) scanBtn.click();
+        } else {
+          toastError(res, t('orphanPruneFailed', 'Could not delete leftover backups.'));
+        }
+      });
     });
   }
 
@@ -845,7 +931,7 @@
 
   /**
    * Handle a per-group orphan delete click. Always requires an explicit confirm (#459) — there is
-   * no bulk-delete-all action anywhere in this UI.
+   * the separate bulk action (#1424) is confirmed against a server preview.
    *
    * @param {Event} e Click event from a .backupridge-orphan-delete button.
    * @returns {void}
@@ -1303,6 +1389,7 @@
   backupridgeAdmin.Storage.getConfigFromForm = getConfigFromForm;
   backupridgeAdmin.Storage._state = state;
   backupridgeAdmin.Storage.SENTINEL_KEEP = SENTINEL_KEEP;
+  backupridgeAdmin.Storage.refreshGrid = refreshGrid;
   backupridgeAdmin.Storage.handleEditClick = handleEditClick;
   backupridgeAdmin.Storage.handleDeleteClick = handleDeleteClick;
   backupridgeAdmin.Storage.handleTestClick = handleTestClick;

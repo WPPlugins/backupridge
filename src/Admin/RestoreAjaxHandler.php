@@ -8,6 +8,7 @@
 namespace BackupRidge\Admin;
 
 use BackupRidge\Restore\ArchiveAvailability;
+use BackupRidge\Restore\EncryptedArchiveGuard;
 use BackupRidge\Restore\RestoreEngine;
 use BackupRidge\Restore\SearchReplace;
 use BackupRidge\Restore\UploadedArchiveHandler;
@@ -96,6 +97,15 @@ class RestoreAjaxHandler extends AjaxHandler {
 			$job_status = $job['status'] ?? '';
 			if ( 'complete' !== $job_status && 'complete_with_warnings' !== $job_status ) {
 				$this->send_error( \__( 'Backup is not complete. Only completed backups can be restored.', 'backupridge' ), 400 );
+				return;
+			}
+			if ( EncryptedArchiveGuard::should_refuse( $job ) ) {
+				// letting the extractor fail with a generic "Failed to open archive".
+				$this->send_error(
+					EncryptedArchiveGuard::refusal_message(),
+					409,
+					[ 'error_code' => EncryptedArchiveGuard::ERROR_CODE ]
+				);
 				return;
 			}
 			if ( \BackupRidge\Core\TaskManager::is_differential_job( $job ) && ! $acknowledge_incremental ) {
@@ -314,6 +324,10 @@ class RestoreAjaxHandler extends AjaxHandler {
 				'any_source_available' => $result->any_source_available,
 				'is_incremental'       => \BackupRidge\Core\TaskManager::is_differential_job( $job ),
 				'incremental_chain'    => $this->build_incremental_chain_summary( $job ),
+				'encrypted'            => EncryptedArchiveGuard::is_encrypted_job( $job ),
+				'encrypted_blocked'    => EncryptedArchiveGuard::should_refuse( $job ),
+				'encrypted_message'    => EncryptedArchiveGuard::should_refuse( $job ) ? EncryptedArchiveGuard::refusal_message() : '',
+				'key_export_url'       => EncryptedArchiveGuard::should_refuse( $job ) ? \wp_nonce_url( \admin_url( 'admin-ajax.php?action=backupridge_export_encryption_key' ), 'backupridge_nonce', 'security' ) : '',
 			]
 		);
 	}

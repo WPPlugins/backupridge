@@ -695,6 +695,23 @@ function backupridge_get_upgrade_url( string $surface, ?string $plan = null ): s
 }
 
 /**
+ * Whether the running build is a pre-release (`-dev`, `-rc.N`, ...) rather than a public release.
+ *
+ * Fail-closed: anything other than a plain MAJOR.MINOR.PATCH counts as pre-release (plugin#1423).
+ *
+ * @since 1.46.0
+ *
+ * @param string|null $version Version to test; null = the running BACKUPRIDGE_VERSION.
+ * @return bool
+ */
+function backupridge_is_prerelease_build( ?string $version = null ): bool {
+	if ( null === $version ) {
+		$version = \defined( 'BACKUPRIDGE_VERSION' ) ? (string) BACKUPRIDGE_VERSION : '';
+	}
+	return 1 !== \preg_match( '/^\d+(\.\d+)*$/', $version );
+}
+
+/**
  * Get the tier-aware cache-busting version string for plugin assets.
  *
  * sharing the same plugin slug and file paths, so a bare-version ver lets a

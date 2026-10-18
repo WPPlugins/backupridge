@@ -225,16 +225,12 @@ class JobQueueManager {
 	 * @return int Max concurrent (1, 2, or 3).
 	 */
 	public function get_max_concurrent(): int {
-		$defaults = SettingsManager::get_defaults();
-		$settings = \get_option( 'backupridge_settings', [] );
-		$merged   = array_merge( $defaults, $settings );
-		$max      = (int) ( $merged['max_concurrent_backups'] ?? 1 );
-		$max      = min( 3, max( 1, $max ) );
+		// build must enforce the single-slot limit even if a stale Pro-era value is stored
+		// (#1390). Only the Pro build upgrades it, inside the block, when entitled.
+		$max = 1;
 
-		// Defense-in-depth alongside the SettingsManager::validate() gate (#317), for a Pro
-		// build with no valid license: a stored value above 1 (stale option, direct import,
-		// a lapsed license) must never grant concurrency to an unentitled install, even if
-		// it never ships there; class_exists() also makes it a runtime no-op if it did.
+		// Defense-in-depth alongside the SettingsManager::validate() gate (#317): a stored
+		// value above 1 (stale option, direct import, a lapsed license) must never grant
 
 
 		return $max;

@@ -120,6 +120,9 @@ class SupportBundle {
 		$lines[] = '=== BackupRidge Support Bundle ===';
 		$lines[] = 'Generated: ' . \gmdate( 'Y-m-d H:i:s' ) . ' UTC';
 		$lines[] = 'Plugin version: ' . self::get_plugin_version();
+		if ( \backupridge_is_prerelease_build() ) {
+			$lines[] = 'Build channel: PRE-RELEASE (not a public release)';
+		}
 		$lines[] = 'Edition: ' . self::get_edition();
 		$lines[] = '';
 

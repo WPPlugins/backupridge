@@ -40,16 +40,26 @@ class ProDownloadNotice {
 	 */
 	public static function render(): void {
 		$download_url = \admin_url( 'admin.php?page=backupridge-gopro' ) . '#backupridge-pro-download-box';
-		?>
-		<div class="notice notice-info backupridge-pro-download-notice" id="backupridge-pro-download-notice">
-			<p>
-				<?php esc_html_e( 'Bought Pro?', 'backupridge' ); ?>
-				<a href="<?php echo esc_url( $download_url ); ?>"><?php esc_html_e( 'Install the Pro plugin', 'backupridge' ); ?> &rarr;</a>
-			</p>
-			<p class="backupridge-pro-download-notice__actions">
-				<button type="button" class="button-link" data-backupridge-dismiss-pro-download-notice><?php esc_html_e( 'Dismiss', 'backupridge' ); ?></button>
-			</p>
-		</div>
-		<?php
+		NoticeRenderer::render(
+			[
+				'title'    => \__( 'Bought Pro?', 'backupridge' ),
+				'severity' => 'info',
+				'id'       => 'backupridge-pro-download-notice',
+				'class'    => 'backupridge-pro-download-notice',
+				'actions'  => [
+					[
+						'label'   => \__( 'Install the Pro plugin', 'backupridge' ) . ' →',
+						'url'     => $download_url,
+						'primary' => true,
+					],
+					[
+						'label'  => \__( 'Dismiss', 'backupridge' ),
+						'button' => true,
+						'link'   => true,
+						'attrs'  => [ 'data-backupridge-dismiss-pro-download-notice' => true ],
+					],
+				],
+			]
+		);
 	}
 }

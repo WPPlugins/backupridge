@@ -1622,6 +1622,15 @@ class BackupEngine {
 			return;
 		}
 
+		// Warn and re-validate once per version pair per job (#1023): every resumption slice
+		// after a mid-job update lands here, and a job resuming every ~55s for over an hour
+		// logged 72 identical warnings that buried every other line in the log. A different
+		// pair (a second mid-job update) is a new event and warns again.
+		$version_pair = $stamped_version . '>' . $current_version;
+		if ( ( $job['version_mismatch_validated'] ?? '' ) === $version_pair ) {
+			return;
+		}
+
 		$this->status->log(
 			$job_id,
 			'warning',
@@ -1634,6 +1643,7 @@ class BackupEngine {
 		);
 
 		$this->validate_checkpoint_structure( $job_id );
+		$this->task_manager->update_job( $job_id, [ 'version_mismatch_validated' => $version_pair ] );
 	}
 
 	/**

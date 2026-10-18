@@ -7,6 +7,8 @@
 
 namespace BackupRidge\Admin;
 
+use BackupRidge\Storage\StorageManager;
+
 
 defined( 'ABSPATH' ) || exit;
 
@@ -32,6 +34,7 @@ class AdminPage {
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_health_advisory_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_settings_drift_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_parallel_uploads_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_downgraded_features_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_error_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_approve_capped_retention_pass' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_capped_notice' ], 1 );
@@ -51,6 +54,8 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_capped_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_gfs_retention_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_schedules_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_free_build_license_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_features_notice' ] );
 
 		\add_filter(
 			'plugin_action_links_' . \plugin_basename( BACKUPRIDGE_PLUGIN_FILE ),
@@ -178,6 +183,11 @@ class AdminPage {
 			if ( isset( $config['enabled'] ) && ! $config['enabled'] ) {
 				continue;
 			}
+			// downgrade) cannot be reconnected here; "credentials may have expired" would send the
+			// user on an unfixable errand (#1389). Its own Requires-Pro card explains it instead.
+			if ( ! StorageManager::is_provider_type_usable( (string) ( $config['type'] ?? '' ) ) ) {
+				continue;
+			}
 			if ( isset( $config['status'] ) && 'unavailable' === $config['status'] ) {
 				$name     = isset( $config['name'] ) ? (string) $config['name'] : '';
 				$labels[] = '' !== $name ? $name : (string) $provider_id;
@@ -197,18 +207,28 @@ class AdminPage {
 			\add_query_arg( 'backupridge_dismiss_storage_unavail', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
 			'backupridge_dismiss_storage_unavail'
 		);
-		?>
-		<div class="notice notice-warning backupridge-storage-unavail-notice">
-			<p>
-				<strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong>
-				<?php echo \esc_html( $message ); ?>
-				<a href="<?php echo \esc_url( $storage_url ); ?>"><?php \esc_html_e( 'Remote Storage', 'backupridge' ); ?></a>
-			</p>
-			<p>
-				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary"><?php \esc_html_e( 'Dismiss for 24 hours', 'backupridge' ); ?></a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'        => \sprintf(
+					/* translators: %s: comma-separated storage destination names */
+					\__( 'BackupRidge: remote storage may need attention (%s)', 'backupridge' ),
+					\implode( ', ', $labels )
+				),
+				'severity'     => 'warning',
+				'class'        => 'backupridge-storage-unavail-notice',
+				'details'      => $message,
+				'actions'      => [
+					[
+						'label' => \__( 'Remote Storage', 'backupridge' ),
+						'url'   => $storage_url,
+					],
+					[
+						'label' => \__( 'Dismiss for 24 hours', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -337,25 +357,31 @@ class AdminPage {
 			\add_query_arg( 'backupridge_dismiss_health_advisory', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
 			'backupridge_dismiss_health_advisory'
 		);
-		?>
-		<div class="notice notice-warning backupridge-health-advisory-notice">
-			<p>
-				<?php echo \esc_html( $notice['message'] ); ?>
-				<a href="<?php echo \esc_url( $settings_url ); ?>"><?php \esc_html_e( 'Review performance settings', 'backupridge' ); ?></a>
-			</p>
-			<?php if ( '' !== $measured ) : ?>
-			<p class="backupridge-health-advisory-notice__measured"><?php echo \esc_html( $measured ); ?></p>
-			<?php endif; ?>
-			<p>
-				<button type="button" class="button button-primary backupridge-apply-recommended-settings-notice-btn">
-					<?php \esc_html_e( 'Apply recommended settings', 'backupridge' ); ?>
-				</button>
-				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary backupridge-health-advisory-notice__dismiss">
-					<?php \esc_html_e( 'Dismiss', 'backupridge' ); ?>
-				</a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'        => \__( 'BackupRidge: this host kills long backup slices -- smaller archive parts recommended', 'backupridge' ),
+				'severity'     => 'warning',
+				'class'        => 'backupridge-health-advisory-notice',
+				'details'      => [ $notice['message'], $measured ],
+				'actions'      => [
+					[
+						'label'   => \__( 'Apply recommended settings', 'backupridge' ),
+						'button'  => true,
+						'primary' => true,
+						'class'   => 'backupridge-apply-recommended-settings-notice-btn',
+					],
+					[
+						'label' => \__( 'Review performance settings', 'backupridge' ),
+						'url'   => $settings_url,
+					],
+					[
+						'label' => \__( 'Dismiss', 'backupridge' ),
+						'url'   => $dismiss_url,
+						'class' => 'backupridge-health-advisory-notice__dismiss',
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -442,19 +468,31 @@ class AdminPage {
 			(int) \round( $kill_window ),
 			$archive_mb
 		);
-		?>
-		<div class="notice notice-warning backupridge-settings-drift-notice">
-			<p><?php echo \esc_html( $message ); ?></p>
-			<p>
-				<button type="button" class="button button-primary backupridge-apply-recommended-settings-notice-btn">
-					<?php \esc_html_e( 'Apply recommended settings', 'backupridge' ); ?>
-				</button>
-				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
-					<?php \esc_html_e( 'Dismiss for 24 hours', 'backupridge' ); ?>
-				</a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'    => \sprintf(
+					/* translators: 1: currently configured archive part size in MB, 2: measured kill window in seconds. */
+					\__( 'BackupRidge: %1$d MB archive parts are too large for this host (~%2$ds kill window)', 'backupridge' ),
+					$archive_mb,
+					(int) \round( $kill_window )
+				),
+				'severity' => 'warning',
+				'class'    => 'backupridge-settings-drift-notice',
+				'details'  => $message,
+				'actions'  => [
+					[
+						'label'   => \__( 'Apply recommended settings', 'backupridge' ),
+						'button'  => true,
+						'primary' => true,
+						'class'   => 'backupridge-apply-recommended-settings-notice-btn',
+					],
+					[
+						'label' => \__( 'Dismiss for 24 hours', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -534,16 +572,28 @@ class AdminPage {
 			\add_query_arg( 'backupridge_dismiss_retention_error', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
 			'backupridge_dismiss_retention_error'
 		);
-		?>
-		<div class="notice notice-warning is-dismissible backupridge-retention-error-notice">
-			<p><?php echo \esc_html( $message ); ?></p>
-			<p>
-				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
-					<?php \esc_html_e( 'Dismiss', 'backupridge' ); ?>
-				</a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'       => '' !== $error['provider']
+					? \sprintf(
+						/* translators: %s: storage destination name. */
+						\__( 'BackupRidge: retention cleanup failed on %s', 'backupridge' ),
+						$error['provider']
+					)
+					: \__( 'BackupRidge: retention cleanup failed', 'backupridge' ),
+				'severity'    => 'warning',
+				'dismissible' => true,
+				'class'       => 'backupridge-retention-error-notice',
+				'details'     => $message,
+				'recorded_at' => $error['time'],
+				'actions'     => [
+					[
+						'label' => \__( 'Dismiss', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -626,19 +676,37 @@ class AdminPage {
 			\add_query_arg( 'backupridge_dismiss_retention_capped', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
 			'backupridge_dismiss_retention_capped'
 		);
-		?>
-		<div class="notice notice-info is-dismissible backupridge-retention-capped-notice">
-			<p><?php echo \esc_html( $message ); ?></p>
-			<p>
-				<a href="<?php echo \esc_url( $approve_url ); ?>" class="button button-primary">
-					<?php \esc_html_e( 'Prune deferred backups now', 'backupridge' ); ?>
-				</a>
-				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
-					<?php \esc_html_e( 'Dismiss', 'backupridge' ); ?>
-				</a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'       => \sprintf(
+					/* translators: 1: number of backups deferred, 2: storage destination name. */
+					\_n(
+						'BackupRidge: retention deferred %1$d backup on %2$s',
+						'BackupRidge: retention deferred %1$d backups on %2$s',
+						$deferred_count,
+						'backupridge'
+					),
+					$deferred_count,
+					$capped['provider']
+				),
+				'severity'    => 'info',
+				'dismissible' => true,
+				'class'       => 'backupridge-retention-capped-notice',
+				'details'     => $message,
+				'recorded_at' => $capped['time'],
+				'actions'     => [
+					[
+						'label'   => \__( 'Prune deferred backups now', 'backupridge' ),
+						'url'     => $approve_url,
+						'primary' => true,
+					],
+					[
+						'label' => \__( 'Dismiss', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -752,15 +820,20 @@ class AdminPage {
 			return;
 		}
 		$settings_url = \admin_url( 'admin.php?page=backupridge-settings#backupridge-retention' );
-		?>
-		<div class="notice notice-warning backupridge-downgraded-gfs-retention-notice">
-			<p>
-				<strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong>
-				<?php \esc_html_e( 'Your Generational (GFS) retention policy requires an active Pro license and is currently inactive. To avoid deleting backups you meant to keep, old backups are NOT being automatically pruned until you choose a keep-count.', 'backupridge' ); ?>
-				<a href="<?php echo \esc_url( $settings_url ); ?>"><?php \esc_html_e( 'Review retention settings', 'backupridge' ); ?></a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'    => \__( 'BackupRidge: GFS retention is inactive -- old backups are not being pruned', 'backupridge' ),
+				'severity' => 'warning',
+				'class'    => 'backupridge-downgraded-gfs-retention-notice',
+				'details'  => \__( 'Your Generational (GFS) retention policy requires an active Pro license and is currently inactive. To avoid deleting backups you meant to keep, old backups are NOT being automatically pruned until you choose a keep-count.', 'backupridge' ),
+				'actions'  => [
+					[
+						'label' => \__( 'Review retention settings', 'backupridge' ),
+						'url'   => $settings_url,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -799,28 +872,236 @@ class AdminPage {
 			return;
 		}
 		$settings_url = \admin_url( 'admin.php?page=backupridge-settings#backupridge-schedule' );
-		?>
-		<div class="notice notice-warning backupridge-downgraded-schedules-notice">
-			<p>
-				<strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong>
-				<?php
-				echo \esc_html(
-					\sprintf(
-						/* translators: %d: number of inactive advanced schedules. */
-						\_n(
-							'%d advanced schedule requires an active Pro license and is not running. Only the Basic Schedule below is currently active.',
-							'%d advanced schedules require an active Pro license and are not running. Only the Basic Schedule below is currently active.',
-							$enabled_count,
-							'backupridge'
-						),
-						$enabled_count
-					)
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'    => \sprintf(
+					/* translators: %d: number of inactive advanced schedules. */
+					\_n(
+						'BackupRidge: %d advanced schedule is not running',
+						'BackupRidge: %d advanced schedules are not running',
+						$enabled_count,
+						'backupridge'
+					),
+					$enabled_count
+				),
+				'severity' => 'warning',
+				'class'    => 'backupridge-downgraded-schedules-notice',
+				'details'  => \sprintf(
+					/* translators: %d: number of inactive advanced schedules. */
+					\_n(
+						'%d advanced schedule requires an active Pro license and is not running. Only the Basic Schedule below is currently active.',
+						'%d advanced schedules require an active Pro license and are not running. Only the Basic Schedule below is currently active.',
+						$enabled_count,
+						'backupridge'
+					),
+					$enabled_count
+				),
+				'actions'  => [
+					[
+						'label' => \__( 'Review the Basic Schedule', 'backupridge' ),
+						'url'   => $settings_url,
+					],
+				],
+			]
+		);
+	}
+
+	/**
+	 * self-heal back to Pro (#995), so if it finds a cached "valid" license left over
+	 * from before a downgrade -- whichever path caused it (#1415's original bug, a
+	 * manual ZIP replace, or anything else) -- the site owner needs to be told
+	 * directly, not left assuming Pro features are still active.
+	 * one-time email/webhook counterpart. Deliberately has no dismiss action: it must
+	 * keep showing until Pro is reinstalled/relicensed or the leftover license option
+	 * is cleared.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @return void
+	 */
+	public function maybe_show_free_build_license_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		if ( ! \BackupRidge\Core\FreeBuildLicenseNotifier::is_applicable() ) {
+			return;
+		}
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'    => \__( 'BackupRidge: Free build running with a leftover Pro license', 'backupridge' ),
+				'severity' => 'warning',
+				'class'    => 'backupridge-free-build-license-notice',
+				'details'  => \BackupRidge\Core\FreeBuildLicenseNotifier::message(),
+			]
+		);
+	}
+
+	/**
+	 * User meta holding the fingerprint of the downgraded-features notice the user dismissed.
+	 *
+	 * @since 1.45.3
+	 */
+	public const DOWNGRADED_FEATURES_DISMISSED_META = 'backupridge_downgraded_features_notice_dismissed';
+
+	/**
+	 * Silent-feature-loss items still configured on a build that can no longer honour them
+	 * (plugin#1387, epic #1380 findings #10/#11/#13). Covers only the notice-only findings;
+	 * GFS retention and advanced schedules have their own persistent notices above.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @return array<string, string> Item key => plain-language description.
+	 */
+	public static function get_downgraded_feature_items(): array {
+		$items    = [];
+		$settings = \get_option( 'backupridge_settings', [] );
+		$settings = \is_array( $settings ) ? $settings : [];
+
+		if ( ! self::feature_gate_enabled( 'reporting' ) && ! empty( $settings['webhooks'] ) && \is_array( $settings['webhooks'] ) ) {
+			$enabled = 0;
+			foreach ( $settings['webhooks'] as $entry ) {
+				if ( \is_array( $entry ) && ! empty( $entry['enabled'] ) ) {
+					++$enabled;
+				}
+			}
+			if ( $enabled > 0 ) {
+				$items['webhooks'] = \sprintf(
+					/* translators: %d: number of inactive webhook endpoints. */
+					\_n(
+						'%d webhook endpoint is no longer being called. Only the single webhook URL in Settings still fires, so any monitoring that relied on the other endpoint has gone quiet.',
+						'%d webhook endpoints are no longer being called. Only the single webhook URL in Settings still fires, so any monitoring that relied on the other endpoints has gone quiet.',
+						$enabled,
+						'backupridge'
+					),
+					$enabled
 				);
-				?>
-				<a href="<?php echo \esc_url( $settings_url ); ?>"><?php \esc_html_e( 'Review the Basic Schedule', 'backupridge' ); ?></a>
-			</p>
-		</div>
-		<?php
+			}
+		}
+
+		if ( ! self::feature_gate_enabled( 'incremental' ) && ! empty( $settings['incremental_enabled'] ) ) {
+			$items['incremental'] = \__( 'Incremental backups are off, so every backup is now a full backup and uses more disk space and bandwidth. Your existing incremental backups can still be restored.', 'backupridge' );
+		}
+
+		if ( ! self::feature_gate_enabled( 'migration_push' ) && self::has_running_push_migration() ) {
+			$items['migration'] = \__( 'A push migration started under Pro is still shown as running, but it can no longer make progress on this build. You can cancel it from the Migration page to clean up.', 'backupridge' );
+		}
+
+		return $items;
+	}
+
+	/**
+	 * Whether a push-migration status record is still marked running.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @return bool
+	 */
+	private static function has_running_push_migration(): bool {
+		global $wpdb;
+		$rows = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Cheap admin-notice probe, per-request.
+			$wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT 20",
+				$wpdb->esc_like( 'backupridge_migration_status_migpush-' ) . '%'
+			)
+		);
+		foreach ( (array) $rows as $raw ) {
+			$status = \maybe_unserialize( $raw );
+			if ( \is_array( $status ) && 'running' === ( $status['status'] ?? '' ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Fingerprint of an affected-feature set, used for dismiss-per-fingerprint.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @param string[] $keys Item keys.
+	 * @return string
+	 */
+	public static function downgraded_features_fingerprint( array $keys ): string {
+		\sort( $keys );
+		return \md5( \implode( '|', $keys ) );
+	}
+
+	/**
+	 * Dismissible-per-fingerprint notice naming the Pro-era settings that are still saved
+	 * but no longer honoured (plugin#1387, epic #1380). Re-appears if the affected set changes.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @return void
+	 */
+	public function maybe_show_downgraded_features_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+		$items = self::get_downgraded_feature_items();
+		if ( empty( $items ) ) {
+			return;
+		}
+		$fingerprint = self::downgraded_features_fingerprint( \array_keys( $items ) );
+		if ( \get_user_meta( \get_current_user_id(), self::DOWNGRADED_FEATURES_DISMISSED_META, true ) === $fingerprint ) {
+			return;
+		}
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_downgraded_features_notice', $fingerprint, \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_dismiss_downgraded_features_notice'
+		);
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'        => \__( 'BackupRidge: some Pro settings are saved but inactive on this build.', 'backupridge' ),
+				'severity'     => 'warning',
+				'class'        => 'backupridge-downgraded-features-notice',
+				'details_list' => \array_values( $items ),
+				'actions'      => [
+					[
+						'label'   => \__( 'Reinstall Pro', 'backupridge' ),
+						'url'     => \admin_url( 'admin.php?page=backupridge-gopro' ) . '#backupridge-pro-download-box',
+						'primary' => true,
+					],
+					[
+						'label' => \__( 'Dismiss', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
+	}
+
+	/**
+	 * Persist dismissal of the downgraded-features notice for the current fingerprint.
+	 *
+	 * @since 1.45.3
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_downgraded_features_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_downgraded_features_notice'] ) ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_downgraded_features_notice' ) ) {
+			return;
+		}
+		$fingerprint = \sanitize_text_field( \wp_unslash( $_GET['backupridge_dismiss_downgraded_features_notice'] ) );
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		\update_user_meta( \get_current_user_id(), self::DOWNGRADED_FEATURES_DISMISSED_META, $fingerprint );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
+		exit;
 	}
 
 	/**
@@ -848,6 +1129,11 @@ class AdminPage {
 		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge-settings' ) ) {
 			return;
 		}
+		// Schedules only run under advanced scheduling; on a downgraded build they are
+		// inert, so recommending parallel uploads for them is noise (plugin#1387, #14).
+		if ( ! self::feature_gate_enabled( 'advanced_scheduling' ) ) {
+			return;
+		}
 		$dismissed_at = (int) \get_user_meta( \get_current_user_id(), 'backupridge_parallel_uploads_notice_dismissed_at', true );
 		if ( $dismissed_at > 0 && ( \time() - $dismissed_at ) < \WEEK_IN_SECONDS ) {
 			return;
@@ -870,19 +1156,25 @@ class AdminPage {
 			\add_query_arg( 'backupridge_dismiss_parallel_uploads_notice', '1', \admin_url( 'admin.php?page=backupridge-settings' ) ),
 			'backupridge_dismiss_parallel_uploads_notice'
 		);
-		?>
-		<div class="notice notice-info backupridge-parallel-uploads-notice">
-			<p><?php \esc_html_e( "One of your schedules backs up to more than one storage destination, and this host's self-requests (loopback) are working. Enabling parallel destination uploads can shorten backup time by uploading to multiple destinations at once.", 'backupridge' ); ?></p>
-			<p>
-				<a href="<?php echo \esc_url( \admin_url( 'admin.php?page=backupridge-settings#backupridge-parallel-uploads' ) ); ?>" class="button button-primary">
-					<?php \esc_html_e( 'Review the setting', 'backupridge' ); ?>
-				</a>
-				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
-					<?php \esc_html_e( 'Dismiss for a week', 'backupridge' ); ?>
-				</a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'    => \__( 'BackupRidge: parallel destination uploads could shorten your backups', 'backupridge' ),
+				'severity' => 'info',
+				'class'    => 'backupridge-parallel-uploads-notice',
+				'details'  => \__( "One of your schedules backs up to more than one storage destination, and this host's self-requests (loopback) are working. Enabling parallel destination uploads can shorten backup time by uploading to multiple destinations at once.", 'backupridge' ),
+				'actions'  => [
+					[
+						'label'   => \__( 'Review the setting', 'backupridge' ),
+						'url'     => \admin_url( 'admin.php?page=backupridge-settings#backupridge-parallel-uploads' ),
+						'primary' => true,
+					],
+					[
+						'label' => \__( 'Dismiss for a week', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -976,30 +1268,41 @@ class AdminPage {
 			\add_query_arg( 'backupridge_disable_performance_suggestions', '1', \admin_url( 'admin.php?page=backupridge-settings' ) ),
 			'backupridge_disable_performance_suggestions'
 		);
-		?>
-		<div class="notice notice-info backupridge-performance-suggestions-notice">
-			<p><strong><?php \esc_html_e( 'Performance suggestion', 'backupridge' ); ?></strong></p>
-			<p>
-				<?php \esc_html_e( 'Nothing is wrong -- your backups are working. Recent backups show this server is slower than your current settings assume, so these changes are worth considering. Each one says where its value came from:', 'backupridge' ); ?>
-			</p>
-			<ul class="backupridge-performance-suggestions-notice__list">
-				<?php foreach ( $lines as $line ) : ?>
-				<li><?php echo \esc_html( $line ); ?></li>
-				<?php endforeach; ?>
-			</ul>
-			<p>
-				<button type="button" class="button button-primary backupridge-apply-recommended-settings-notice-btn">
-					<?php \esc_html_e( 'Apply all', 'backupridge' ); ?>
-				</button>
-				<a href="<?php echo \esc_url( $dismiss_url ); ?>" class="button button-secondary">
-					<?php \esc_html_e( 'Dismiss for 30 days', 'backupridge' ); ?>
-				</a>
-				<a href="<?php echo \esc_url( $disable_url ); ?>" class="button button-link">
-					<?php \esc_html_e( "Don't suggest this again", 'backupridge' ); ?>
-				</a>
-			</p>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'        => \sprintf(
+					/* translators: %d: number of suggested settings changes. */
+					\_n(
+						'Performance suggestion: %d setting worth changing',
+						'Performance suggestion: %d settings worth changing',
+						\count( $lines ),
+						'backupridge'
+					),
+					\count( $lines )
+				),
+				'severity'     => 'info',
+				'class'        => 'backupridge-performance-suggestions-notice',
+				'details'      => \__( 'Nothing is wrong -- your backups are working. Recent backups show this server is slower than your current settings assume, so these changes are worth considering. Each one says where its value came from:', 'backupridge' ),
+				'details_list' => $lines,
+				'actions'      => [
+					[
+						'label'   => \__( 'Apply all', 'backupridge' ),
+						'button'  => true,
+						'primary' => true,
+						'class'   => 'backupridge-apply-recommended-settings-notice-btn',
+					],
+					[
+						'label' => \__( 'Dismiss for 30 days', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+					[
+						'label' => \__( "Don't suggest this again", 'backupridge' ),
+						'url'   => $disable_url,
+						'link'  => true,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -1094,14 +1397,21 @@ class AdminPage {
 			'<a href="' . \esc_url( $dashboard_url ) . '">',
 			'</a>'
 		);
-		?>
-		<div class="notice notice-warning is-dismissible backupridge-update-warning-notice">
-			<div class="backupridge-update-warning-notice__inner">
-				<?php \backupridge_render_logo_icon( 24 ); ?>
-				<p><strong><?php \esc_html_e( 'BackupRidge:', 'backupridge' ); ?></strong> <?php echo \wp_kses( $message, [ 'a' => [ 'href' => [] ] ] ); ?></p>
-			</div>
-		</div>
-		<?php
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'        => \__( 'BackupRidge: no backup completed in the last 24 hours', 'backupridge' ),
+				'severity'     => 'warning',
+				'dismissible'  => true,
+				'class'        => 'backupridge-update-warning-notice',
+				'details_html' => \wp_kses( $message, [ 'a' => [ 'href' => [] ] ] ),
+				'actions'      => [
+					[
+						'label' => \__( 'Create a backup', 'backupridge' ),
+						'url'   => $dashboard_url,
+					],
+				],
+			]
+		);
 	}
 
 	/**
@@ -1893,6 +2203,20 @@ class AdminPage {
 		$destinations = isset( $option['destinations'] ) && \is_array( $option['destinations'] )
 			? \array_values( \array_map( 'strval', $option['destinations'] ) )
 			: $default_destinations;
+		// Drop destinations that are not usable in this build (e.g. a Pro-typed provider after a
+		$settings_saved = \get_option( 'backupridge_settings', [] );
+		$providers      = \is_array( $settings_saved ) && isset( $settings_saved['storage_providers'] ) && \is_array( $settings_saved['storage_providers'] )
+			? $settings_saved['storage_providers']
+			: [];
+		$usable_ids     = \array_keys( StorageManager::partition_providers_by_type( $providers )['usable'] );
+		$destinations   = \array_values(
+			\array_filter(
+				$destinations,
+				static function ( string $dest_id ) use ( $usable_ids ): bool {
+					return 'local' === $dest_id || \in_array( $dest_id, $usable_ids, true );
+				}
+			)
+		);
 		if ( empty( $destinations ) ) {
 			$destinations = $default_destinations;
 		}
@@ -2314,6 +2638,11 @@ class AdminPage {
 			'pin'              => \__( 'Pin (keep forever)', 'backupridge' ),
 			'unpin'            => \__( 'Unpin', 'backupridge' ),
 			'pinned_badge'     => \__( 'Pinned', 'backupridge' ),
+			'encrypted_badge'  => \__( 'Encrypted', 'backupridge' ),
+			'encrypted_badge_title'         => \__( 'Backup archives are encrypted.', 'backupridge' ),
+			'encrypted_badge_blocked_title' => \__( 'Encrypted backup. Restoring it requires BackupRidge Pro.', 'backupridge' ),
+			'encrypted_restore_requires_pro' => \__( 'This backup is encrypted. Restoring it requires BackupRidge Pro.', 'backupridge' ),
+			'encrypted_download_key'        => \__( 'Download encryption key', 'backupridge' ),
 			'pin_failed_toast' => \__( 'Could not update pin state.', 'backupridge' ),
 			'delete_pinned_confirm' => \__( 'This backup is pinned (kept forever). Delete it anyway?', 'backupridge' ),
 			'download'         => \__( 'Download', 'backupridge' ),
@@ -2387,6 +2716,9 @@ class AdminPage {
 			// looking for ("find my backups"), not for the maintenance concept it started as —
 			// this is the entry point of the disaster-recovery flow (#716).
 			'scanForOrphans'          => \__( 'Find backups in this storage', 'backupridge' ),
+			'requiresProBadge'        => \__( 'Requires Pro', 'backupridge' ),
+			'requiresProCardHint'     => \__( 'This destination was set up with BackupRidge Pro. It is inactive here and backups are not sent to it. You can remove it, or reinstall BackupRidge Pro to use it again.', 'backupridge' ),
+			'backupWarningsPrefix'    => \__( 'Backup started, with a warning:', 'backupridge' ),
 			'scanningOrphans'         => \__( 'Searching…', 'backupridge' ),
 			'orphanScanFailed'        => \__( 'Scan failed.', 'backupridge' ),
 			'noOrphansFound'          => \__( 'No backups found here that are missing from your history.', 'backupridge' ),
@@ -2423,6 +2755,13 @@ class AdminPage {
 			'orphanDeleteConfirm'     => \__( 'Delete this orphaned file group? This cannot be undone.', 'backupridge' ),
 			'orphanDeleted'           => \__( 'Orphaned files deleted.', 'backupridge' ),
 			'orphanDeleteFailed'      => \__( 'Delete failed.', 'backupridge' ),
+
+			// Bulk reclaim of leftover remote backups (#1424).
+			'orphanPruneAll'          => \__( 'Delete all leftover backups…', 'backupridge' ),
+			/* translators: 1: number of leftover backups, 2: space they occupy */
+			'orphanPruneConfirm'      => \__( 'Delete %1$d leftover backup(s), freeing about %2$s? Backups you pinned or chose to ignore are kept. This cannot be undone.', 'backupridge' ),
+			'orphanPruneNothing'      => \__( 'Nothing here can be safely deleted.', 'backupridge' ),
+			'orphanPruneFailed'       => \__( 'Could not delete leftover backups.', 'backupridge' ),
 
 			// Ignore/dismiss action for detected orphans (#460).
 			'ignoreOrphanGroup'       => \__( 'Ignore', 'backupridge' ),
@@ -2966,6 +3305,28 @@ class AdminPage {
 	 */
 	private function get_js_settings(): array {
 		$settings_manager = new SettingsManager();
-		return $settings_manager->get_all();
+		$settings         = $settings_manager->get_all();
+
+		// UI boundary guard (#1389, epic #1380): a Pro-typed destination left behind by a Pro to
+		// exposed separately (name/type/message only, no credentials) for "Requires Pro" cards.
+		$providers = isset( $settings['storage_providers'] ) && \is_array( $settings['storage_providers'] )
+			? $settings['storage_providers']
+			: [];
+		$parts     = StorageManager::partition_providers_by_type( $providers );
+
+		$settings['storage_providers']        = $parts['usable'];
+		$settings['storage_providers_locked'] = $parts['locked'];
+		if ( ! empty( $parts['locked'] ) && isset( $settings['schedule_storage'] ) && \is_array( $settings['schedule_storage'] ) ) {
+			$settings['schedule_storage'] = \array_values(
+				\array_filter(
+					$settings['schedule_storage'],
+					static function ( $store_id ) use ( $parts ): bool {
+						return ! \is_string( $store_id ) || ! isset( $parts['locked'][ $store_id ] );
+					}
+				)
+			);
+		}
+
+		return $settings;
 	}
 }

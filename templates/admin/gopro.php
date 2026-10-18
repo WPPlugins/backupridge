@@ -77,6 +77,11 @@ defined( 'ABSPATH' ) || exit;
 			</p>
 		</div>
 
+		<?php
+		// UI (plugin#1387, #15); prefill it so it can be copied or used to re-download Pro.
+		$backupridge_saved_license_key = get_option( 'backupridge_license_key', '' );
+		$backupridge_saved_license_key = is_string( $backupridge_saved_license_key ) ? trim( $backupridge_saved_license_key ) : '';
+		?>
 		<div class="backupridge-card" id="backupridge-pro-download-box">
 			<h2 class="backupridge-card__title"><?php esc_html_e( 'Already bought Pro?', 'backupridge' ); ?></h2>
 			<p class="backupridge-card__description">
@@ -88,7 +93,7 @@ defined( 'ABSPATH' ) || exit;
 					<label for="backupridge-gopro-download-key" class="backupridge-form-group__label">
 						<?php esc_html_e( 'License key', 'backupridge' ); ?>
 					</label>
-					<input type="text" id="backupridge-gopro-download-key" name="key" class="backupridge-input backupridge-input--wide" placeholder="<?php esc_attr_e( 'Enter your license key', 'backupridge' ); ?>" autocomplete="off" required>
+					<input type="text" id="backupridge-gopro-download-key" name="key" class="backupridge-input backupridge-input--wide" placeholder="<?php esc_attr_e( 'Enter your license key', 'backupridge' ); ?>" value="<?php echo esc_attr( $backupridge_saved_license_key ); ?>" autocomplete="off" required>
 				</div>
 				<p class="backupridge-form-group">
 					<button type="submit" class="backupridge-btn backupridge-btn--primary"><?php esc_html_e( 'Download Pro plugin', 'backupridge' ); ?></button>

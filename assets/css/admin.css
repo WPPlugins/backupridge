@@ -491,6 +491,26 @@ a.backupridge-btn--secondary:focus-visible {
   margin-top: var(--backupridge-space-sm);
 }
 
+.backupridge-badge--encrypted {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  padding: 1px var(--backupridge-space-sm);
+  vertical-align: baseline;
+  background: var(--backupridge-info-light, #e8f0fe);
+  color: var(--backupridge-info, #1d4ed8);
+}
+
+.backupridge-badge--encrypted .dashicons {
+  font-size: 13px;
+  width: 13px;
+  height: 13px;
+}
+
 .backupridge-badge--pinned .dashicons {
   font-size: 14px;
   width: 14px;
@@ -2466,6 +2486,14 @@ body[class*="wbp"] #wpfooter {
   color: var(--backupridge-text-tertiary);
 }
 
+.backupridge-prerelease-badge {
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  color: var(--backupridge-text-tertiary);
+  font-size: var(--backupridge-font-small);
+  padding: 0 6px;
+}
+
 .backupridge-attribution {
   color: var(--backupridge-text-tertiary);
   font-size: var(--backupridge-font-small);
@@ -2552,6 +2580,52 @@ body[class*="wbp"] #wpfooter {
 
 .backupridge-update-warning-notice__inner p {
   margin: 10px 0;
+}
+
+/* ── Shared admin notice (plugin#1289) ── */
+.backupridge-admin-notice__head {
+  display: flex;
+  align-items: center;
+  gap: var(--backupridge-space-sm, 8px);
+}
+
+.backupridge-admin-notice__icon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.backupridge-admin-notice__actions {
+  margin-top: 0;
+}
+
+.backupridge-admin-notice__actions .button,
+.backupridge-admin-notice__actions .button-link {
+  margin-inline-end: var(--backupridge-space-sm, 8px);
+}
+
+.backupridge-admin-notice__details {
+  margin: 0 0 10px;
+}
+
+.backupridge-admin-notice__details > summary {
+  cursor: pointer;
+  color: #50575e;
+}
+
+.backupridge-admin-notice__details > p,
+.backupridge-admin-notice__details > ul {
+  margin: 6px 0 0;
+}
+
+.backupridge-admin-notice__list {
+  list-style: disc;
+  padding-inline-start: 20px;
+}
+
+.backupridge-admin-notice__recorded {
+  margin-top: 0;
+  color: #646970;
+  font-size: 12px;
 }
 
 /* ── About Block ── */
@@ -5699,6 +5773,12 @@ a:focus-visible {
 
 /* ── Card Hover Transition ── */
 .backupridge-card,
+/* Pro-typed destination left behind by a Pro to Free downgrade (#1389). */
+.backupridge-storage-card--locked {
+  opacity: 0.85;
+  border-style: dashed;
+}
+
 .backupridge-storage-card {
   transition: box-shadow 0.2s ease, transform 0.2s ease;
 }

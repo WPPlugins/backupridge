@@ -37,6 +37,7 @@ class StorageAjaxHandler extends AjaxHandler {
 		\add_action( 'wp_ajax_backupridge_abort_incomplete_multiparts', [ $this, 'handle_abort_incomplete_multiparts' ] );
 		\add_action( 'wp_ajax_backupridge_scan_remote_orphans', [ $this, 'handle_scan_remote_orphans' ] );
 		\add_action( 'wp_ajax_backupridge_delete_remote_orphan_group', [ $this, 'handle_delete_remote_orphan_group' ] );
+		\add_action( 'wp_ajax_backupridge_prune_remote_orphans', [ $this, 'handle_prune_remote_orphans' ] );
 		\add_action( 'wp_ajax_backupridge_dismiss_orphan_group', [ $this, 'handle_dismiss_orphan_group' ] );
 		\add_action( 'wp_ajax_backupridge_adopt_remote_backup', [ $this, 'handle_adopt_remote_backup' ] );
 		\add_action( 'wp_ajax_backupridge_adopt_foreign_backup', [ $this, 'handle_adopt_foreign_backup' ] );
@@ -100,6 +101,10 @@ class StorageAjaxHandler extends AjaxHandler {
 
 			if ( ! $provider_config ) {
 				$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+				return;
+			}
+
+			if ( $this->reject_unusable_provider_type( $provider_config ) ) {
 				return;
 			}
 
@@ -300,6 +305,24 @@ class StorageAjaxHandler extends AjaxHandler {
 				'message'     => \__( 'Storage provider saved', 'backupridge' ),
 			]
 		);
+	}
+
+	/**
+	 * Refuse an action on a stored destination whose type has no provider class in this build.
+	 *
+	 * raw "Unknown storage provider type: gdrive" from instantiate_provider() (#997 sibling
+	 * paths, #1389). Routes the message through get_invalid_provider_type_message().
+	 *
+	 * @param array<string, mixed> $provider_config Stored destination config.
+	 * @return bool True when the request was refused (caller must return).
+	 */
+	private function reject_unusable_provider_type( array $provider_config ): bool {
+		$type = (string) ( $provider_config['type'] ?? '' );
+		if ( StorageManager::is_provider_type_usable( $type ) ) {
+			return false;
+		}
+		$this->send_error( StorageManager::get_invalid_provider_type_message( $type ), 400 );
+		return true;
 	}
 
 	/**
@@ -529,6 +552,10 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		if ( $this->reject_unusable_provider_type( $provider_config ) ) {
+			return;
+		}
+
 		$manager = $this->create_storage_manager();
 
 		try {
@@ -612,6 +639,10 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		if ( $this->reject_unusable_provider_type( $provider_config ) ) {
+			return;
+		}
+
 		$manager = $this->create_storage_manager();
 
 		try {
@@ -632,6 +663,81 @@ class StorageAjaxHandler extends AjaxHandler {
 		}
 
 		$this->send_success( [ 'message' => \__( 'Orphaned files deleted.', 'backupridge' ) ] );
+	}
+
+	/**
+	 * Handle prune_remote_orphans AJAX request (#1424).
+	 *
+	 * Bulk reclamation of the orphan groups {@see StorageManager::plan_orphan_prune()} deems safe:
+	 * confidently this site's own leftovers, not pinned, not ignored. Two-step: without `confirm`
+	 * it deletes nothing and returns the preview (count, bytes, pinned groups held back); with
+	 * server-side from a fresh listing, so a stale preview can never widen what gets deleted.
+	 *
+	 * @since 1.46.0
+	 *
+	 * @return void
+	 */
+	public function handle_prune_remote_orphans(): void {
+		\backupridge_verify_ajax_request();
+
+		$provider_id = \sanitize_text_field( \wp_unslash( $_POST['provider_id'] ?? '' ) );
+		if ( '' === $provider_id ) {
+			$this->send_error( \__( 'Missing provider_id.', 'backupridge' ), 400 );
+			return;
+		}
+
+		$settings_manager = new SettingsManager();
+		$settings         = $settings_manager->get_all();
+		$provider_config  = $settings['storage_providers'][ $provider_id ] ?? null;
+		if ( null === $provider_config ) {
+			$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		$confirmed = ! empty( $_POST['confirm'] );
+		$manager   = $this->create_storage_manager();
+
+		try {
+			$provider = $manager->instantiate_provider( $provider_config );
+			$plan     = $confirmed ? null : $manager->plan_orphan_prune( $provider, $provider_id );
+			$result   = $confirmed ? $manager->prune_orphan_groups( $provider, $provider_id ) : null;
+		} catch ( \Throwable $e ) {
+			$this->send_error( \esc_html( $e->getMessage() ), 409 );
+			return;
+		}
+
+		if ( null === $result && null !== $plan ) {
+			$this->send_success(
+				[
+					'preview'        => true,
+					'group_count'    => count( $plan['groups'] ),
+					'bytes'          => $plan['bytes'],
+					'skipped_pinned' => $plan['skipped_pinned'],
+				]
+			);
+			return;
+		}
+
+		$message = \sprintf(
+			/* translators: 1: number of orphan groups deleted, 2: space freed */
+			\_n( 'Deleted %1$d leftover backup, freeing %2$s.', 'Deleted %1$d leftover backups, freeing %2$s.', $result['deleted_groups'], 'backupridge' ),
+			$result['deleted_groups'],
+			\size_format( $result['freed_bytes'], 1 )
+		);
+		if ( ! empty( $result['errors'] ) ) {
+			$message .= ' ' . \__( 'Some files could not be deleted:', 'backupridge' ) . ' ' . implode( '; ', array_slice( $result['errors'], 0, 5 ) );
+		}
+
+		$this->send_success(
+			[
+				'preview'        => false,
+				'deleted_groups' => $result['deleted_groups'],
+				'freed_bytes'    => $result['freed_bytes'],
+				'skipped_pinned' => $result['skipped_pinned'],
+				'partial'        => ! empty( $result['errors'] ),
+				'message'        => $message,
+			]
+		);
 	}
 
 	/**
@@ -729,6 +835,10 @@ class StorageAjaxHandler extends AjaxHandler {
 			return;
 		}
 
+		if ( $this->reject_unusable_provider_type( $provider_config ) ) {
+			return;
+		}
+
 		$manager = $this->create_storage_manager();
 
 		try {
@@ -819,6 +929,10 @@ class StorageAjaxHandler extends AjaxHandler {
 
 		if ( null === $provider_config ) {
 			$this->send_error( \__( 'Provider not found.', 'backupridge' ), 404 );
+			return;
+		}
+
+		if ( $this->reject_unusable_provider_type( $provider_config ) ) {
 			return;
 		}
 
