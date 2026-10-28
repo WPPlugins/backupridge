@@ -199,6 +199,7 @@ class Plugin {
 
 		self::maybe_migrate_cron_hooks();
 		self::maybe_set_upgrade_cooldown();
+		\BackupRidge\Core\BuildTierChangeRecheck::maybe_schedule();
 		// Backfill for installs that predate the activation-timestamp tracking added in
 		// #311 (register_activation_hook() in backupridge.php only runs on activation,
 		// never on a version upgrade of an already-active install). add_option() is a
@@ -830,6 +831,9 @@ class Plugin {
 			$lock_manager            = new LockManager( $backupridge_dir . '/locks' );
 			$error_handler           = new ErrorHandler();
 			$memory_manager          = new MemoryManager();
+
+			// Retire dead running/pending records before a new request counts slots (#1377).
+			$job_queue_manager->set_stale_job_reaper( new StaleJobReaper( $task_manager, $lock_manager, $log_manager ) );
 
 			// Create domain components.
 			$status_manager    = new StatusManager( $log_manager );

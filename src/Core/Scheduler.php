@@ -125,6 +125,38 @@ class Scheduler {
 	}
 
 	/**
+	 * Timestamp of the latest backupridge_backup_resume event for a job, whatever its
+	 * resumption number (same arg matching as clear_all_resume_events()).
+	 *
+	 * @since 1.47.0
+	 *
+	 * @param string $job_id Job ID.
+	 * @return int|null Unix timestamp, or null when no resume event is scheduled.
+	 */
+	public static function latest_resume_event_time( string $job_id ): ?int {
+		if ( ! \function_exists( '_get_cron_array' ) ) {
+			return null;
+		}
+
+		$cron = \_get_cron_array();
+		if ( ! \is_array( $cron ) ) {
+			return null;
+		}
+
+		$latest = null;
+		foreach ( $cron as $timestamp => $hooks ) {
+			foreach ( $hooks['backupridge_backup_resume'] ?? [] as $event ) {
+				$args = $event['args'] ?? [];
+				if ( isset( $args[0] ) && $args[0] === $job_id ) {
+					$latest = \max( (int) $latest, (int) $timestamp );
+				}
+			}
+		}
+
+		return $latest;
+	}
+
+	/**
 	 * Get the task manager instance.
 	 *
 	 * @since 1.0.0
@@ -687,6 +719,14 @@ class Scheduler {
 		$job      = $this->task_manager->get_job( $job_id );
 		$settings = \get_option( 'backupridge_settings', [] );
 
+		if ( $job && 'pending' === $job['status'] ) {
+			// Never started: nothing to resume, so a stale pending job is retired outright (#1377).
+			if ( ! $this->create_stale_job_reaper()->reap_if_stale( $job ) ) {
+				$this->schedule_monitor( $job_id );
+			}
+			return;
+		}
+
 		if ( ! $job || 'running' !== $job['status'] ) {
 			return;
 		}
@@ -764,6 +804,23 @@ class Scheduler {
 	}
 
 	/**
+	 * Build a StaleJobReaper over this scheduler's task manager and data directory.
+	 *
+	 * @since 1.47.0
+	 *
+	 * @return StaleJobReaper
+	 */
+	private function create_stale_job_reaper(): StaleJobReaper {
+		$backupridge_dir = $this->get_backupridge_dir();
+
+		return new StaleJobReaper(
+			$this->task_manager,
+			new LockManager( $backupridge_dir . '/locks' ),
+			new LogManager( $backupridge_dir . '/logs' )
+		);
+	}
+
+	/**
 	 * Watchdog: detect running jobs with missed resumption and retry or mark failed.
 	 *
 	 * Runs every 2 minutes. For each running job with no active lock and a resumption
@@ -785,8 +842,20 @@ class Scheduler {
 				)
 			);
 		}
-		$result  = $this->task_manager->list_jobs( 1, 500 );
-		$jobs    = $result['jobs'] ?? [];
+		$result = $this->task_manager->list_jobs( 1, 500 );
+		$jobs   = $result['jobs'] ?? [];
+
+		// A job that never left `pending` (the start request died after answering) has no
+		// lock, no resume event and no monitor of its own; retire it here once it is stale so
+		// it stops holding the concurrency slot. drain_queue() then runs off the transition (#1377).
+		$pending = array_filter( $jobs, fn( $j ) => 'pending' === ( $j['status'] ?? '' ) );
+		if ( ! empty( $pending ) ) {
+			$reaper = $this->create_stale_job_reaper();
+			foreach ( $pending as $job ) {
+				$reaper->reap_if_stale( $job );
+			}
+		}
+
 		$running = array_filter( $jobs, fn( $j ) => 'running' === ( $j['status'] ?? '' ) );
 		if ( empty( $running ) ) {
 			$jqm = \BackupRidge\Core\Plugin::get_job_queue_manager();
@@ -833,7 +902,7 @@ class Scheduler {
 			// .building files, DB dump) as an external activity signal — zero cost in the
 			// worker's hot path since it only reads filesystem timestamps the worker already
 			// touches by writing.
-			if ( $this->archive_temp_dir_recently_written( (string) ( $job['temp_dir'] ?? '' ), $watchdog_window ) ) {
+			if ( self::archive_temp_dir_recently_written( (string) ( $job['temp_dir'] ?? '' ), $watchdog_window ) ) {
 				continue;
 			}
 
@@ -1308,7 +1377,7 @@ class Scheduler {
 	 * @param int    $window   Seconds within which a file mtime counts as recent activity.
 	 * @return bool True if a file in $temp_dir was modified within the window.
 	 */
-	private function archive_temp_dir_recently_written( string $temp_dir, int $window ): bool {
+	public static function archive_temp_dir_recently_written( string $temp_dir, int $window ): bool {
 		if ( '' === $temp_dir || ! \is_dir( $temp_dir ) ) {
 			return false;
 		}

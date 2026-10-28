@@ -3,7 +3,7 @@
  * Plugin Name: BackupRidge
  * Plugin URI: https://backupridge.com
  * Description: Reliable WordPress backup plugin with resumable backups and remote storage
- * Version: 1.46.0
+ * Version: 1.47.0
  * Author: Stava Tech
  * Author URI: https://stavatech.no
  * License: GPL-2.0-or-later
@@ -19,7 +19,7 @@
 defined( 'ABSPATH' ) || exit;
 
 // Define plugin constants.
-define( 'BACKUPRIDGE_VERSION', '1.46.0' );
+define( 'BACKUPRIDGE_VERSION', '1.47.0' );
 define( 'BACKUPRIDGE_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'BACKUPRIDGE_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'BACKUPRIDGE_PLUGIN_FILE', __FILE__ );
@@ -46,6 +46,9 @@ register_activation_hook(
 			\backupridge_harden_data_dirs();
 			\update_option( 'backupridge_data_dirs_hardened', BACKUPRIDGE_VERSION, false );
 		}
+		// A brand-new site starts with scheduled success mail off (#1348); a no-op when
+		// settings already exist, so updating and reactivating sites keep their mail.
+		\BackupRidge\Admin\SettingsManager::mark_fresh_install();
 		// Re-arm cron from the already-persisted settings (#1395): Deactivator::run() clears
 		// every plugin cron event on deactivation, and nothing else re-arms them, so a
 		// schedule that was active before a deactivate/reactivate cycle (most commonly a

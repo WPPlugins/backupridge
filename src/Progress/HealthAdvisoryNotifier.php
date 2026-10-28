@@ -105,7 +105,7 @@ class HealthAdvisoryNotifier {
 		}
 
 		$settings      = $job['settings_snapshot'] ?? \get_option( 'backupridge_settings', [] );
-		$email_enabled = ! empty( $settings['email_on_failure'] ) || ! empty( $settings['email_on_success'] );
+		$email_enabled = ! empty( $settings['email_on_failure'] ) || ! empty( $settings['email_on_success'] ) || ! empty( $settings['email_on_scheduled_success'] );
 		if ( ! $email_enabled ) {
 			return;
 		}

@@ -1313,8 +1313,24 @@ defined( 'ABSPATH' ) || exit;
 							<span class="backupridge-toggle__track" aria-hidden="true">
 								<span class="backupridge-toggle__thumb"></span>
 							</span>
-							<span class="backupridge-toggle__label"><?php esc_html_e( 'Email on success', 'backupridge' ); ?></span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Email when a manual backup succeeds', 'backupridge' ); ?></span>
 						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Backup Now, WP-CLI and pre-update snapshots.', 'backupridge' ); ?>
+						</p>
+					</div>
+
+					<div class="backupridge-form-group">
+						<label class="backupridge-toggle" for="backupridge-email-on-scheduled-success">
+							<input type="checkbox" id="backupridge-email-on-scheduled-success" name="email_on_scheduled_success" class="backupridge-toggle__input">
+							<span class="backupridge-toggle__track" aria-hidden="true">
+								<span class="backupridge-toggle__thumb"></span>
+							</span>
+							<span class="backupridge-toggle__label"><?php esc_html_e( 'Email when a scheduled backup succeeds', 'backupridge' ); ?></span>
+						</label>
+						<p class="backupridge-form-group__help">
+							<?php esc_html_e( 'Off by default: a daily schedule would send an email every day. Failed backups are emailed either way while "Email on failure" is on.', 'backupridge' ); ?>
+						</p>
 					</div>
 
 					<div class="backupridge-form-group">

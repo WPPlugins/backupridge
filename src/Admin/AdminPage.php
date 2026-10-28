@@ -2710,6 +2710,12 @@ class AdminPage {
 			/* translators: %s: user-defined storage destination name. */
 			'storageModalEdit'      => \__( 'Edit %s', 'backupridge' ),
 			'scheduleStorageRequired' => \__( 'Select at least one storage destination for scheduled backups.', 'backupridge' ),
+			'providerUnavailableBadge'         => \__( 'Unavailable', 'backupridge' ),
+			'providerKeyMismatchBadge'         => \__( 'Key mismatch', 'backupridge' ),
+			'providerUnavailableHint'          => \__( 'Unavailable — test connection to re-enable', 'backupridge' ),
+			'providerKeyMismatchHint'          => \__( 'Encryption key mismatch — re-enter credentials to re-enable', 'backupridge' ),
+			'providerUnavailableSelectedHint'  => \__( 'Unavailable — uncheck to remove it from the schedule, or test connection to re-enable', 'backupridge' ),
+			'providerKeyMismatchSelectedHint'  => \__( 'Encryption key mismatch — uncheck to remove it from the schedule, or re-enter credentials to re-enable', 'backupridge' ),
 
 			// Remote storage scan (#458): per-provider, read-only listing of remote archive groups
 			// this site's history does not track. Named for what a user rebuilding a site is
@@ -2873,6 +2879,7 @@ class AdminPage {
 			'backup_queued'         => \__( 'Backup queued.', 'backupridge' ),
 			/* translators: %d: queue position */
 			'backup_queued_position' => \__( 'Backup queued (position %d).', 'backupridge' ),
+			'backup_queued_next_step' => \__( 'It starts automatically when the backup ahead of it finishes. If that backup looks stuck, stop it in Backup History below.', 'backupridge' ),
 			'continue_started'       => \__( 'Continue started', 'backupridge' ),
 			'continue_failed'        => \__( 'Continue failed', 'backupridge' ),
 			'retry_started'          => \__( 'Retry started', 'backupridge' ),

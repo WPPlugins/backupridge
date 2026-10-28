@@ -353,9 +353,18 @@ class BackupListAjaxHandler extends AjaxHandler {
 	private function load_formatted_backup_list( array $criteria, string $sort_column, string $sort_direction ): array {
 		$all_jobs_result = $this->task_manager->list_jobs( 1, 9999 );
 
+		$reaper = null;
 		foreach ( $all_jobs_result['jobs'] as &$job ) {
-			if ( 'running' === ( $job['status'] ?? '' ) ) {
+			$status = $job['status'] ?? '';
+			if ( 'running' === $status ) {
 				$job = $this->reconcile_stale_job_if_needed( $job );
+			} elseif ( 'pending' === $status ) {
+				// A never-started pending job has nothing to resume; retire it once stale so
+				// it stops blocking Backup Now (#1377).
+				$reaper = $reaper ?? new \BackupRidge\Core\StaleJobReaper( $this->task_manager, $this->lock_manager, $this->log_manager );
+				if ( $reaper->reap_if_stale( $job ) ) {
+					$job = $this->task_manager->get_job( (string) $job['id'] ) ?? $job;
+				}
 			}
 		}
 		unset( $job );
@@ -478,6 +487,13 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$components_filter = isset( $criteria['components'] ) && \is_array( $criteria['components'] ) ? $criteria['components'] : [];
 		$storage_filter    = isset( $criteria['storage'] ) ? (string) $criteria['storage'] : '';
 		$show_fileless     = ! empty( $criteria['show_fileless'] );
+
+		// The filter offers no pending/queued box, so "Running" stands for every not-yet-finished
+		// status; otherwise a stuck pending job blocking Backup Now is invisible once filters are
+		// applied (#1377).
+		if ( \in_array( 'running', $status_filter, true ) ) {
+			$status_filter = \array_merge( $status_filter, [ 'pending', 'queued' ] );
+		}
 
 		return \array_filter(
 			$jobs,

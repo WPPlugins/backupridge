@@ -60,6 +60,7 @@ class SupportBundle {
 		'retention_count',
 		'log_retention_days',
 		'email_on_success',
+		'email_on_scheduled_success',
 		'email_on_failure',
 		'webhook_enabled',
 		'webhook_format',

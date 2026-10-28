@@ -3844,6 +3844,7 @@
 
     // Set button to loading state
     this.setButtonLoading(submitBtn, true);
+    this.clearFormNotice(form);
 
     // Immediate feedback: show panel with "Starting..." before response arrives.
     // This prevents the UI from appearing to hang when the server is slow to respond.
@@ -3853,6 +3854,7 @@
 
     backupridgeAdmin.Core.ajax('backupridge_start_backup', formData, function(response) {
       backupridgeAdmin.Dashboard.setButtonLoading(submitBtn, false);
+      backupridgeAdmin.Dashboard.setFormOverlayMessage(null);
 
       if (response.success && response.data && response.data.job_id) {
         backupridgeAdmin.State.currentJobId = response.data.job_id;
@@ -3870,10 +3872,13 @@
             setTimeout(function() { backupridgeAdmin.Dashboard.loadBackupList(1); }, 1500);
           }
           backupridgeAdmin.Dashboard.saveFormPreferences(formData);
-          if (backupridgeAdmin.Toast) {
-            var pos = response.data.queue_position;
-            backupridgeAdmin.Toast.show('info', toastQueuedMessage(pos));
-          }
+          // A queued start is not a started backup: say so durably in the form card, with the
+          // next action, rather than only in a toast that is gone before it can be read (#1377).
+          backupridgeAdmin.Dashboard.showFormNotice(
+            form,
+            'info',
+            toastQueuedMessage(response.data.queue_position) + ' ' + t('backup_queued_next_step', 'It starts automatically when the backup ahead of it finishes. If that backup looks stuck, stop it in Backup History below.')
+          );
         } else {
           backupridgeAdmin.Dashboard.startPolling();
           if (backupridgeAdmin.Dashboard.loadBackupList) {
@@ -3986,22 +3991,63 @@
     }
   };
 
+  var FORM_NOTICE_ICONS = { error: 'dismiss', warning: 'warning', info: 'info', success: 'yes-alt' };
+
+  /**
+   * Show a persistent notice at the top of the backup form (replaces any previous one).
+   *
+   * Carries `is-visible` itself so it can never render transparent, which hid every Backup Now
+   * start error before #1377.
+   *
+   * @param {HTMLElement} form    Backup form.
+   * @param {string}      type    error | warning | info | success.
+   * @param {string}      message Plain-text message.
+   */
+  backupridgeAdmin.Dashboard.showFormNotice = function(form, type, message) {
+    this.clearFormNotice(form);
+
+    var noticeType = FORM_NOTICE_ICONS[type] ? type : 'info';
+    const notice = document.createElement('div');
+    notice.className = 'backupridge-form-error backupridge-notice backupridge-notice--' + noticeType + ' is-visible';
+    notice.setAttribute('role', 'error' === noticeType ? 'alert' : 'status');
+    notice.innerHTML = '<span class="dashicons dashicons-' + FORM_NOTICE_ICONS[noticeType] + '" aria-hidden="true"></span><p>' + domEscapeHtml(message) + '</p>';
+    form.insertBefore(notice, form.firstChild);
+  };
+
+  /**
+   * Remove the backup form's notice, if any.
+   *
+   * @param {HTMLElement} form Backup form.
+   */
+  backupridgeAdmin.Dashboard.clearFormNotice = function(form) {
+    const existing = form.querySelector('.backupridge-form-error');
+    if (existing) {
+      existing.remove();
+    }
+  };
+
   /**
    * Show form error
    */
   backupridgeAdmin.Dashboard.showFormError = function(form, message) {
-    // Remove existing error
-    const existingError = form.querySelector('.backupridge-form-error');
-    if (existingError) {
-      existingError.remove();
-    }
+    this.showFormNotice(form, 'error', message);
+  };
 
-    // Add error message
-    const errorDiv = document.createElement('div');
-    errorDiv.className = 'backupridge-form-error backupridge-notice backupridge-notice--error';
-    errorDiv.setAttribute('role', 'alert');
-    errorDiv.innerHTML = '<span class="dashicons dashicons-dismiss"></span><p>' + domEscapeHtml(message) + '</p>';
-    form.insertBefore(errorDiv, form.firstChild);
+  /**
+   * Set the form overlay's message; null restores the template's default ("a backup is in
+   * progress") text.
+   *
+   * @param {string|null} message Message, or null for the default.
+   */
+  backupridgeAdmin.Dashboard.setFormOverlayMessage = function(message) {
+    const el = document.querySelector('#backupridge-form-overlay .backupridge-form-overlay__message');
+    if (!el) {
+      return;
+    }
+    if (undefined === el.dataset.defaultMessage) {
+      el.dataset.defaultMessage = el.textContent;
+    }
+    el.textContent = null === message ? el.dataset.defaultMessage : message;
   };
 
   /**
@@ -4096,6 +4142,8 @@
     if (phaseEl) {
       phaseEl.textContent = t('starting_backup_ellipsis', 'Starting backup...');
     }
+    // Nothing is in progress yet; the overlay's default copy would claim otherwise (#1377).
+    backupridgeAdmin.Dashboard.setFormOverlayMessage(t('starting_backup_ellipsis', 'Starting backup...'));
     const progressFill = document.querySelector('.backupridge-progress__fill');
     const progressLabel = document.querySelector('.backupridge-progress__label');
     if (progressFill) {
@@ -4172,6 +4220,8 @@
     // Note: resetVisualState() is called in setStartingState() before startPolling()
     // No need to reset again here
     backupridgeAdmin.State.lastLogEntries = [];
+    // A job now exists, so the overlay's "a backup is in progress" copy is true again.
+    backupridgeAdmin.Dashboard.setFormOverlayMessage(null);
     // Clear existing interval
     if (backupridgeAdmin.State.pollingInterval) {
       clearInterval(backupridgeAdmin.State.pollingInterval);

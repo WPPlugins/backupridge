@@ -4636,14 +4636,24 @@ a.backupridge-provider-type-card--external-offer .backupridge-pill--tier {
   border-inline-start: 4px solid;
   border-radius: var(--backupridge-radius-md);
   background: var(--backupridge-bg-card);
-  opacity: 0;
-  transform: translateY(-10px);
+  /* Visible by default; the entrance is a one-shot animation that always ends visible.
+     A notice used to start at opacity 0 and needed `.is-visible` to show, so any notice
+     created without it (every Backup Now start error, #1377) rendered fully transparent. */
+  animation: backupridge-notice-enter 0.3s ease;
   transition: opacity 0.3s ease, transform 0.3s ease;
 }
 
-.backupridge-notice.is-visible {
-  opacity: 1;
-  transform: translateY(0);
+@keyframes backupridge-notice-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backupridge-notice {
+    animation: none;
+  }
 }
 
 .backupridge-notice.is-dismissing {

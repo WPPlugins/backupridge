@@ -671,7 +671,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 							</label>
 							<label class="backupridge-checkbox">
 								<input type="checkbox" name="filter_status[]" value="running" checked>
-								<span><?php esc_html_e( 'Running', 'backupridge' ); ?></span>
+								<span><?php esc_html_e( 'Running or queued', 'backupridge' ); ?></span>
 							</label>
 							<label class="backupridge-checkbox">
 								<input type="checkbox" name="filter_status[]" value="failed" checked>

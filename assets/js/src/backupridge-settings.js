@@ -453,6 +453,54 @@
   };
 
   /**
+   * Build one schedule-storage checkbox <label> for a non-local provider.
+   *
+   * One-way lock (#1274): an unavailable provider can't be added to a schedule, but one
+   * made validate() reject every settings save with no in-UI way out.
+   *
+   * @param {string} providerId Provider instance ID.
+   * @param {Object|undefined} provider Entry from settings.storage_providers (undefined = no longer configured).
+   * @param {string[]} selected Destinations the schedule currently targets.
+   * @return {HTMLLabelElement}
+   */
+  backupridgeAdmin.Settings.buildScheduleStorageCheckbox = function(providerId, provider, selected) {
+    var name = (provider && provider.name) ? provider.name : providerId;
+    // A destination the schedule targets but that is no longer configured (#1442) is shown
+    // as unavailable rather than dropped, so saving never rewrites it away silently.
+    var provStatus = provider ? provider.status : 'unavailable';
+    var isUnavailable = provStatus === 'unavailable' || provStatus === 'key_mismatch';
+    var isSelected = selected.indexOf(providerId) !== -1;
+    var isLocked = isUnavailable && !isSelected;
+    var label = document.createElement('label');
+    label.className = 'backupridge-checkbox' + (isLocked ? ' backupridge-checkbox--disabled' : '');
+    var input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = 'schedule_storage[]';
+    input.value = providerId;
+    if (isLocked) {
+      input.disabled = true;
+      input.title = provStatus === 'key_mismatch'
+        ? settingsTr('providerKeyMismatchHint', 'Encryption key mismatch — re-enter credentials to re-enable')
+        : settingsTr('providerUnavailableHint', 'Unavailable — test connection to re-enable');
+    } else if (isUnavailable) {
+      input.title = provStatus === 'key_mismatch'
+        ? settingsTr('providerKeyMismatchSelectedHint', 'Encryption key mismatch — uncheck to remove it from the schedule, or re-enter credentials to re-enable')
+        : settingsTr('providerUnavailableSelectedHint', 'Unavailable — uncheck to remove it from the schedule, or test connection to re-enable');
+    }
+    var span = document.createElement('span');
+    span.textContent = name;
+    if (isUnavailable) {
+      var badgeText = provStatus === 'key_mismatch'
+        ? escapeHtmlCell(settingsTr('providerKeyMismatchBadge', 'Key mismatch'))
+        : escapeHtmlCell(settingsTr('providerUnavailableBadge', 'Unavailable'));
+      span.innerHTML += ' <span class="backupridge-badge backupridge-badge--error backupridge-badge--inline">' + badgeText + '</span>';
+    }
+    label.appendChild(input);
+    label.appendChild(span);
+    return label;
+  };
+
+  /**
    * Inject checkboxes for configured storage providers into Schedule "Storage:" fieldset.
    */
   backupridgeAdmin.Settings.injectScheduleStorageCheckboxes = function() {
@@ -463,35 +511,11 @@
     if (!localInput || !localInput.closest('.backupridge-checkbox-group')) return;
 
     const group = localInput.closest('.backupridge-checkbox-group');
-    Object.keys(backupridgeAdmin.settings.storage_providers).forEach(function(providerId) {
+    var savedSchedule = Array.isArray(backupridgeAdmin.settings.schedule_storage) ? backupridgeAdmin.settings.schedule_storage : [];
+    var providers = backupridgeAdmin.settings.storage_providers;
+    Object.keys(providers).forEach(function(providerId) {
       if (providerId === 'local') return;
-      var provider = backupridgeAdmin.settings.storage_providers[providerId];
-      var name = (provider && provider.name) ? provider.name : providerId;
-      var provStatus = provider ? provider.status : '';
-      var isUnavailable = provStatus === 'unavailable' || provStatus === 'key_mismatch';
-      var label = document.createElement('label');
-      label.className = 'backupridge-checkbox' + (isUnavailable ? ' backupridge-checkbox--disabled' : '');
-      var input = document.createElement('input');
-      input.type = 'checkbox';
-      input.name = 'schedule_storage[]';
-      input.value = providerId;
-      if (isUnavailable) {
-        input.disabled = true;
-        input.title = provStatus === 'key_mismatch'
-          ? settingsTr('providerKeyMismatchHint', 'Encryption key mismatch — re-enter credentials to re-enable')
-          : settingsTr('providerUnavailableHint', 'Unavailable — test connection to re-enable');
-      }
-      var span = document.createElement('span');
-      span.textContent = name;
-      if (isUnavailable) {
-        var badgeText = provStatus === 'key_mismatch'
-          ? escapeHtmlCell(settingsTr('providerKeyMismatchBadge', 'Key mismatch'))
-          : escapeHtmlCell(settingsTr('providerUnavailableBadge', 'Unavailable'));
-        span.innerHTML += ' <span class="backupridge-badge backupridge-badge--error backupridge-badge--inline">' + badgeText + '</span>';
-      }
-      label.appendChild(input);
-      label.appendChild(span);
-      group.appendChild(label);
+      group.appendChild(backupridgeAdmin.Settings.buildScheduleStorageCheckbox(providerId, providers[providerId], savedSchedule));
     });
   };
 
@@ -722,6 +746,10 @@
     if (s.email_on_success !== undefined) {
       el = document.getElementById('backupridge-email-on-success');
       if (el) el.checked = !!s.email_on_success;
+    }
+    if (s.email_on_scheduled_success !== undefined) {
+      el = document.getElementById('backupridge-email-on-scheduled-success');
+      if (el) el.checked = !!s.email_on_scheduled_success;
     }
     if (s.email_on_failure !== undefined) {
       el = document.getElementById('backupridge-email-on-failure');
@@ -2539,8 +2567,8 @@
     const scheduleStorageInputs = form.querySelectorAll('input[name="schedule_storage[]"]');
     if (scheduleStorageInputs.length) {
       const scheduleStorage = [];
-      // Never submit disabled inputs: an unavailable destination renders checked+disabled, and
-      // submitting it makes validate() reject every save (soft-lock, #1389).
+      // Never submit disabled inputs (#1389 backstop). Since #1274 a scheduled unavailable
+      // destination renders enabled, so it is submitted until the user deselects it.
       form.querySelectorAll('input[name="schedule_storage[]"]:checked:not(:disabled)').forEach(function(inp) {
         scheduleStorage.push(inp.value);
       });
@@ -3517,6 +3545,20 @@
     var storageWrap = document.getElementById('backupridge-schedule-form-storage');
     if (storageWrap) {
       storageWrap.innerHTML = '<label class="backupridge-checkbox"><input type="checkbox" name="schedule_storage[]" value="local"' + (storage.indexOf('local') !== -1 ? ' checked' : '') + '><span>' + escapeHtmlCell(settingsTr('storage_type_local', 'Local')) + '</span></label>';
+      // Configured remote providers plus any destination this schedule still targets (#1442),
+      // so saving the modal never rewrites a schedule's remote destinations to ['local'].
+      var configuredProviders = (backupridgeAdmin.settings && backupridgeAdmin.settings.storage_providers) || {};
+      var providerIds = Object.keys(configuredProviders);
+      storage.forEach(function(dest) {
+        if (providerIds.indexOf(dest) === -1) providerIds.push(dest);
+      });
+      providerIds.forEach(function(providerId) {
+        if (providerId === 'local') return;
+        var providerLabel = backupridgeAdmin.Settings.buildScheduleStorageCheckbox(providerId, configuredProviders[providerId], storage);
+        var providerInput = providerLabel.querySelector('input');
+        if (!providerInput.disabled && storage.indexOf(providerId) !== -1) providerInput.checked = true;
+        storageWrap.appendChild(providerLabel);
+      });
     }
 
     backupridgeAdmin.Settings.renderScheduleOverrides(globalSettings, settingsOverride);

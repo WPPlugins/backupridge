@@ -146,11 +146,11 @@ defined( 'ABSPATH' ) || exit;
 			<div id="backupridge-license-transfer-prompt" class="backupridge-info-box backupridge-mt-md" hidden style="display: none;">
 				<p>
 					<strong><?php esc_html_e( 'License is at site limit', 'backupridge' ); ?></strong><br>
-					<?php esc_html_e( 'This license is already active on the maximum number of sites. Select a site to transfer from:', 'backupridge' ); ?>
+					<?php esc_html_e( 'This license is already active on the maximum number of sites. Select a site to move it from — Pro features stop working on that site and start on this one:', 'backupridge' ); ?>
 				</p>
 				<div class="backupridge-form-group">
 					<label for="backupridge_transfer_from_select" class="backupridge-form-group__label">
-						<?php esc_html_e( 'Transfer from site:', 'backupridge' ); ?>
+						<?php esc_html_e( 'Move license from:', 'backupridge' ); ?>
 					</label>
 					<select id="backupridge_transfer_from_select" class="backupridge-input backupridge-input--wide">
 						<option value=""><?php esc_html_e( 'Select a site...', 'backupridge' ); ?></option>
@@ -169,26 +169,10 @@ defined( 'ABSPATH' ) || exit;
 
 			<?php if ( $can_activate_license && $premium_enabled ) : ?>
 				<hr>
-				<h3><?php esc_html_e( 'Transfer License', 'backupridge' ); ?></h3>
+				<h3><?php esc_html_e( 'Move this license to another site', 'backupridge' ); ?></h3>
 				<p class="backupridge-card__description">
-					<?php esc_html_e( 'Transfer this license to another site. The license will be deactivated on this site and activated on the new site.', 'backupridge' ); ?>
+					<?php esc_html_e( 'Click Deactivate below to free this site\'s seat, then enter the same license key on the new site and click Activate. If you activate on the new site first and the license is at its site limit, you can pick this site there to move the license in one step.', 'backupridge' ); ?>
 				</p>
-				<form id="backupridge-transfer-form" action="#" method="post" autocomplete="off">
-					<div class="backupridge-form-group">
-						<label for="backupridge_transfer_site_url" class="backupridge-form-group__label">
-							<?php esc_html_e( 'New Site URL', 'backupridge' ); ?>
-						</label>
-						<input type="url" id="backupridge_transfer_site_url" name="backupridge_transfer_site_url" class="backupridge-input backupridge-input--wide" placeholder="<?php esc_attr_e( 'https://example.com', 'backupridge' ); ?>" required>
-						<p class="description">
-							<?php esc_html_e( 'Enter the full URL of the site where you want to activate this license.', 'backupridge' ); ?>
-						</p>
-					</div>
-					<p class="backupridge-form-group">
-<button type="submit" class="backupridge-btn backupridge-btn--primary"><?php esc_html_e( 'Transfer License', 'backupridge' ); ?></button>
-				</p>
-				</form>
-
-				<hr>
 				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-deactivate-license-btn" data-modal="backupridge-deactivate-modal"><?php esc_html_e( 'Deactivate', 'backupridge' ); ?></button>
 			<?php endif; ?>
 		</div>

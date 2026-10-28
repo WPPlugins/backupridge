@@ -140,6 +140,7 @@
     log_retention_days: 30,
     notification_email: '',
     email_on_success: true,
+    email_on_scheduled_success: false,
     email_on_failure: true,
     webhook_enabled: false,
     webhook_on_success: true,

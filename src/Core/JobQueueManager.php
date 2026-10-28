@@ -39,6 +39,13 @@ class JobQueueManager {
 	private $scheduler;
 
 	/**
+	 * Stale active-job reaper (null until wired by Plugin; unit tests inject one).
+	 *
+	 * @var StaleJobReaper|null
+	 */
+	private $stale_job_reaper = null;
+
+	/**
 	 * Canonical component keys (6-key format), sorted.
 	 *
 	 * @var string[]
@@ -93,6 +100,18 @@ class JobQueueManager {
 	}
 
 	/**
+	 * Set the stale active-job reaper consulted before a request counts active slots (#1377).
+	 *
+	 * @since 1.47.0
+	 *
+	 * @param StaleJobReaper $reaper Reaper.
+	 * @return void
+	 */
+	public function set_stale_job_reaper( StaleJobReaper $reaper ): void {
+		$this->stale_job_reaper = $reaper;
+	}
+
+	/**
 	 * Request a backup. Creates job (queued or started), rejects duplicates, respects concurrency.
 	 *
 	 * @since 1.0.0
@@ -102,6 +121,10 @@ class JobQueueManager {
 	 * @return array{job: array<string, mixed>|null, action: string, existing_job_id?: string|null} 'started' | 'queued' | 'rejected'.
 	 */
 	public function request_backup( array $job_data, array $options = [] ): array {
+		// A dead running/pending record would otherwise hold the slot (or, with the same
+		// fingerprint, reject this request as a duplicate) forever (#1377).
+		$this->reap_stale_active_jobs();
+
 		$fingerprint = $this->compute_fingerprint( $job_data );
 		if ( $this->is_duplicate( $fingerprint ) ) {
 			$existing_id = $this->get_active_job_id_for_fingerprint( $fingerprint );
@@ -195,6 +218,29 @@ class JobQueueManager {
 			}
 		}
 		return $canonical;
+	}
+
+	/**
+	 * Abort every running/pending job the reaper finds stale.
+	 *
+	 * @since 1.47.0
+	 *
+	 * @return int Number of jobs aborted.
+	 */
+	public function reap_stale_active_jobs(): int {
+		if ( null === $this->stale_job_reaper ) {
+			return 0;
+		}
+
+		$result = $this->task_manager->list_jobs( 1, 100 );
+		$reaped = 0;
+		foreach ( $result['jobs'] ?? [] as $job ) {
+			if ( $this->stale_job_reaper->reap_if_stale( $job ) ) {
+				++$reaped;
+			}
+		}
+
+		return $reaped;
 	}
 
 	/**

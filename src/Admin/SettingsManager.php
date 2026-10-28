@@ -38,7 +38,7 @@ class SettingsManager {
 	 *
 	 * @var int
 	 */
-	public const SETTINGS_VERSION = 19;
+	public const SETTINGS_VERSION = 20;
 
 	/**
 	 * Transient key for one-time notice when a legacy absolute backup path is reset.
@@ -187,7 +187,12 @@ class SettingsManager {
 
 			// Notification settings.
 			'notification_email'      => '',
-			'email_on_success'        => true,
+			// Success mail is split by trigger (#1348): a manual run's confirmation is useful,
+			// but a nightly schedule would mail the owner every day. Scheduled success is
+			// off for fresh installs (mark_fresh_install()); migrate_to_20 carries an existing
+			// install's behaviour over.
+			'email_on_success'           => true,
+			'email_on_scheduled_success' => false,
 			'email_on_failure'        => true,
 			'webhook_enabled'        => false,
 			'webhook_url'            => '',
@@ -716,6 +721,44 @@ class SettingsManager {
 	}
 
 	/**
+	 * Record a fresh install's scheduled-success-mail default at activation (#1348).
+	 *
+	 * Called from the activation hook. If no settings have ever been stored, this is a
+	 * new site, so `email_on_scheduled_success` is written as false. migrate_to_20 then
+	 * leaves it alone and seeds the key only on sites that already had settings. Nothing
+	 * else can tell a new site from an existing one: migrations also run on a fresh
+	 * install, and a site set up and run with WP-CLI may never have stored a settings
+	 *
+	 * @return void
+	 */
+	public static function mark_fresh_install(): void {
+		if ( false !== \get_option( self::OPTION_KEY, false ) ) {
+			return;
+		}
+		\add_option( self::OPTION_KEY, [ 'email_on_scheduled_success' => false ], '', false );
+	}
+
+	/**
+	 * Migration: split success mail into manual and scheduled toggles (#1348).
+	 *
+	 * Before #1348 one `email_on_success` toggle (default on) covered every trigger, so a
+	 * nightly schedule mailed the owner daily. Fresh installs now default scheduled success
+	 * off (see mark_fresh_install()), but an updating install must not silently stop getting
+	 * mail it has been getting: `email_on_scheduled_success` is seeded from its stored (or
+	 * defaulted) `email_on_success`.
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_20(): void {
+		$settings = \get_option( self::OPTION_KEY, [] );
+		if ( ! \is_array( $settings ) || \array_key_exists( 'email_on_scheduled_success', $settings ) ) {
+			return;
+		}
+		$settings['email_on_scheduled_success'] = (bool) ( $settings['email_on_success'] ?? true );
+		\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
+	}
+
+	/**
 	 *
 	 * @return void
 	 */
@@ -1188,6 +1231,7 @@ class SettingsManager {
 			'upload_delete_local',
 			'parallel_uploads',
 			'email_on_success',
+			'email_on_scheduled_success',
 			'email_on_failure',
 			'webhook_enabled',
 			'webhook_on_success',
@@ -1563,10 +1607,10 @@ class SettingsManager {
 						$store_name                 = isset( $store['name'] ) ? (string) $store['name'] : $store_id;
 						$errors['schedule_storage'] = sprintf(
 							/* translators: %s: storage provider name */
-							\__( 'The storage provider "%s" is currently unavailable. Test the connection to re-enable it before saving this schedule.', 'backupridge' ),
+							\__( 'The storage provider "%s" is currently unavailable. Test the connection to re-enable it, or deselect it from the schedule.', 'backupridge' ),
 							$store_name
 						);
-							break;
+						break;
 					}
 				}
 			}

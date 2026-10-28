@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.46.0
+Stable tag: 1.47.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,16 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.47.0 =
+**Pro can no longer be swapped for the free version by an auto-update, plus schedule and Backup Now fixes.**
+
+* Fix: BackupRidge Pro now tells WordPress its updates come from backupridge.com, so the free WordPress.org version is never offered in its place, even when a host tool runs the update. An expired license still moves to Free.
+* Fix: The Pro schedule editor saves again and keeps your remote destinations. An unavailable destination can be removed from a schedule directly.
+* Fix: Backup Now explains why a backup did not start, and a stuck backup record no longer blocks new backups.
+* Fix: Moving a Pro license to a new site works in one step.
+* Fix: After switching back to Pro, destinations the free version marked unavailable are re-tested automatically.
+* Changed: New sites no longer get a success email for every scheduled backup. Existing sites keep their current behaviour.
+
 = 1.46.0 =
 **Clean up leftover remote backups, clearer notices, and smoother Pro-to-Free downgrades.**
 
@@ -323,11 +333,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: A site that downgraded from Pro to Free, or let its license lapse, while using GFS retention had that choice silently reinterpreted as a bare 3-backup count. Retention now fails closed to "keep everything" until the admin picks a count, with a persistent notice explaining why. Orphaned schedules from a downgrade now also surface a persistent notice instead of failing silently.
 * Fix: A schedule active before a deactivate/reactivate cycle (most commonly a Free-to-Pro upgrade) could silently never run again. Activation now reconciles cron from the persisted schedule.
 * Fix: The disk-preflight size-estimation walk could still restart a single oversized component from file 0 on retry. It now checkpoints per top-level child and time-budgets any still-incomplete component instead of stalling indefinitely.
-
-= 1.44.2 =
-**Pre-update snapshot confirmation fix and a backup-engine disk-preflight stall fix.**
-
-* Fix: A restore-point snapshot taken automatically before a plugin/theme/core update could let the update through without confirmation if the snapshot job hadn't actually finished yet. Both cases where this could happen now show the existing confirm-and-continue dialog instead of proceeding silently, and a new guard flags any restore point affected by this so the Restore Points widget can warn about it.
-* Fix: The backup engine's disk-preflight size estimate could be interrupted mid-scan on a host with a short PHP time limit and restart the whole phase from zero on every retry. It now checkpoints its progress every few seconds so it survives as one step instead of restarting, and logs what it's scanning along the way.
-* Fix: A restore-time INSERT-statement scanner could misjudge a value ending in an escaped backslash as still inside a quoted string, merging or dropping the rows that followed it.
-

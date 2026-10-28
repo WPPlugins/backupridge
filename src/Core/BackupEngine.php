@@ -2783,7 +2783,7 @@ class BackupEngine {
 	private function send_notifications( array $job ): void {
 		$settings        = $job['settings_snapshot'] ?? [];
 		$email           = ! empty( $settings['notification_email'] ) ? $settings['notification_email'] : get_option( 'admin_email' );
-		$send            = ( $settings['email_on_success'] ?? $settings['notification_on_success'] ?? true ) ? true : false;
+		$send            = self::should_email_on_success( $job );
 		$upload_failures = $job['upload_failures'] ?? [];
 		$has_warnings    = ! empty( $upload_failures );
 
@@ -2812,6 +2812,26 @@ class BackupEngine {
 			// (#911); SimpleWebhookNotifier's hook callback ignores the extra argument.
 			do_action( 'backupridge_send_webhook', $job, 'backup_success' );
 		}
+	}
+
+	/**
+	 * Whether a successful job should be emailed, by trigger (#1348).
+	 *
+	 * Scheduled runs follow `email_on_scheduled_success` (off on fresh installs, so a
+	 * nightly schedule does not mail daily); every other trigger follows `email_on_success`.
+	 * A scheduled job whose snapshot predates the scheduled toggle (in flight across the
+	 * update) falls back to `email_on_success`, i.e. the pre-#1348 behaviour.
+	 *
+	 * @param array<string, mixed> $job Job data (with settings_snapshot).
+	 * @return bool
+	 */
+	private static function should_email_on_success( array $job ): bool {
+		$settings = $job['settings_snapshot'] ?? [];
+		$legacy   = $settings['email_on_success'] ?? $settings['notification_on_success'] ?? true;
+		if ( 'scheduled' === ( $job['type'] ?? '' ) ) {
+			return (bool) ( $settings['email_on_scheduled_success'] ?? $legacy );
+		}
+		return (bool) $legacy;
 	}
 
 	/**
