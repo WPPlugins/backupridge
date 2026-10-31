@@ -95,7 +95,36 @@ class RetentionErrorNotifier {
 	}
 
 	/**
-	 * Clear the stored error. Used by tests; dismissal of the notice itself is tracked
+	 * Clear the stored error, but only when it was recorded for this destination (#1453).
+	 *
+	 * Called by {@see StorageManager::enforce_retention()} after a pass on $provider finishes
+	 * without raising any retention error, so the notice stops claiming pruning is broken once
+	 * the destination has recovered. The transient holds a single slot, so an error that
+	 * belongs to another destination is left alone. An error stored with no destination
+	 * (raised outside a per-provider pass, e.g. by the backup engine or the scheduler) is also
+	 * left alone: one clean destination says nothing about it, so it stays until it is
+	 * dismissed, overwritten by a newer error, or ages out on the transient TTL.
+	 *
+	 * Destinations are matched by display name, the only identity record() stores.
+	 *
+	 * @since 1.47.1
+	 *
+	 * @param AbstractProvider $provider Destination whose retention pass just succeeded.
+	 * @return void
+	 */
+	public static function clear_for_provider( AbstractProvider $provider ): void {
+		$error = self::get_last_error();
+		if ( null === $error || '' === $error['provider'] ) {
+			return;
+		}
+		if ( $error['provider'] !== $provider->get_display_name() ) {
+			return;
+		}
+		self::clear();
+	}
+
+	/**
+	 * Clear the stored error. Used by tests and {@see clear_for_provider()}; dismissal of the notice itself is tracked
 	 * separately in user meta (see AdminPage) so a fresh error still surfaces even while an
 	 * older one is dismissed.
 	 *

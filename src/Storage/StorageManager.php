@@ -1245,7 +1245,6 @@ class StorageManager {
 	 * @param array<string, mixed> $config Provider configuration.
 	 * @return AbstractProvider Provider instance.
 	 *
-	 * @throws \RuntimeException If provider type is unknown.
 	 */
 	public function instantiate_provider( array $config ): AbstractProvider {
 		$type = $config['type'] ?? '';
@@ -1253,6 +1252,11 @@ class StorageManager {
 		$map   = self::get_provider_map();
 		$class = $map[ $type ] ?? null;
 		if ( ! $class ) {
+			// Pro so the job log and the "completed with warnings" summary are actionable (#997).
+			if ( self::is_premium_cloud_provider_type( (string) $type ) ) {
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message.
+				throw new \RuntimeException( self::get_invalid_provider_type_message( (string) $type ) );
+			}
 			// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message.
 			throw new \RuntimeException(
 				sprintf( 'Unknown storage provider type: %s', $type )
@@ -1436,6 +1440,8 @@ class StorageManager {
 						)
 					);
 				}
+				// The listing succeeded and nothing needed deleting: a clean pass (#1453).
+				RetentionErrorNotifier::clear_for_provider( $provider );
 				return;
 			}
 
@@ -1533,6 +1539,7 @@ class StorageManager {
 			// pass drains the rest of the way instead of wedging at its first now-absent part
 			// forever (#1150).
 			$deleted_count = 0;
+			$pass_errored  = false;
 			foreach ( $candidate_delete as $key ) {
 				foreach ( $groups_by_key[ $key ]['ids'] as $id ) {
 					if ( ! is_string( $id ) || '' === $id ) {
@@ -1561,6 +1568,7 @@ class StorageManager {
 						),
 						$provider
 					);
+					$pass_errored = true;
 					continue 2;
 				}
 
@@ -1586,6 +1594,14 @@ class StorageManager {
 			// within the retention count has nothing to report.
 			if ( [] !== $candidate_delete ) {
 				\do_action( 'backupridge_retention_pass_summary', $deleted_count, count( $candidate_delete ), $provider );
+			}
+
+			// Clear this destination's stored retention error once a pass on it has run clean,
+			// so the admin notice doesn't keep claiming pruning is broken for up to 30 days after
+			// it recovered (#1453). A pass with any failed delete is not clean. A dry run returns
+			// above without deleting anything, so it never gets here and never clears.
+			if ( ! $pass_errored ) {
+				RetentionErrorNotifier::clear_for_provider( $provider );
 			}
 		} catch ( \Throwable $e ) {
 			// Retention failure is non-fatal; log but continue.

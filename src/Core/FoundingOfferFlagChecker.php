@@ -55,13 +55,57 @@ class FoundingOfferFlagChecker {
 	const TRANSIENT_TTL = 3 * \DAY_IN_SECONDS;
 
 	/**
+	 * When the founding-member offer closes: 2 Nov 2026 09:00 CET. Compared locally so a stale
+	 * cached `true`, a delayed cron, or a site that can't reach the server can't keep CTAs on
+	 * /get-pro after the close (#1465). The server can still close the offer earlier.
+	 *
+	 * @since 1.47.1
+	 */
+	const DEADLINE_UTC = '2026-11-02T08:00:00Z';
+
+	/**
+	 * Unix timestamp of the founder deadline, filterable via backupridge_founding_offer_deadline.
+	 *
+	 * @since 1.47.1
+	 *
+	 * @return int
+	 */
+	public static function get_deadline_timestamp(): int {
+		$deadline = (int) strtotime( self::DEADLINE_UTC );
+		return (int) apply_filters( 'backupridge_founding_offer_deadline', $deadline );
+	}
+
+	/**
+	 * Whether the founder deadline has passed.
+	 *
+	 * @since 1.47.1
+	 *
+	 * @return bool
+	 */
+	public static function is_past_deadline(): bool {
+		return time() >= self::get_deadline_timestamp();
+	}
+
+	/**
 	 * Register the recurring cron hook and its callback.
+	 *
+	 * After the deadline there is nothing left to poll for: unschedule the refresh (and drop the
+	 * cached flag with it) once, instead of making a pointless twice-daily HTTP call (#1465). The
+	 * cleanup is keyed on the scheduled event so it costs no extra query on later requests.
 	 *
 	 * @since 1.35.1
 	 *
 	 * @return void
 	 */
 	public static function register(): void {
+		if ( self::is_past_deadline() ) {
+			if ( wp_next_scheduled( self::CRON_HOOK ) ) {
+				wp_clear_scheduled_hook( self::CRON_HOOK );
+				delete_transient( self::TRANSIENT_KEY );
+			}
+			return;
+		}
+
 		add_action( self::CRON_HOOK, [ __CLASS__, 'refresh' ] );
 		if ( ! wp_next_scheduled( self::CRON_HOOK ) ) {
 			wp_schedule_event( time(), 'twicedaily', self::CRON_HOOK );

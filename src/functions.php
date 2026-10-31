@@ -779,10 +779,12 @@ function backupridge_should_show_offsite_card(): bool {
 /**
  * Whether the founding-member offer campaign is currently active.
  *
- * Controls the default destination of backupridge_get_store_url(). The default consults
- * FoundingOfferFlagChecker's cached remote flag (#364) when one has been fetched, so the
- * installed base can be flipped from /get-pro to /pricing at launch via a single server-side
- * change; otherwise (no cache yet) it defaults to true, matching the offer's current state.
+ * Controls the default destination of backupridge_get_store_url(). Once the founder deadline
+ * (FoundingOfferFlagChecker::DEADLINE_UTC) has passed the default is false regardless of any
+ * cached remote value, so a stale cache or an unreachable server can't keep CTAs on /get-pro
+ * (#1465). Before the deadline the default consults FoundingOfferFlagChecker's cached remote
+ * flag (#364) when one has been fetched, so the server can still close the offer early;
+ * otherwise (no cache yet) it defaults to true.
  * Flip per-site via the `backupridge_founding_offer_active` filter (or override
  * BACKUPRIDGE_STORE_URL directly), which always has the final say over the remote value.
  *
@@ -791,8 +793,12 @@ function backupridge_should_show_offsite_card(): bool {
  * @return bool True while CTAs should route to the /get-pro offer page.
  */
 function backupridge_founding_offer_active(): bool {
-	$remote  = \BackupRidge\Core\FoundingOfferFlagChecker::get_cached_value();
-	$default = null !== $remote ? $remote : true;
+	if ( \BackupRidge\Core\FoundingOfferFlagChecker::is_past_deadline() ) {
+		$default = false;
+	} else {
+		$remote  = \BackupRidge\Core\FoundingOfferFlagChecker::get_cached_value();
+		$default = null !== $remote ? $remote : true;
+	}
 	return (bool) apply_filters( 'backupridge_founding_offer_active', $default );
 }
 

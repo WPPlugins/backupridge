@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.47.0
+Stable tag: 1.47.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,15 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.47.1 =
+**Small fixes: warnings that clear themselves, clearer messages, and the founder offer closing on time.**
+
+* Fix: The "retention cleanup failed" warning now clears by itself once that destination prunes successfully again.
+* Fix: Backup History shows the size of backups kept only at a remote destination, instead of "No files".
+* Fix: On the free version, a leftover Pro-only destination is reported as needing Pro, not as an unknown storage type.
+* Fix: After the founder offer closes on 2 November 2026, Go Pro links go to the regular pricing page, even on sites that cannot reach backupridge.com.
+* Changed: The review link no longer pre-selects a star rating.
+
 = 1.47.0 =
 **Pro can no longer be swapped for the free version by an auto-update, plus schedule and Backup Now fixes.**
 
@@ -325,11 +334,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 * Fix: Archive verification's per-component identity tracking was dropping data from components an earlier resumption slice had already finished, so the final slice of a large multi-part backup could raise a false "appear more times than expected" warning naming most of the archive, even though the archive itself was correct and complete. Identity tracking now survives every resumption slice.
 * Fix: An in-progress pre-update restore point only finishes if the browser tab that started it stays open; switching away could silently strand the update with no error. The status message now tells you to keep the tab open, and the tab title carries a warning cue for the duration.
-
-= 1.45.0 =
-**Every Pro license now unlocks every Pro feature, plus two downgrade-safety fixes.**
-
-* Changed: Every valid BackupRidge Pro license now unlocks every Pro feature, regardless of plan tier. Plans now differ only by how many sites you can license, not by feature set.
-* Fix: A site that downgraded from Pro to Free, or let its license lapse, while using GFS retention had that choice silently reinterpreted as a bare 3-backup count. Retention now fails closed to "keep everything" until the admin picks a count, with a persistent notice explaining why. Orphaned schedules from a downgrade now also surface a persistent notice instead of failing silently.
-* Fix: A schedule active before a deactivate/reactivate cycle (most commonly a Free-to-Pro upgrade) could silently never run again. Activation now reconciles cron from the persisted schedule.
-* Fix: The disk-preflight size-estimation walk could still restart a single oversized component from file 0 on retry. It now checkpoints per top-level child and time-budgets any still-incomplete component instead of stalling indefinitely.

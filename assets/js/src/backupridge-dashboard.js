@@ -2409,7 +2409,10 @@
       const durationStr = backupridgeAdmin.Dashboard.formatDuration(job.duration_seconds);
       let sizeStr = t('hostCapValueEmDash', '—');
       if (job.status === 'complete' || job.status === 'complete_with_warnings') {
-        if (job.archive_count === 0) {
+        if (job.archive_count === 0 && job.storage_status === 'remote_only') {
+          // #1199: local copy gone but remote copies remain -- show the known size, not "No files".
+          sizeStr = '<span title="' + domEscapeAttr(t('download_file_status_remote_only', 'Remote only')) + '">' + backupridgeAdmin.Dashboard.formatSize(job.size_bytes) + '</span>';
+        } else if (job.archive_count === 0) {
           sizeStr = '<span class="backupridge-text-secondary" title="' + t('noFilesFoundInComponents', 'No files found in selected components') + '">' + t('noFiles', 'No files') + '</span>';
         } else {
           sizeStr = backupridgeAdmin.Dashboard.formatSize(job.size_bytes);

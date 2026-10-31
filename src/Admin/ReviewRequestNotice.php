@@ -71,10 +71,14 @@ class ReviewRequestNotice {
 	/**
 	 * Plain link to the plugin's WP.org review page.
 	 *
+	 * No `?rate=` preselect: the form opens with no star chosen, matching the
+	 * post-purchase email ask and WP.org's guidance against pressured reviews
+	 * (#1347). `#new-post` still focuses the form.
+	 *
 	 * @since 1.34.0
 	 * @var string
 	 */
-	private const REVIEW_URL = 'https://wordpress.org/support/plugin/backupridge/reviews/?rate=5#new-post';
+	private const REVIEW_URL = 'https://wordpress.org/support/plugin/backupridge/reviews/#new-post';
 
 	/**
 	 * Whether the notice should render for the current user.
