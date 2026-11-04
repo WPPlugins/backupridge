@@ -141,6 +141,14 @@ class FileBackup {
 	private $last_checkpoint_persist_time = 0.0;
 
 	/**
+	 * The identity manifest whose size persist_checkpoints() stamps into every
+	 * checkpoint write (#1482): the component currently being archived, or null.
+	 *
+	 * @var array{path: string, key: string}|null
+	 */
+	private $identity_manifest_tracking = null;
+
+	/**
 	 * Cumulative adds that replaced an entry the open archive part already held,
 	 * rather than creating a new one (#735).
 	 *
@@ -266,6 +274,7 @@ class FileBackup {
 		$job_id                             = $job['id'] ?? '';
 		$checkpoints                        = get_option( 'backupridge_checkpoints_' . $job_id, [] );
 		$this->last_checkpoint_persist_time = 0.0;
+		$this->identity_manifest_tracking   = null;
 
 		// Record which constraint narrowed each tuning knob below its configured value, so a
 		// slow-host bundle can answer "why did this host use N-file batches" without
@@ -901,14 +910,26 @@ class FileBackup {
 			// stale identity manifest content before this slice starts appending (#885).
 			if ( 0 === $current_batch && 0 === $current_offset ) {
 				$this->reset_identity_manifest( $job, $component );
+			} elseif ( isset( $checkpoints[ self::identity_manifest_bytes_key( $component ) ] ) ) {
+				// Resuming mid-component: drop any names appended after the last committed
+				// checkpoint. A kill between a batch's manifest append and the close that
+				// persists its cursor rolls the cursor back but not the manifest; this
+				// slice re-archives those batches and would append their names a second
+				// time, which verification then reports as missing files (#1482).
+				$this->rollback_identity_manifest( $job, $component, (int) $checkpoints[ self::identity_manifest_bytes_key( $component ) ] );
 			}
+			$this->track_identity_manifest_for_checkpoints( $job, $component );
 
 			$flush_threshold       = $this->calculate_flush_threshold( $handler, $max_size_bytes );
 			$total_unflushed_bytes = 0;
 
 			for ( $i = $current_batch; $i < $batch_count; $i++ ) {
-				$persist_mid_batch = function ( int $next_file_index ) use (
+				$batch_written_paths = [];
+				$persist_mid_batch   = function ( int $next_file_index ) use (
 					&$checkpoints,
+					&$batch_written_paths,
+					$job,
+					$component,
 					$job_id,
 					$i,
 					$batch_cp_key,
@@ -916,6 +937,12 @@ class FileBackup {
 					$handler,
 					$stall_fp_arg
 				): void {
+					// Every name buffered so far was just committed by the close that
+					// precedes this call, so record it now: the manifest length stamped
+					// below must cover exactly what the persisted cursor covers (#1482).
+					$this->append_identity_manifest_entries( $job, $component, $batch_written_paths );
+					$batch_written_paths = [];
+
 					$checkpoints[ $batch_cp_key ]                 = $i;
 					$checkpoints[ $offset_cp_key ]                = $next_file_index;
 					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
@@ -3487,6 +3514,14 @@ class FileBackup {
 		if ( null !== $stall_request_fingerprint && '' !== $stall_request_fingerprint ) {
 			$checkpoints['stall_last_http_start_fingerprint'] = $stall_request_fingerprint;
 		}
+		if ( null !== $this->identity_manifest_tracking ) {
+			// Committed in the same write as the cursor, so a resume can trim the
+			// manifest back to exactly what that cursor covers (#1482).
+			\clearstatcache( true, $this->identity_manifest_tracking['path'] );
+			$checkpoints[ $this->identity_manifest_tracking['key'] ] = \file_exists( $this->identity_manifest_tracking['path'] )
+				? (int) \filesize( $this->identity_manifest_tracking['path'] )
+				: 0;
+		}
 		$checkpoints = KillForensics::stamp(
 			$checkpoints,
 			$this->resumption->get_elapsed_seconds(),
@@ -4212,6 +4247,84 @@ class FileBackup {
 	 */
 	private function reset_identity_manifest( array $job, string $component ): void {
 		$this->write_file_with_retry( $this->get_identity_manifest_path( $job, $component ), '' );
+	}
+
+	/**
+	 * Checkpoint key holding a component's committed identity-manifest length in bytes (#1482).
+	 *
+	 * @since 1.48.0
+	 *
+	 * @param string $component Component name.
+	 * @return string Checkpoint key.
+	 */
+	public static function identity_manifest_bytes_key( string $component ): string {
+		return 'identity_manifest_bytes_' . $component;
+	}
+
+	/**
+	 * Make persist_checkpoints() stamp this component's identity-manifest length into
+	 * every checkpoint write from now on (#1482).
+	 *
+	 * The cursor and the manifest are then committed in the same option write, so a
+	 * resume can tell exactly which manifest lines the persisted cursor covers.
+	 *
+	 * @since 1.48.0
+	 *
+	 * @param array<string, mixed> $job       Job configuration array.
+	 * @param string               $component Component name.
+	 * @return void
+	 */
+	private function track_identity_manifest_for_checkpoints( array $job, string $component ): void {
+		$this->identity_manifest_tracking = [
+			'path' => $this->get_identity_manifest_path( $job, $component ),
+			'key'  => self::identity_manifest_bytes_key( $component ),
+		];
+	}
+
+	/**
+	 * Trim a component's identity manifest back to the length committed with the last
+	 * persisted checkpoint (#1482).
+	 *
+	 * Names appended after that checkpoint belong to batches whose cursor never
+	 * persisted; the resuming slice re-archives those batches and appends their names
+	 * again, so keeping the old lines would track each name twice and verification
+	 * would report the second copy as a missing file. A rolling-upload watermark
+	 * (#1131) past the new end is pulled back with it, so the re-appended names are
+	 * still checked at the next part boundary.
+	 *
+	 * @since 1.48.0
+	 *
+	 * @param array<string, mixed> $job             Job configuration array.
+	 * @param string               $component       Component name.
+	 * @param int                  $committed_bytes Manifest length recorded with the last persisted checkpoint.
+	 * @return void
+	 */
+	private function rollback_identity_manifest( array $job, string $component, int $committed_bytes ): void {
+		$path = $this->get_identity_manifest_path( $job, $component );
+		\clearstatcache( true, $path );
+		if ( $committed_bytes < 0 || ! \file_exists( $path ) ) {
+			return;
+		}
+		$size = (int) \filesize( $path );
+		if ( $size > $committed_bytes ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Internal temp file, truncated in place.
+			$handle = \fopen( $path, 'r+' );
+			if ( false !== $handle ) {
+				\ftruncate( $handle, $committed_bytes );
+				\fclose( $handle );
+			}
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( \sprintf( 'identity manifest rollback component=%s from=%db to=%db (#1482)', $component, $size, $committed_bytes ) );
+			}
+		}
+
+		$watermark_path = $this->get_identity_watermark_path( $job, $component );
+		if ( \file_exists( $watermark_path ) ) {
+			$raw = \file_get_contents( $watermark_path );
+			if ( false !== $raw && (int) \trim( $raw ) > $committed_bytes ) {
+				$this->write_file_with_retry( $watermark_path, (string) $committed_bytes );
+			}
+		}
 	}
 
 	/**

@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.47.1
+Stable tag: 1.47.2
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,11 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.47.2 =
+**Fixes a false "verification failed" error on hosts that cut long backups short.**
+
+* Fix: On hosts that stop long-running requests, a complete backup could fail at the end with "Archive verification failed: … not present in the finished archive by name". Files re-added after the host stopped the backup were counted twice. Each file is now counted once, so these backups finish normally.
+
 = 1.47.1 =
 **Small fixes: warnings that clear themselves, clearer messages, and the founder offer closing on time.**
 
@@ -328,9 +333,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 **A licensing reliability fix for memory-constrained hosts.**
 
 * Fix: On hosts that enforce strict memory limits, a transient failure loading Pro licensing classes during a background update check could be misread as "not installed," skipping the safeguard that keeps the free WordPress.org build from ever being installed over an active Pro license. Update-check registration no longer depends on the class already being loaded, a failed license lookup is now treated as "still licensed," and a second, independent safeguard blocks the free package from installing over a licensed site regardless of how the first check behaves.
-
-= 1.45.1 =
-**Two reliability fixes: an archive verification false alarm, and a pre-update tab-close warning.**
-
-* Fix: Archive verification's per-component identity tracking was dropping data from components an earlier resumption slice had already finished, so the final slice of a large multi-part backup could raise a false "appear more times than expected" warning naming most of the archive, even though the archive itself was correct and complete. Identity tracking now survives every resumption slice.
-* Fix: An in-progress pre-update restore point only finishes if the browser tab that started it stays open; switching away could silently strand the update with no error. The status message now tells you to keep the tab open, and the tab title carries a warning cue for the duration.
