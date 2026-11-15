@@ -31,20 +31,20 @@ $backupridge_migration_log = array_slice( array_reverse( $backupridge_migration_
 		</thead>
 		<tbody>
 			<?php foreach ( $backupridge_migration_log as $backupridge_entry ) :
-				$backupridge_entry = (array) $backupridge_entry;
+				$backupridge_row = \BackupRidge\Migration\MigrationHistoryFormatter::to_row( (array) $backupridge_entry );
 				?>
 			<tr>
-				<td><?php echo esc_html( wp_date( get_option( 'date_format' ), (int) ( $backupridge_entry['created_at'] ?? 0 ) ) ); ?></td>
-				<td class="backupridge-migration-history__url"><?php echo esc_html( (string) ( $backupridge_entry['source_url'] ?? '—' ) ); ?></td>
-				<td class="backupridge-migration-history__url"><?php echo esc_html( (string) ( $backupridge_entry['destination_url'] ?? '—' ) ); ?></td>
-				<td><?php echo esc_html( (string) ( $backupridge_entry['method'] ?? '—' ) ); ?></td>
+				<td><?php echo esc_html( $backupridge_row['date'] ); ?></td>
+				<td class="backupridge-migration-history__url"><?php echo esc_html( $backupridge_row['source_url'] ); ?></td>
+				<td class="backupridge-migration-history__url"><?php echo esc_html( $backupridge_row['destination_url'] ); ?></td>
+				<td><?php echo esc_html( $backupridge_row['method'] ); ?></td>
 				<td>
 					<?php
-					$backupridge_status = (string) ( $backupridge_entry['status'] ?? '' );
+					$backupridge_status = $backupridge_row['status'];
 					$backupridge_status_class = 'complete' === $backupridge_status ? 'backupridge-pill--success' : 'backupridge-pill--error';
 					?>
 					<span class="backupridge-pill <?php echo esc_attr( $backupridge_status_class ); ?>">
-						<?php echo esc_html( $backupridge_status ?: '—' ); ?>
+						<?php echo esc_html( '' !== $backupridge_status ? $backupridge_status : \BackupRidge\Migration\MigrationHistoryFormatter::PLACEHOLDER ); ?>
 					</span>
 				</td>
 			</tr>

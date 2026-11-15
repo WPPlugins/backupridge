@@ -43,6 +43,8 @@ final class OptionsRowExclusion {
 		'backupridge_archive_encryption_key',
 		'backupridge_migration_key',
 		'backupridge_migration_key_expires',
+		'backupridge_migration_key_burned_hash',
+		'backupridge_migration_key_burned_expires',
 		'backupridge_cron_trigger_key',
 	];
 

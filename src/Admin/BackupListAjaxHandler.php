@@ -142,7 +142,9 @@ class BackupListAjaxHandler extends AjaxHandler {
 	 * Handle get_restore_points AJAX request (#783, part of epic #778).
 	 *
 	 * Lists completed `type => 'pre_update'` jobs -- the restore points a pre-update snapshot
-	 * (#780/#781) leaves behind -- newest first, for the dashboard's "Restore points" widget.
+	 * (#780/#781) leaves behind -- and `type => 'pre_migration'` jobs (taken before an incoming
+	 * push migration overwrites this site, #323), newest first, for the dashboard's
+	 * "Restore points" widget.
 	 * Unlike the main Backup History list, this endpoint filters server-side rather than
 	 * asking the client to sift the full job list for one type.
 	 *
@@ -156,7 +158,8 @@ class BackupListAjaxHandler extends AjaxHandler {
 		$result = $this->task_manager->list_jobs( 1, 9999 );
 		$points = [];
 		foreach ( $result['jobs'] as $job ) {
-			if ( 'pre_update' !== ( $job['type'] ?? '' ) ) {
+			$type = $job['type'] ?? '';
+			if ( 'pre_update' !== $type && 'pre_migration' !== $type ) {
 				continue;
 			}
 			$status = $job['status'] ?? '';
@@ -177,7 +180,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 	}
 
 	/**
-	 * Format a `pre_update` job for the restore-points widget.
+	 * Format a `pre_update` or `pre_migration` job for the restore-points widget.
 	 *
 	 * @since 1.34.0
 	 *
@@ -197,7 +200,9 @@ class BackupListAjaxHandler extends AjaxHandler {
 			}
 		}
 
-		$metadata = \is_array( $job['update_metadata'] ?? null ) ? $job['update_metadata'] : [];
+		$metadata  = \is_array( $job['update_metadata'] ?? null ) ? $job['update_metadata'] : [];
+		$migration = \is_array( $job['migration_metadata'] ?? null ) ? $job['migration_metadata'] : [];
+		$kind      = 'pre_migration' === ( $job['type'] ?? '' ) ? 'pre_migration' : 'pre_update';
 
 		// Authoritative pin state, mirroring format_job_for_display()'s rationale: the job
 		// record's own `pinned` field can be stale, PinManager's stem registry cannot.
@@ -214,7 +219,10 @@ class BackupListAjaxHandler extends AjaxHandler {
 			// PreUpdateSnapshotManager::request_snapshot() at creation time -- no need to
 			// reformat it here.
 			'label'              => $job['note'] ?? '',
-			'initiator'          => $metadata['initiator'] ?? 'interactive',
+			'kind'               => $kind,
+			'initiator'          => 'pre_migration' === $kind ? 'migration' : ( $metadata['initiator'] ?? 'interactive' ),
+			// Not source_url: the migration's own URL search-and-replace rewrote it to this site's URL.
+			'source_host'        => (string) ( $migration['source_host'] ?? '' ),
 			'targets'            => $metadata['targets'] ?? [],
 			'components'         => $components,
 			'includes_database'  => \in_array( 'database', $components, true ),

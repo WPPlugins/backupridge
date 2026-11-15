@@ -9,6 +9,7 @@ namespace BackupRidge\Admin;
 
 use BackupRidge\Migration\MigrationKeyManager;
 use BackupRidge\Migration\HandshakeValidator;
+use BackupRidge\Migration\MigrationHistoryFormatter;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -114,6 +115,17 @@ class MigrationAjaxHandler {
 		$log   = (array) \get_option( 'backupridge_migration_log', [] );
 		$limit = 5;
 		$log = array_slice( array_reverse( $log ), 0, $limit );
+
+		// Stored keys are kept as-is; the normalized display values (date,
+		// source_url, destination_url, method) are merged on top so any
+		// renderer reads exactly what the history table shows (issue #1496).
+		$log = array_map(
+			static function ( $entry ): array {
+				$entry = (array) $entry;
+				return array_merge( $entry, MigrationHistoryFormatter::to_row( $entry ) );
+			},
+			$log
+		);
 
 		$this->send_success( [ 'log' => $log ] );
 	}

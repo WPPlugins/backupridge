@@ -4643,6 +4643,12 @@ a.backupridge-provider-type-card--external-offer .backupridge-pill--tier {
   transition: opacity 0.3s ease, transform 0.3s ease;
 }
 
+/* `display: flex` above beats the UA's [hidden] rule, so a notice the markup or JS hides with
+   the attribute (push wizard's production warning and restore-point notice) still rendered. */
+.backupridge-notice[hidden] {
+  display: none;
+}
+
 @keyframes backupridge-notice-enter {
   from {
     opacity: 0;

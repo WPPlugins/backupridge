@@ -38,7 +38,7 @@ class SettingsManager {
 	 *
 	 * @var int
 	 */
-	public const SETTINGS_VERSION = 20;
+	public const SETTINGS_VERSION = 22;
 
 	/**
 	 * Transient key for one-time notice when a legacy absolute backup path is reset.
@@ -216,7 +216,7 @@ class SettingsManager {
 			// Download: rate limit in KB/s (0 = unlimited).
 			'download_rate_limit_kbs' => 0,
 
-			'filename_prefix'        => 'backupridge',
+			'filename_prefix'        => 'site_url',
 
 
 			// Migration settings.
@@ -755,6 +755,56 @@ class SettingsManager {
 			return;
 		}
 		$settings['email_on_scheduled_success'] = (bool) ( $settings['email_on_success'] ?? true );
+		\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
+	}
+
+	/**
+	 * Migration: seed the filename prefix history from existing job records (#1441).
+	 *
+	 * {@see \BackupRidge\Core\FilenamePrefixHistory} only starts recording at job creation
+	 * from this version on, so a site that changed its prefix earlier would still see its
+	 * older orphans as foreign. The stems of its own job records name the prefixes it used.
+	 * The current prefix is recorded too, so it stays recognized after a later change even
+	 * if no backup runs in between.
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_21(): void {
+		$settings   = \get_option( self::OPTION_KEY, [] );
+		$prefix_key = \is_array( $settings ) && \is_string( $settings['filename_prefix'] ?? null ) ? $settings['filename_prefix'] : 'backupridge';
+		\BackupRidge\Core\FilenamePrefixHistory::record( ( new \BackupRidge\Core\FilenameTemplate() )->resolve_prefix( $prefix_key ) );
+
+		try {
+			$result = ( new \BackupRidge\Core\TaskManager() )->list_jobs( 1, 100000 );
+		} catch ( \Throwable $e ) {
+			return;
+		}
+		$jobs = \is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+		\BackupRidge\Core\FilenamePrefixHistory::seed_from_jobs( $jobs );
+	}
+
+	/**
+	 * Migration: default filename_prefix becomes 'site_url' (#1392, epic #1380).
+	 *
+	 * The old default was the literal 'backupridge'. Pro drives naming through
+	 * filename_template, so long-time Pro users never touch the prefix and, after a
+	 * downgrade, got generic non-site-identifying names. An install whose stored prefix is
+	 * 'backupridge' is upgraded; a deliberate 'backupridge' choice cannot be told apart from
+	 * the untouched default, so it is upgraded too (the changelog says how to choose it
+	 * again). 'site_name' and 'site_url' are left alone.
+	 *
+	 * 'backupridge' is recorded in the prefix history first, so archives written before the
+	 * flip stay this site's own in the orphan scan (#1441).
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_22(): void {
+		$settings = \get_option( self::OPTION_KEY, [] );
+		if ( ! \is_array( $settings ) || 'backupridge' !== ( $settings['filename_prefix'] ?? null ) ) {
+			return;
+		}
+		\BackupRidge\Core\FilenamePrefixHistory::record( 'backupridge' );
+		$settings['filename_prefix'] = 'site_url';
 		\BackupRidge\Utils\OptionPersistence::persist_with_retry( self::OPTION_KEY, $settings, false );
 	}
 

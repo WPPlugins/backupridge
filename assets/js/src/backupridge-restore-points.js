@@ -1,7 +1,8 @@
 /**
  * BackupRidge - Restore points widget
  *
- * Lists pre-update snapshots (#780/#781) on the Dashboard and drives one-click rollback via
+ * Lists pre-update snapshots (#780/#781) and pre-migration restore points (#323) on the
+ * Dashboard and drives one-click rollback via
  * the existing restore path (backupridge_start_restore / backupridge_get_restore_status) --
  * see #783 (part of epic #778). This module never introduces a new restore mechanism; it
  * only surfaces the restore points and pre-fills the existing restore request with the
@@ -56,6 +57,32 @@
     return (components || []).map(function(c) {
       return COMPONENT_LABELS[c] || c;
     });
+  }
+
+  /**
+   * Confirmation text for rolling back to a restore point.
+   *
+   * A pre-migration point undoes a whole push migration; when it includes the database the
+   * user accounts revert too, so the person clicking (logged in with the *source* site's
+   * account) is about to be signed out.
+   *
+   * @param {Object} point Restore point data from backupridge_get_restore_points.
+   * @return {string}
+   */
+  function rollbackConfirmMessage(point) {
+    var componentNames = componentLabels(point.components).join(', ');
+    if ('pre_migration' === point.kind) {
+      return 'This will undo the push migration' +
+        (point.source_host ? ' from ' + point.source_host : '') + ' by restoring ' + componentNames +
+        ' to their state immediately before it. Any changes made to those areas since then will be lost.' +
+        (point.includes_database
+          ? ' User accounts will also return to how they were before the migration, so you will be logged out and need to sign in with this site\'s original login.'
+          : '') +
+        ' Continue?';
+    }
+    return 'This will restore ' + componentNames + ' to their state immediately before the update' +
+      (point.label ? ' (' + point.label + ')' : '') + '. Any changes made to those areas since then will be lost. ' +
+      'WordPress will offer the update again once you have fixed the issue. Continue?';
   }
 
   /**
@@ -130,7 +157,7 @@
 
     var labelEl = document.createElement('span');
     labelEl.className = 'backupridge-restore-point__label';
-    labelEl.textContent = point.label || 'Pre-update snapshot';
+    labelEl.textContent = point.label || ('pre_migration' === point.kind ? 'Before push migration' : 'Pre-update snapshot');
     li.appendChild(labelEl);
 
     if (point.may_include_post_update_files) {
@@ -144,7 +171,9 @@
 
     var metaEl = document.createElement('span');
     metaEl.className = 'backupridge-restore-point__meta';
-    var initiatorText = 'auto_update' === point.initiator ? 'automatic update' : 'manual update';
+    var initiatorText = 'migration' === point.initiator
+      ? 'before push migration'
+      : ('auto_update' === point.initiator ? 'automatic update' : 'manual update');
     metaEl.textContent = relativeTime(point.timestamp) + ' · ' + initiatorText;
     li.appendChild(metaEl);
 
@@ -168,15 +197,11 @@
    * @param {Element} btn   The clicked "Roll back" button.
    */
   function handleRollback(point, btn) {
-    var componentNames = componentLabels(point.components).join(', ');
     var hasCore = (point.targets || []).some(function(t) {
       return 'core' === t.type;
-    });
+    }) || ('pre_migration' === point.kind && (point.components || []).indexOf('wp_core') !== -1);
 
-    var msg = 'This will restore ' + componentNames + ' to their state immediately before the update' +
-      (point.label ? ' (' + point.label + ')' : '') + '. Any changes made to those areas since then will be lost. ' +
-      'WordPress will offer the update again once you have fixed the issue. Continue?';
-    if (!window.confirm(msg)) { // eslint-disable-line no-alert
+    if (!window.confirm(rollbackConfirmMessage(point))) { // eslint-disable-line no-alert
       return;
     }
 
@@ -250,6 +275,6 @@
 
   // Exposed for Jest coverage of the pure helpers.
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { relativeTime: relativeTime, componentLabels: componentLabels };
+    module.exports = { relativeTime: relativeTime, componentLabels: componentLabels, rollbackConfirmMessage: rollbackConfirmMessage };
   }
 })();

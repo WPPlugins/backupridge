@@ -104,7 +104,7 @@ final class RetentionPreviewBuilder {
 				if ( 'import' === ( $job['type'] ?? '' ) ) {
 					return false;
 				}
-				if ( 'pre_update' === ( $job['type'] ?? '' ) ) {
+				if ( 'pre_update' === ( $job['type'] ?? '' ) || 'pre_migration' === ( $job['type'] ?? '' ) ) {
 					return false;
 				}
 				$sid = $job['schedule_id'] ?? null;

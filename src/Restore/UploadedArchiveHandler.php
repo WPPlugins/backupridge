@@ -2,7 +2,7 @@
 /**
  * Handles uploaded backup archive for restore-from-file (REST-F-002).
  *
- * Validates and stores an uploaded backup archive (.zip) for use in restore.
+ * Validates and stores an uploaded backup archive (.zip or .wpress) for use in restore.
  *
  * @package BackupRidge
  * @since 1.0.0

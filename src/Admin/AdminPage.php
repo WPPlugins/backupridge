@@ -3198,7 +3198,7 @@ class AdminPage {
 			'file_uploaded_start_restore_short' => \__( 'File uploaded. You can start restore.', 'backupridge' ),
 			'failed_to_start_backup'     => \__( 'Failed to start backup.', 'backupridge' ),
 			'duplicate_backup_running'   => \__( 'An identical backup is already running or queued.', 'backupridge' ),
-			'restore_from_archive_hint'  => \__( 'Upload a backup archive (.zip) to restore from.', 'backupridge' ),
+			'restore_from_archive_hint'  => \__( 'Upload a backup archive (.zip, or an All-in-One WP Migration .wpress file) to restore from.', 'backupridge' ),
 
 			// Import upload (Plupload) UI.
 			'upload_not_available'       => \__( 'Upload not available.', 'backupridge' ),

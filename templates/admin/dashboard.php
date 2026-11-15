@@ -567,8 +567,8 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 			</div>
 		</div>
 
-		<!-- Section 3b: Restore points (#783, part of epic #778). Hidden until populated with
-			at least one pre-update snapshot, so sites with the feature on but no update
+		<!-- Section 3b: Restore points (#783, part of epic #778; pre-migration points #323). Hidden
+			until populated with at least one snapshot, so sites with the feature on but no update
 			history yet don't see an empty section. -->
 		<div class="backupridge-card backupridge-card--restore-points" id="backupridge-restore-points-card" style="display: none;">
 			<div class="backupridge-card__header">
@@ -578,7 +578,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 				</h2>
 			</div>
 			<p class="backupridge-card__description">
-				<?php esc_html_e( 'Snapshots taken automatically before a plugin, theme, or core update. Roll back in one click if an update causes a problem.', 'backupridge' ); ?>
+				<?php esc_html_e( 'Snapshots taken automatically before a plugin, theme, or core update, or before an incoming push migration overwrites this site. Roll back in one click if something goes wrong.', 'backupridge' ); ?>
 			</p>
 			<ul class="backupridge-restore-points-list" id="backupridge-restore-points-list" aria-live="polite"></ul>
 		</div>
@@ -917,7 +917,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 					<span class="dashicons dashicons-cloud-upload" aria-hidden="true"></span>
 					<p><?php esc_html_e( 'Drop backup files here or', 'backupridge' ); ?></p>
 					<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-upload-browse"><?php esc_html_e( 'Select Files', 'backupridge' ); ?></button>
-					<p class="backupridge-upload-zone__hint"><?php esc_html_e( 'Accepts: .zip', 'backupridge' ); ?></p>
+					<p class="backupridge-upload-zone__hint"><?php esc_html_e( 'Accepts: .zip, .wpress', 'backupridge' ); ?></p>
 				</div>
 				<div id="backupridge-upload-success-state" class="backupridge-upload-success" style="display: none;">
 					<span class="dashicons dashicons-yes-alt" aria-hidden="true"></span>
@@ -1067,8 +1067,8 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 					<div id="backupridge-restore-source-options" class="backupridge-form-group"></div>
 					<div id="backupridge-restore-upload-wrap" class="backupridge-form-group" style="display: none;">
 						<label for="backupridge-restore-upload-input"><?php esc_html_e( 'Backup archive', 'backupridge' ); ?></label>
-						<input type="file" id="backupridge-restore-upload-input" accept=".zip,application/zip,application/x-zip-compressed,application/octet-stream" aria-describedby="backupridge-restore-upload-desc">
-						<p id="backupridge-restore-upload-desc" class="backupridge-text-secondary backupridge-text-small backupridge-mt-sm"><?php esc_html_e( 'Upload a backup archive (.zip) to restore from.', 'backupridge' ); ?></p>
+						<input type="file" id="backupridge-restore-upload-input" accept=".zip,.wpress,application/zip,application/x-zip-compressed,application/octet-stream" aria-describedby="backupridge-restore-upload-desc">
+						<p id="backupridge-restore-upload-desc" class="backupridge-text-secondary backupridge-text-small backupridge-mt-sm"><?php esc_html_e( 'Upload a backup archive (.zip, or an All-in-One WP Migration .wpress file) to restore from.', 'backupridge' ); ?></p>
 					</div>
 				</div>
 				<div class="backupridge-form-group backupridge-restore-warning-box" id="backupridge-restore-incremental-warning" style="display: none;" hidden>

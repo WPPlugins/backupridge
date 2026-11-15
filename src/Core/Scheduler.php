@@ -356,6 +356,7 @@ class Scheduler {
 		\add_action( 'backupridge_backup_watchdog', [ $this, 'run_watchdog' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_old_backups' ], 10, 0 );
 		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_pre_update_snapshots' ] );
+		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_pre_migration_snapshots' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_old_failed_jobs' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_orphaned_temp_dirs' ] );
 		// Trimming the pre-update snapshot bucket right after one finalizes is NOT wired via
@@ -548,10 +549,12 @@ class Scheduler {
 				// failure is final, unlike the reconciler case below.
 				$hard_failed = false !== \get_transient( 'backupridge_hard_failed_' . $job_id );
 				// Job was likely marked failed by the stale-job reconciler while waiting
-				// for resumption. Attempt recovery: re-transition to running.
+				// for resumption. Attempt recovery: BackupEngine::execute() re-transitions it
+				// to running once it holds the job lock. Transitioning here, before the lock,
+				// let two concurrent deliveries of this event both write the job record, the
+				// lost-update hazard behind #1504/#1506.
 				if ( 'failed' === $status && ! $hard_failed && ( $job['resumption_count'] ?? 0 ) === $resumption_number ) {
 					$this->log_resumption_rejected( $job_id, $resumption_number, $status, 'recovering stale-failed job' );
-					$this->task_manager->transition_status( $job_id, 'running' );
 					// Extended idle window (10 min) so status poll does not re-fail immediately on flaky hosts.
 					\set_transient( 'backupridge_recovered_at_' . $job_id, (string) \time(), 600 );
 				} else {
@@ -1573,7 +1576,8 @@ class Scheduler {
 	 * itself trigger deletion of the site's real backups by pushing them past retention.
 	 *
 	 * `type => 'pre_update'` jobs (#780) are excluded the same way: they have their own
-	 * independent retention bucket, {@see cleanup_pre_update_snapshots()}.
+	 * independent retention bucket, {@see cleanup_pre_update_snapshots()}. So are
+	 * `type => 'pre_migration'` restore points (#323), {@see cleanup_pre_migration_snapshots()}.
 	 *
 	 *
 	 * @since 1.30.0 Routed through {@see RetentionPolicy} so GFS and count mode share one
@@ -1660,6 +1664,11 @@ class Scheduler {
 				// cleanup_pre_update_snapshots()) so a burst of plugin/theme/core updates can
 				// never push a user's real scheduled/manual backups past retention_count (#780).
 				if ( 'pre_update' === ( $j['type'] ?? '' ) ) {
+					return false;
+				}
+				// Same for pre-migration restore points (#323): a site whose retention_count is
+				// 1 would otherwise lose the only way back from a push on the next nightly run.
+				if ( 'pre_migration' === ( $j['type'] ?? '' ) ) {
 					return false;
 				}
 				$sid = $j['schedule_id'] ?? null;
@@ -1886,12 +1895,51 @@ class Scheduler {
 	 * @return void
 	 */
 	public function cleanup_pre_update_snapshots(): void {
+		$this->cleanup_snapshot_bucket(
+			'pre_update',
+			\max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_count', 3 ) ),
+			\max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_max_age_days', 30 ) )
+		);
+	}
+
+	/**
+	 * Enforce the pre-migration restore-point bucket's own retention (#323).
+	 *
+	 * Same shape as {@see cleanup_pre_update_snapshots()}: `type => 'pre_migration'` jobs are
+	 * excluded from cleanup_old_backups()'s pool, so they get their own caps --
+	 * keep-last-N (default 2, `backupridge_pre_migration_retention_count`) and max-age
+	 * (default 30 days, `backupridge_pre_migration_retention_max_age_days`). Pinned stems
+	 * are kept past both.
+	 *
+	 * @since 1.48.0
+	 *
+	 * @return void
+	 */
+	public function cleanup_pre_migration_snapshots(): void {
+		$this->cleanup_snapshot_bucket(
+			'pre_migration',
+			\max( 0, (int) \apply_filters( 'backupridge_pre_migration_retention_count', 2 ) ),
+			\max( 0, (int) \apply_filters( 'backupridge_pre_migration_retention_max_age_days', 30 ) )
+		);
+	}
+
+	/**
+	 * Apply keep-last-N + max-age caps to one snapshot job type's bucket.
+	 *
+	 * @since 1.48.0 Extracted from cleanup_pre_update_snapshots().
+	 *
+	 * @param string $type         Job type whose completed jobs form the bucket.
+	 * @param int    $keep_count   Newest N kept.
+	 * @param int    $max_age_days Older than this is deleted.
+	 * @return void
+	 */
+	private function cleanup_snapshot_bucket( string $type, int $keep_count, int $max_age_days ): void {
 		$result    = $this->task_manager->list_jobs( 1, 1000 );
 		$snapshots = \array_filter(
 			$result['jobs'],
-			static function ( $j ) {
+			static function ( $j ) use ( $type ) {
 				$s = $j['status'] ?? '';
-				return 'pre_update' === ( $j['type'] ?? '' ) && ( 'complete' === $s || 'complete_with_warnings' === $s );
+				return ( $j['type'] ?? '' ) === $type && ( 'complete' === $s || 'complete_with_warnings' === $s );
 			}
 		);
 
@@ -1911,9 +1959,7 @@ class Scheduler {
 			$protected_stems[ $pinned_stem ] = true;
 		}
 
-		$keep_count   = \max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_count', 3 ) );
-		$max_age_days = \max( 0, (int) \apply_filters( 'backupridge_pre_update_retention_max_age_days', 30 ) );
-		$cutoff       = \time() - ( $max_age_days * \DAY_IN_SECONDS );
+		$cutoff = \time() - ( $max_age_days * \DAY_IN_SECONDS );
 
 		$index = 0;
 		foreach ( $snapshots as $job_row ) {
@@ -1935,7 +1981,8 @@ class Scheduler {
 	/**
 	 * Trims the pre-update snapshot bucket immediately after a pre-update snapshot completes
 	 * (#780), so a burst of same-day plugin updates self-trims instead of waiting for the
-	 * next daily backupridge_cleanup pass.
+	 * next daily backupridge_cleanup pass. Does the same for the pre-migration bucket when
+	 * a pre-migration restore point completes (#323).
 	 *
 	 * Called directly by BackupEngine::run(), right after transition_status() persists the
 	 * job's final status -- not off the backupridge_backup_finalized hook, which fires too
@@ -1949,6 +1996,9 @@ class Scheduler {
 	public function maybe_cleanup_pre_update_snapshots( array $job ): void {
 		if ( 'pre_update' === ( $job['type'] ?? '' ) ) {
 			$this->cleanup_pre_update_snapshots();
+		}
+		if ( 'pre_migration' === ( $job['type'] ?? '' ) ) {
+			$this->cleanup_pre_migration_snapshots();
 		}
 	}
 

@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.47.2
+Stable tag: 1.48.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,17 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.48.0 =
+**Push migrations you can undo, and backups named after your site.**
+
+* New (Pro): A push migration saves a restore point on the destination first, so you can roll it back under Restore points. Update BackupRidge on the destination before pushing.
+* Fix (Pro): Push migrations work when the destination uses Plain permalinks, and an unreachable destination now gets a clear message instead of "Request failed."
+* Fix (Pro): Push migrations no longer stop at the restore step with "Another operation is currently active".
+* Fix (Pro): Migration History shows real dates and sites instead of "January 1, 1970".
+* Change: New backups are named after your site's address by default. Leftover backups under an earlier prefix can still be cleaned up.
+* Fix: The import windows say they accept `.wpress` files.
+* Fix: A backup started twice at once (for example Backup Now just as WP-Cron runs) no longer fails with "Archive is not open" or gets marked failed while it is still running.
+
 = 1.47.2 =
 **Fixes a false "verification failed" error on hosts that cut long backups short.**
 
@@ -328,8 +339,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: An update started while you switched tabs during the pre-update restore point now resumes on the next admin page load.
 * Fix: Backups whose remote copies could not be deleted are retried instead of being left behind.
 * Fix: Pro-only destinations no longer block Backup Now or Settings on Free, and several misleading warnings were quietened.
-
-= 1.45.2 =
-**A licensing reliability fix for memory-constrained hosts.**
-
-* Fix: On hosts that enforce strict memory limits, a transient failure loading Pro licensing classes during a background update check could be misread as "not installed," skipping the safeguard that keeps the free WordPress.org build from ever being installed over an active Pro license. Update-check registration no longer depends on the class already being loaded, a failed license lookup is now treated as "still licensed," and a second, independent safeguard blocks the free package from installing over a licensed site regardless of how the first check behaves.

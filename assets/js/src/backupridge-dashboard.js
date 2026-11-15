@@ -6231,7 +6231,7 @@
 
     this.resetRestoreModalLayout();
     if (backupNameEl) {
-      backupNameEl.textContent = t('restore_from_archive_hint', 'Upload a backup archive (.zip) to restore from.');
+      backupNameEl.textContent = t('restore_from_archive_hint', 'Upload a backup archive (.zip, or an All-in-One WP Migration .wpress file) to restore from.');
     }
     if (sourceSection) sourceSection.style.display = '';
     if (sourceOptionsEl) {

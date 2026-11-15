@@ -251,6 +251,19 @@ class BackupEngine {
 	public const FAILURE_NOTIFIED_TRANSIENT_PREFIX = 'backupridge_failure_notified_';
 
 	/**
+	 * Transient key prefix (suffixed with the job ID) holding a job's lock-contention
+	 * backoff window, in seconds (#1504). Kept out of the job record on purpose: the
+	 * process that writes it is by definition the one that did NOT get the lock, and
+	 * TaskManager::update_job() is a whole-record read-modify-write, so a backoff write
+	 * there could land on top of the lock holder's own concurrent write and silently
+	 * revert it (the 1.48.0-rc.1 S3 drill lost init's archive_path that way).
+	 *
+	 * @since 1.48.0
+	 * @var string
+	 */
+	public const LOCK_BACKOFF_TRANSIENT_PREFIX = 'backupridge_lock_backoff_';
+
+	/**
 	 * Constructor
 	 *
 	 * @since 1.0.0
@@ -1262,6 +1275,7 @@ class BackupEngine {
 	 *
 	 * @param string $job_id Job identifier.
 	 * @return void
+	 * @throws \Throwable When the pending/failed -> running transition cannot be persisted (lock released first).
 	 */
 	public function execute( string $job_id ): void {
 		// Step 1: Load Job.
@@ -1270,47 +1284,28 @@ class BackupEngine {
 			return; // Job not found, exit gracefully.
 		}
 
-		// Job status is already 'running' only when a previous execute() call already made
-		// the pending/failed -> running transition below and this call is therefore a
-		// resumption (self-call or WP-Cron), not the job's first slice (#523).
-		if ( 'running' === ( $job['status'] ?? '' ) ) {
-			$this->maybe_check_version_mismatch( $job );
-		}
-
-		// Step 2: Transition to running.
-		if ( 'pending' === $job['status'] || 'failed' === $job['status'] ) {
-			$this->task_manager->transition_status( $job_id, 'running' );
-			$job = $this->task_manager->get_job( $job_id );
-		}
-		if ( 'running' !== $job['status'] ) {
+		// Step 2: Only statuses this call could run get as far as the lock. Nothing before
+		// lock acquisition may write job state (#1506): TaskManager::transition_status() and
+		// update_job() both rewrite the whole job record, so a write from a process that then
+		// loses the lock race can revert whatever the lock holder persisted in between (#1504
+		// lost init's archive_path that way). The pending/failed -> running transition, the
+		// version-mismatch stamp, the trigger-throttle reset and the shutdown handler all
+		// happen below, once this process holds the lock.
+		$entry_status = (string) ( $job['status'] ?? '' );
+		if ( ! in_array( $entry_status, [ 'pending', 'failed', 'running' ], true ) ) {
 			return; // Invalid state, exit.
 		}
-
-		// Clear trigger throttles so the next pause can be kicked from any request or dashboard if needed.
-		\delete_transient( 'backupridge_status_poll_trigger_' . $job_id );
-		\delete_transient( 'backupridge_any_request_trigger_' . $job_id );
-
-		// Register shutdown handler so fatal errors (timeout, OOM, other) are handled and lock released.
-		$task_manager     = $this->task_manager;
-		$lock             = $this->lock;
-		$resumption_count = (int) ( $job['resumption_count'] ?? 0 );
-		\set_transient( 'backupridge_current_job_id', $job_id, 3600 );
-		\set_transient( 'backupridge_current_job_resumption_count', $resumption_count, 3600 );
-		\register_shutdown_function(
-			function () use ( $task_manager, $lock ): void {
-				$error      = \error_get_last();
-				$job_id     = \get_transient( 'backupridge_current_job_id' );
-				$resumption = (int) \get_transient( 'backupridge_current_job_resumption_count' );
-				ShutdownHandler::handle( $error, \is_string( $job_id ) ? $job_id : null, $resumption, $task_manager, $lock, null );
-			}
-		);
 
 		// resume_interval (a lock shouldn't be assumed stale before at least one legitimate
 		// slice's worth of time has passed) but, once contention starts, grows via the
 		// dedicated lock_backoff_interval field below rather than by overwriting
 		// resume_interval itself -- see the backoff branch's comment for why (#1372).
+		// The job record's lock_backoff_interval is only read as a fallback for a job that
+		// bounced on a pre-#1504 build; new bounces go to the transient.
+		$backoff_key    = self::LOCK_BACKOFF_TRANSIENT_PREFIX . $job_id;
+		$legacy_backoff = (int) ( $job['lock_backoff_interval'] ?? 0 );
 		$base_window    = (int) ( $job['resume_interval'] ?? 120 );
-		$backoff_window = (int) ( $job['lock_backoff_interval'] ?? 0 );
+		$backoff_window = max( (int) \get_transient( $backoff_key ), $legacy_backoff );
 		$window         = max( $base_window, $backoff_window );
 		if ( ! $this->lock->acquire( $job_id, $window ) ) {
 			// Another process still holds this job's lock; increase the backoff window and
@@ -1323,12 +1318,18 @@ class BackupEngine {
 			// actually cleared. lock_backoff_interval is a separate field so contention backoff
 			// can never leak into legitimate slice sizing, which stays governed solely by
 			// ResumptionManager::adjust_interval()'s own, more careful logic.
+			//
+			// It is a transient, not a job-record field, because this process does not hold
+			// the lock (#1504): update_job() re-reads and rewrites the whole record, so a
+			// write from here could overwrite whatever the lock holder persisted in between,
+			// e.g. init's temp_dir/archive_path, and fail the job later with "Archive is not
+			// open". Nothing on this path may write the job record.
 			$settings     = get_option( 'backupridge_settings', [] );
 			$new_interval = min(
 				$window + 120,
 				(int) ( $settings['resume_interval_max'] ?? 900 )
 			);
-			$this->task_manager->update_job( $job_id, [ 'lock_backoff_interval' => $new_interval ] );
+			\set_transient( $backoff_key, $new_interval, \DAY_IN_SECONDS );
 			$this->status->log(
 				$job_id,
 				'info',
@@ -1346,21 +1347,84 @@ class BackupEngine {
 		// than letting it linger and inflate the overlap window on some unrelated future
 		// contention episode.
 		if ( $backoff_window > 0 ) {
+			\delete_transient( $backoff_key );
+		}
+		if ( $legacy_backoff > 0 ) {
+			// Safe to write the record here: this process holds the lock.
 			$this->task_manager->update_job( $job_id, [ 'lock_backoff_interval' => 0 ] );
 		}
+
+		// Register shutdown handler so fatal errors (timeout, OOM, other) are handled and lock
+		// released. The job context is captured here rather than read back from site-global
+		// transients (#1506): those were written before the lock check, so a process that
+		// lost the race -- or one running a different job -- could repoint the lock holder's
+		// handler at the wrong job or resumption count. 'armed' is cleared on every exit
+		// below so a fatal later in the same request is never blamed on this job.
+		$task_manager = $this->task_manager;
+		$lock         = $this->lock;
+		$shutdown     = new \ArrayObject(
+			[
+				'armed'            => true,
+				'resumption_count' => (int) ( $job['resumption_count'] ?? 0 ),
+			]
+		);
+		\register_shutdown_function(
+			function () use ( $task_manager, $lock, $job_id, $shutdown ): void {
+				if ( empty( $shutdown['armed'] ) ) {
+					return;
+				}
+				ShutdownHandler::handle( \error_get_last(), $job_id, (int) $shutdown['resumption_count'], $task_manager, $lock, null );
+			}
+		);
 
 		// Reload after lock acquisition so we do not proceed with stale in-memory state.
 		// Another worker may have completed/aborted the job between the initial get_job()
 		// call and lock acquisition.
 		$job = $this->task_manager->get_job( $job_id );
-		if ( ! is_array( $job ) ) {
+		// The status must still be the one this call was dispatched for. Anything else means
+		// another worker moved the job while this one waited: it completed, was aborted, or
+		// was failed -- possibly hard-failed (#472), which must never be resurrected just
+		// because this process now sees 'failed'.
+		if ( ! is_array( $job ) || ( $job['status'] ?? '' ) !== $entry_status
+			|| ( 'failed' === $entry_status && false !== \get_transient( 'backupridge_hard_failed_' . $job_id ) ) ) {
+			$shutdown['armed'] = false;
 			$this->lock->release( $job_id );
 			return;
 		}
-		if ( 'running' !== ( $job['status'] ?? '' ) ) {
+		$shutdown['resumption_count'] = (int) ( $job['resumption_count'] ?? 0 );
+
+		// Job status is already 'running' only when a previous execute() call already made
+		// the pending/failed -> running transition below and this call is therefore a
+		// resumption (self-call or WP-Cron), not the job's first slice (#523).
+		if ( 'running' === $entry_status ) {
+			$this->maybe_check_version_mismatch( $job );
+		}
+
+		// Transition to running, now that this process holds the lock (#1506). Done before
+		// the lock, two entries that both read 'pending' would both transition: the later
+		// one either reverted the holder's first writes or threw "Invalid transition:
+		// running -> running", which Scheduler::resume_backup() turns into marking the
+		// holder's live job failed.
+		if ( 'running' !== $entry_status ) {
+			try {
+				$this->task_manager->transition_status( $job_id, 'running' );
+			} catch ( \Throwable $e ) {
+				// Leave nothing held for a job that never started this slice.
+				$shutdown['armed'] = false;
+				$this->lock->release( $job_id );
+				throw $e;
+			}
+			$job = $this->task_manager->get_job( $job_id );
+		}
+		if ( ! is_array( $job ) || 'running' !== ( $job['status'] ?? '' ) ) {
+			$shutdown['armed'] = false;
 			$this->lock->release( $job_id );
 			return;
 		}
+
+		// Clear trigger throttles so the next pause can be kicked from any request or dashboard if needed.
+		\delete_transient( 'backupridge_status_poll_trigger_' . $job_id );
+		\delete_transient( 'backupridge_any_request_trigger_' . $job_id );
 
 		// Clear watchdog retry bookkeeping only when there is real evidence this job made
 		// progress since the watchdog last restarted it (#1360) -- see
@@ -1592,7 +1656,7 @@ class BackupEngine {
 			\delete_option( 'backupridge_finalizing_' . $job_id );
 			$this->lock->release( $job_id );
 		} finally {
-			\delete_transient( 'backupridge_current_job_id' );
+			$shutdown['armed'] = false;
 		}
 	}
 

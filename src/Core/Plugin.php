@@ -646,7 +646,7 @@ class Plugin {
 			'migration/status',
 			[
 				'methods'             => 'GET',
-				'permission_callback' => [ $this, 'migration_key_permission_check' ],
+				'permission_callback' => [ $this, 'migration_status_permission_check' ],
 				'callback'            => static function ( \WP_REST_Request $req ) use ( $receiver ) {
 					$key          = (string) $req->get_header( 'x_backupridge_migration_key' );
 					$migration_id = (string) $req->get_param( 'migration_id' );
@@ -703,6 +703,24 @@ class Plugin {
 			return false;
 		}
 		return \BackupRidge\Migration\MigrationKeyManager::validate( $provided );
+	}
+
+	/**
+	 * Permission check for GET /migration/status: the live key, or a key burned within
+	 * MigrationKeyManager's status-only grace window (#323) -- the restore that burns the
+	 * key usually lands in a cron request, before the source's next status poll.
+	 *
+	 * @since 1.48.0
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 * @return bool True if key may read migration status.
+	 */
+	public function migration_status_permission_check( \WP_REST_Request $request ): bool {
+		$provided = (string) $request->get_header( 'x_backupridge_migration_key' );
+		if ( '' === $provided ) {
+			return false;
+		}
+		return \BackupRidge\Migration\MigrationKeyManager::validate_for_status( $provided );
 	}
 
 	/**

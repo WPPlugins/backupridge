@@ -3172,6 +3172,10 @@ class StorageManager {
 	 * (#422) — a stem this pattern doesn't match is never further classified as
 	 * failed/purged/partial, only 'foreign'.
 	 *
+	 * Matches the current prefix and every prefix this site wrote archives under before
+	 * ({@see \BackupRidge\Core\FilenamePrefixHistory}), so changing `filename_prefix` does
+	 * not turn the site's older orphans foreign (#1441).
+	 *
 	 * site using one will see its own archives classified 'foreign' here, which is the safe
 	 * (never-offer-bulk-delete) outcome rather than a wrong guess at an arbitrary template's
 	 * shape.
@@ -3185,20 +3189,19 @@ class StorageManager {
 	 *
 	 * @since 1.30.0
 	 *
-	 * @return string|null Regex pattern, or null when the prefix cannot be resolved.
+	 * @return string|null Regex pattern, or null when no prefix can be resolved.
 	 */
 	private function get_site_stem_pattern(): ?string {
 		$settings   = \get_option( 'backupridge_settings', [] );
 		$prefix_key = is_array( $settings ) && isset( $settings['filename_prefix'] ) && is_string( $settings['filename_prefix'] )
 			? $settings['filename_prefix']
-			: 'backupridge';
+			: (string) \BackupRidge\Admin\SettingsManager::get_defaults()['filename_prefix'];
 
 		$prefix = ( new \BackupRidge\Core\FilenameTemplate() )->resolve_prefix( $prefix_key );
-		if ( '' === $prefix ) {
-			return null;
-		}
 
-		return '/^' . preg_quote( $prefix, '/' ) . '_\d{8}_\d{6}/';
+		return \BackupRidge\Core\FilenamePrefixHistory::build_stem_pattern(
+			array_merge( [ $prefix ], \BackupRidge\Core\FilenamePrefixHistory::get() )
+		);
 	}
 
 	/**

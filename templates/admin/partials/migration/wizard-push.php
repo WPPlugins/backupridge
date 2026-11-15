@@ -193,18 +193,23 @@ if ( ! defined( 'ABSPATH' ) ) {
 				<?php endforeach; ?>
 			</fieldset>
 
+			<?php
+			$backupridge_push_settings     = (array) get_option( 'backupridge_settings', [] );
+			$backupridge_push_pre_snapshot = ! array_key_exists( 'migration_pre_snapshot_enabled', $backupridge_push_settings )
+				|| ! empty( $backupridge_push_settings['migration_pre_snapshot_enabled'] );
+			?>
 			<div class="backupridge-form-group">
 				<label class="backupridge-checkbox-label">
 					<input
 						type="checkbox"
 						id="backupridge-push-pre-snapshot"
 						data-backupridge-push-pre-snapshot
-						checked
+						<?php checked( $backupridge_push_pre_snapshot ); ?>
 					/>
-					<?php esc_html_e( 'Create pre-migration snapshot on destination (recommended)', 'backupridge' ); ?>
+					<?php esc_html_e( 'Create a restore point on the destination first (recommended)', 'backupridge' ); ?>
 				</label>
 				<p class="backupridge-form-group__help">
-					<?php esc_html_e( 'A backup is created on the destination before overwriting, so you can roll back if needed.', 'backupridge' ); ?>
+					<?php esc_html_e( 'Before anything is overwritten, the destination backs up the parts this push replaces. To undo the migration, open BackupRidge on the destination and click Roll back under Restore points. Needs extra time and disk space on the destination; if the restore point fails, nothing is overwritten.', 'backupridge' ); ?>
 				</p>
 			</div>
 
@@ -280,7 +285,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 			>
 				<p class="backupridge-migration-push-wizard__production-warning-text">
 					<strong><?php esc_html_e( 'You are pushing to a PRODUCTION site.', 'backupridge' ); ?></strong>
-					<?php esc_html_e( 'This will overwrite existing production data. This cannot be undone without the pre-migration snapshot.', 'backupridge' ); ?>
+					<?php esc_html_e( 'This will overwrite existing production data. Keep "Create a restore point on the destination first" ticked so you can roll it back.', 'backupridge' ); ?>
 				</p>
 				<div class="backupridge-form-group">
 					<label class="backupridge-form-group__label" for="backupridge-push-production-confirm">
@@ -354,6 +359,17 @@ if ( ! defined( 'ABSPATH' ) ) {
 				<?php esc_html_e( '6. Migration Complete', 'backupridge' ); ?>
 			</h3>
 			<div class="backupridge-migration-push-wizard__health-checks" data-backupridge-push-health-checks></div>
+			<div class="backupridge-notice backupridge-notice--info" data-backupridge-push-restore-point hidden>
+				<p>
+					<?php esc_html_e( 'A restore point was saved on the destination before it was overwritten. To undo this migration, sign in to the destination\'s WordPress admin (its user accounts now match this site\'s), open BackupRidge, and click Roll back under Restore points.', 'backupridge' ); ?>
+				</p>
+				<p>
+					<a href="#" target="_blank" rel="noopener" data-backupridge-push-restore-point-link hidden>
+						<?php esc_html_e( 'Open restore points on the destination', 'backupridge' ); ?>
+						<span class="dashicons dashicons-external" aria-hidden="true"></span>
+					</a>
+				</p>
+			</div>
 			<div class="backupridge-migration-push-wizard__actions">
 				<a
 					href="#"

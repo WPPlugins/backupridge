@@ -24,10 +24,19 @@
     var payload = $.extend({ nonce: nonce() }, data || {});
     $.post(backupridgeAdmin.ajaxUrl, $.extend({ action: action }, payload), function (res) {
       if (callback) callback(res);
-    }).fail(function () {
-      if (callback) callback({ success: false, data: { message: 'Request failed.' } });
+    }).fail(function (xhr) {
+      if (!callback) return;
+      // wp_send_json_error() with a 4xx/5xx status lands here; keep the server's
+      // explanation instead of hiding it behind a generic message (#1495).
+      var res = xhr && xhr.responseJSON;
+      if (res && res.data && res.data.message) {
+        callback(res);
+        return;
+      }
+      callback({ success: false, data: { message: 'Request failed.' } });
     });
   }
+  Migration.ajax = ajax;
 
   // -------------------------------------------------------------------------
   // Migration Key Panel
@@ -246,6 +255,7 @@
       staging_actions: actions,
       production_confirmation: $wizard.find('[data-backupridge-push-production-confirm]').val() || '',
       http_confirmed: $wizard.find('[data-backupridge-push-http-ack]').is(':checked') ? '1' : '',
+      pre_snapshot: $wizard.find('[data-backupridge-push-pre-snapshot]').is(':checked') ? '1' : '',
     };
   }
 
@@ -328,6 +338,20 @@
     var $view = $wizard.find('[data-backupridge-push-view-destination]');
     if (destination && $view.length) {
       $view.attr('href', destination).removeAttr('hidden');
+    }
+    // Restore point taken on the destination before it was overwritten (#323): say where
+    // the rollback lives -- the source can't trigger it (the migration key is burned).
+    var restorePoint = status && status.restore_point;
+    var $rp = $wizard.find('[data-backupridge-push-restore-point]');
+    if (restorePoint && restorePoint.job_id && $rp.length) {
+      var $rpLink = $rp.find('[data-backupridge-push-restore-point-link]');
+      if (destination) {
+        $rpLink.attr('href', destination.replace(/\/+$/, '') + '/wp-admin/admin.php?page=backupridge-dashboard&restore_point=' +
+          encodeURIComponent(restorePoint.job_id)).removeAttr('hidden');
+      }
+      $rp.removeAttr('hidden');
+    } else {
+      $rp.attr('hidden', 'hidden');
     }
     showPushStep($wizard, 'complete');
   }

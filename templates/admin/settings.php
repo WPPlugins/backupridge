@@ -597,8 +597,8 @@ defined( 'ABSPATH' ) || exit;
 							<?php esc_html_e( 'Backup filename prefix:', 'backupridge' ); ?>
 						</label>
 						<select id="backupridge-filename-prefix" name="filename_prefix" class="backupridge-input">
-							<option value="backupridge"><?php esc_html_e( 'Default (Backupridge)', 'backupridge' ); ?></option>
-							<option value="site_url"><?php esc_html_e( 'Site URL (hostname)', 'backupridge' ); ?></option>
+							<option value="site_url"><?php esc_html_e( 'Site URL (hostname, default)', 'backupridge' ); ?></option>
+							<option value="backupridge"><?php esc_html_e( 'backupridge', 'backupridge' ); ?></option>
 							<option value="site_name"><?php esc_html_e( 'Site name', 'backupridge' ); ?></option>
 						</select>
 						<p class="backupridge-form-group__help">
@@ -615,7 +615,7 @@ defined( 'ABSPATH' ) || exit;
 								'class'       => 'backupridge-offer--filename-templates',
 								'icon'        => 'dashicons-media-text',
 								'label'       => __( 'BackupRidge Pro: advanced archive naming', 'backupridge' ),
-								'description' => __( 'This WordPress.org release uses a simple backup filename prefix (default, site name, or hostname) with a fixed date and time pattern. BackupRidge Pro is a separate plugin with its own full filename template editor, extra placeholder tokens, and related options.', 'backupridge' ),
+								'description' => __( 'This WordPress.org release uses a simple backup filename prefix (hostname, site name, or "backupridge") with a fixed date and time pattern. BackupRidge Pro is a separate plugin with its own full filename template editor, extra placeholder tokens, and related options.', 'backupridge' ),
 								'features'    => array(
 									__( 'Pro ships a dedicated template field and preview separate from the free prefix picker.', 'backupridge' ),
 									__( 'Additional tokens (for example schedule and WordPress version) are available in Pro.', 'backupridge' ),

@@ -90,7 +90,7 @@ class TaskManager {
 
 
 		if ( null === $backup_name_stem ) {
-			$prefix_key       = $snapshot['filename_prefix'] ?? $settings['filename_prefix'] ?? 'backupridge';
+			$prefix_key       = $snapshot['filename_prefix'] ?? $settings['filename_prefix'] ?? (string) \BackupRidge\Admin\SettingsManager::get_defaults()['filename_prefix'];
 			$prefix           = $template_engine->resolve_prefix( $prefix_key, null, null );
 			$backup_name_stem = $template_engine->build_backup_stem( $prefix, $backup_start_time );
 		}
@@ -101,6 +101,8 @@ class TaskManager {
 		// backup_name_stem (the on-disk filename stem, used consistently by archiving,
 		// download matching, and orphan cleanup) but kept out of backup_name so the
 		// dashboard label stays clean.
+		FilenamePrefixHistory::record_from_stem( $backup_name_stem );
+
 		$archive_secret    = \bin2hex( \random_bytes( 8 ) );
 		$display_name      = $backup_name_stem;
 		$backup_name_stem .= '-' . $archive_secret;
@@ -118,7 +120,11 @@ class TaskManager {
 			// protects (targets, initiator, request time), read back by the rollback UI
 			// (#783) to render "Plugin X 1.2.3 → 1.3.0".
 			'update_metadata'      => $data['update_metadata'] ?? null,
-			'resume_token'         => $resume_token,
+			// Set only for `type => 'pre_migration'` jobs (#323): the incoming push migration
+			// this restore point protects (migration_id, source_url, request time), read back
+			// by MigrationRestoreRunner to resume the migration once the snapshot lands.
+			'migration_metadata'   => $data['migration_metadata'] ?? null,
+			'resume_token'        => $resume_token,
 			'created_at'            => \time(),
 			'updated_at'            => \time(),
 			'resumption_count'      => 0,
