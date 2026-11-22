@@ -7,6 +7,8 @@
 
 namespace BackupRidge\Admin;
 
+use BackupRidge\Restore\RestoreEngine;
+use BackupRidge\Storage\RetentionDeleteFailureMessage;
 use BackupRidge\Storage\StorageManager;
 
 
@@ -555,18 +557,49 @@ class AdminPage {
 			return;
 		}
 
-		$message = '' !== $error['provider']
-			? \sprintf(
-				/* translators: 1: storage destination name, 2: error message. */
-				\__( 'A retention cleanup pass on "%1$s" failed: %2$s. Old backups may not be pruned there until this is resolved.', 'backupridge' ),
-				$error['provider'],
-				$error['message']
-			)
-			: \sprintf(
-				/* translators: %s: error message. */
-				\__( 'A retention cleanup pass failed: %s. Old backups may not be pruned until this is resolved.', 'backupridge' ),
-				$error['message']
+		$is_delete_failure = \in_array(
+			$error['kind'],
+			[ RetentionDeleteFailureMessage::KIND_DEFERRED, RetentionDeleteFailureMessage::KIND_GAVE_UP ],
+			true
+		);
+
+		if ( $is_delete_failure ) {
+			// A complete, user-ready text (#1525): print it as-is, then the next step.
+			$details = [ $error['message'], RetentionDeleteFailureMessage::next_step() ];
+		} else {
+			// A fragment from a provider or the engine: wrap it, without doubling its own period.
+			$fragment = \rtrim( $error['message'], " \t.!?" );
+			$details  = [
+				'' !== $error['provider']
+					? \sprintf(
+						/* translators: 1: storage destination name, 2: error message. */
+						\__( 'A retention cleanup pass on "%1$s" failed: %2$s. Old backups may not be pruned there until this is resolved.', 'backupridge' ),
+						$error['provider'],
+						$fragment
+					)
+					: \sprintf(
+						/* translators: %s: error message. */
+						\__( 'A retention cleanup pass failed: %s. Old backups may not be pruned until this is resolved.', 'backupridge' ),
+						$fragment
+					),
+			];
+		}
+
+		if ( RetentionDeleteFailureMessage::KIND_GAVE_UP === $error['kind'] && '' !== $error['provider'] ) {
+			$title = \sprintf(
+				/* translators: %s: storage destination name. */
+				\__( 'BackupRidge: stopped deleting expired backups from %s', 'backupridge' ),
+				$error['provider']
 			);
+		} elseif ( '' !== $error['provider'] ) {
+			$title = \sprintf(
+				/* translators: %s: storage destination name. */
+				\__( 'BackupRidge: retention cleanup failed on %s', 'backupridge' ),
+				$error['provider']
+			);
+		} else {
+			$title = \__( 'BackupRidge: retention cleanup failed', 'backupridge' );
+		}
 
 		$dismiss_url = \wp_nonce_url(
 			\add_query_arg( 'backupridge_dismiss_retention_error', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
@@ -574,19 +607,26 @@ class AdminPage {
 		);
 		\BackupRidge\Admin\NoticeRenderer::render(
 			[
-				'title'       => '' !== $error['provider']
-					? \sprintf(
-						/* translators: %s: storage destination name. */
-						\__( 'BackupRidge: retention cleanup failed on %s', 'backupridge' ),
-						$error['provider']
-					)
-					: \__( 'BackupRidge: retention cleanup failed', 'backupridge' ),
+				'title'       => $title,
 				'severity'    => 'warning',
 				'dismissible' => true,
 				'class'       => 'backupridge-retention-error-notice',
-				'details'     => $message,
+				'details'     => $details,
 				'recorded_at' => $error['time'],
 				'actions'     => [
+					[
+						'label'   => \__( 'Open Remote Storage', 'backupridge' ),
+						'url'     => \admin_url( 'admin.php?page=backupridge-storage' ),
+						'primary' => true,
+					],
+					[
+						'label' => \__( 'Learn more', 'backupridge' ),
+						'url'   => RetentionDeleteFailureMessage::learn_more_url(),
+						'attrs' => [
+							'target' => '_blank',
+							'rel'    => 'noopener noreferrer',
+						],
+					],
 					[
 						'label' => \__( 'Dismiss', 'backupridge' ),
 						'url'   => $dismiss_url,
@@ -1755,6 +1795,8 @@ class AdminPage {
 			'nonce'           => \wp_create_nonce( 'backupridge_nonce' ),
 			'migrationNonce'  => \wp_create_nonce( 'backupridge_migration_nonce' ),
 			'i18n'            => $this->get_js_translations(),
+			'restoreHeartbeatWarningSeconds' => RestoreEngine::HEARTBEAT_WARNING_SECONDS,
+			'restoreOpaqueHeartbeatWarningSeconds' => RestoreEngine::OPAQUE_HEARTBEAT_WARNING_SECONDS,
 			'settings'        => $this->get_js_settings(),
 			'adminNav'    => [
 				'dashboard' => \admin_url( 'admin.php?page=backupridge-dashboard' ),
@@ -2688,6 +2730,7 @@ class AdminPage {
 			'downloadPreparing'          => \__( 'Preparing download…', 'backupridge' ),
 
 			// Restore modal UX (progress, stuck detection, completion).
+			'restoreHeartbeatStale'      => \__( 'We haven’t received a restore update recently. The restore may still be running. Check the restore log before trying again.', 'backupridge' ),
 			'restoreStuckSlow'           => \__( 'Restore is taking longer than expected. It may still be running.', 'backupridge' ),
 			'restoreStuckLog'            => \__( 'Check your server error log or the JSON status file under wp-content/uploads/backupridge/ (restore-status-*.json).', 'backupridge' ),
 			'restoreCompletedWithWarnings' => \__( 'Completed with warnings', 'backupridge' ),

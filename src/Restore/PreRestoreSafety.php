@@ -36,14 +36,22 @@ class PreRestoreSafety {
 	 * @param DatabaseBackup $db_backup Database backup instance (for export).
 	 * @param string         $job_id    Job ID (restore context; used only for logging).
 	 * @param string         $backupridge_dir   Plugin base directory (e.g. wp-content/backupridge).
+	 * @param callable|null  $heartbeat Optional callback from the PHP exporter while it runs.
 	 * @return string Path to the created snapshot file.
 	 * @throws \RuntimeException If export fails.
 	 */
-	public static function create_pre_restore_snapshot( DatabaseBackup $db_backup, string $job_id, string $backupridge_dir ): string {
+	public static function create_pre_restore_snapshot( DatabaseBackup $db_backup, string $job_id, string $backupridge_dir, ?callable $heartbeat = null ): string {
 		$timestamp = gmdate( 'Y-m-d-H-i-s' );
 		$path      = $backupridge_dir . '/pre-restore-' . $timestamp . '.sql';
 		$export_id = 'backupridge-pre-restore-' . $job_id . '-' . $timestamp;
-		return $db_backup->export( $export_id, $path );
+		$check     = null;
+		if ( null !== $heartbeat ) {
+			$check = static function () use ( $heartbeat ): bool {
+				$heartbeat();
+				return false;
+			};
+		}
+		return $db_backup->export( $export_id, $path, [], $check );
 	}
 
 	/**

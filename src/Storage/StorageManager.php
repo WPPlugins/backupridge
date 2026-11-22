@@ -295,6 +295,15 @@ class StorageManager {
 	 * still has failures once its in-slice attempts are spent is handed to `$defer_retry` for
 	 * up to `provider_upload_max_rounds` further rounds — one resumption slice apart, which is
 	 * both the retry vehicle and the backoff — before it is recorded as terminally failed.
+	 * The attempts a round has spent are persisted as they fail (`attempts_<id>`, #1523), so a
+	 * slice that yields between attempts does not reset them, and the first attempt of a slice
+	 * continues the previous slice's checkpoints rather than retrying. A slice that the deadline
+	 * cuts between parts, with real part failures and no part landed for the destination, spends
+	 * its attempt too (on the round's last attempt the pass ends there and the round is recorded).
+	 * So a destination that fails every part reaches failed_* within about
+	 * (max_retries + 1) x (max_rounds + 1) slices, as long as each slice gets as far as one part
+	 * failing: however long the pass, but not when something before the first part (such as a
+	 * slow quota pre-flight) uses up the whole slice. That case still ends in a stall abort.
 	 *
 	 * @since 1.0.0
 	 *
@@ -554,8 +563,35 @@ class StorageManager {
 					}
 				}
 
-				for ( $attempt = 0; $attempt <= $p_max_retries; $attempt++ ) {
-					if ( $attempt > 0 ) {
+				// Attempts this round already spent in earlier slices (#1523). The slice check
+				// before each retry yields *between* attempts, before the round logic below is
+				// reached, so without this a host whose slice fits two failing passes but not
+				// three restarted every slice at attempt 0: the round never advanced, failed_*
+				// was never written, and the stall detector aborted the whole job, dropping the
+				// destinations that had succeeded.
+				$per_round     = \max( 0, $p_max_retries ) + 1;
+				$attempts_key  = 'attempts_' . $provider_id;
+				$error_key     = 'attempt_error_' . $provider_id;
+				$first_attempt = \min( \max( 0, (int) ( $upload_state[ $attempts_key ] ?? 0 ) ), $per_round );
+				if ( $first_attempt >= $per_round ) {
+					// The round's last attempt was spent in an earlier slice that ended before the
+					// round could be recorded (cut mid-part, or killed). Go straight to the round
+					// logic below with that attempt's error rather than re-running it.
+					$last_exception = new \RuntimeException( (string) ( $upload_state[ $error_key ] ?? \__( 'Unknown error.', 'backupridge' ) ) );
+				}
+				// Whether a part of this destination landed in this request. A slice cut short
+				// with real part failures and nothing landed still spends the attempt (#1523).
+				$landed_this_slice = false;
+				// Set when the slice deadline cuts a pass between parts. The hand-off itself is
+				// made after the attempt loop, outside the attempt's try (see there).
+				$cut_for_slice = false;
+
+				for ( $attempt = $first_attempt; $attempt < $per_round; $attempt++ ) {
+					// The first attempt of a slice continues where the previous slice stopped: it
+					// is not a retry, so it must not abort the checkpoints that slice saved (a
+					// part spanning slices would restart from byte 0 every slice) or delete a
+					// completion-backoff checkpoint whose backoff has expired (#1041).
+					if ( $attempt > $first_attempt ) {
 						\do_action( 'backupridge_provider_upload_retry', $provider_id, $attempt, $last_exception, $job );
 						// Yield before sleeping when the slice is already spent. This prevents
 						// the retry delay from consuming the remaining budget and allows the next
@@ -619,6 +655,30 @@ class StorageManager {
 								continue;
 							}
 
+							// Slice deadline between parts (#1523). The uploader only checks it inside
+							// its chunk loop, so a pass whose parts fail before that loop (token,
+							// connect or initiate failing slowly) ran past the deadline. A slice
+							// cut here with real failures and nothing landed spends this attempt;
+							// on the round's last attempt the pass ends instead, so the round is
+							// recorded in this slice rather than never.
+							if ( null !== $resumption_check && $this->uploader->is_slice_deadline_reached() ) {
+								if ( ! $landed_this_slice && count( $part_failures ) > $deferred_part_failures ) {
+									if ( $attempt + 1 >= $per_round ) {
+										break;
+									}
+									$this->record_spent_attempt(
+										$state_option,
+										$provider_id,
+										$attempt + 1,
+										$per_round,
+										$this->format_part_failure_message( $part_failures, count( $completed_set ), $archive_total ),
+										$job
+									);
+								}
+								$cut_for_slice = true;
+								break;
+							}
+
 							if ( \function_exists( 'backupridge_debug_log' ) ) {
 								\backupridge_debug_log(
 									\sprintf(
@@ -660,6 +720,8 @@ class StorageManager {
 							);
 
 							$archive_started = \microtime( true );
+							$cp_key          = 'upload_' . \md5( $provider_id . '|' . $remote );
+							$offset_before   = (int) ( ( \get_option( $state_option, [] )[ $cp_key ]['offset'] ?? 0 ) );
 							try {
 								$this->uploader->upload(
 									$job['id'],
@@ -676,7 +738,24 @@ class StorageManager {
 								);
 							} catch ( ResumptionRequiredException | BackupAbortedException $e ) {
 								// Slice hand-off and abort are control flow, not part failures:
-								// they must unwind so the caller can reschedule or stop.
+								// they must unwind so the caller can reschedule or stop. A hand-off
+								// from inside the uploader before this part moved, after real
+								// failures and with nothing landed, still spends the attempt
+								// (#1523); the next slice then records the round if it was the last.
+								if ( $e instanceof ResumptionRequiredException
+									&& ! $landed_this_slice
+									&& count( $part_failures ) > $deferred_part_failures
+									&& (int) ( ( \get_option( $state_option, [] )[ $cp_key ]['offset'] ?? 0 ) ) <= $offset_before
+								) {
+									$this->record_spent_attempt(
+										$state_option,
+										$provider_id,
+										$attempt + 1,
+										$per_round,
+										$this->format_part_failure_message( $part_failures, count( $completed_set ), $archive_total ),
+										$job
+									);
+								}
 								throw $e;
 							} catch ( ChunkedUploadCompletionDeferredException $deferred ) {
 								// Multipart completion is backing off, not permanently failed
@@ -735,6 +814,7 @@ class StorageManager {
 							$completed_set[]                = $archive_path;
 							$upload_state[ $completed_key ] = $completed_set;
 							OptionPersistence::persist_with_retry( $state_option, $upload_state, false );
+							$landed_this_slice = true;
 
 							// Per-part upload sample for the #689 part-size objective: wall time
 							// vs part size, whose fitted intercept is the per-part fixed overhead
@@ -775,6 +855,10 @@ class StorageManager {
 							}
 						}
 
+						if ( $cut_for_slice ) {
+							break;
+						}
+
 						// Some parts did not make it. The attempt failed, but every part that did
 						// land is already in completed_set and persisted, so the next attempt (and
 						// the next round, and the post-job push) resumes from what is missing
@@ -784,6 +868,11 @@ class StorageManager {
 							$last_exception             = new \RuntimeException(
 								$this->format_part_failure_message( $part_failures, count( $completed_set ), $archive_total )
 							);
+							// A pass that only met completion backoffs is not a failure and
+							// must not spend the destination's budget (#1041).
+							if ( ! $last_attempt_deferred_only ) {
+								$this->record_spent_attempt( $state_option, $provider_id, $attempt + 1, $per_round, $last_exception->getMessage(), $job );
+							}
 							continue;
 						}
 
@@ -842,7 +931,18 @@ class StorageManager {
 							);
 						}
 						$last_exception = $e;
+						$this->record_spent_attempt( $state_option, $provider_id, $attempt + 1, $per_round, $e->getMessage(), $job );
 					}
+				}
+
+				if ( $cut_for_slice ) {
+					// Hand the slice off here, outside the attempt's try. The caller's check
+					// schedules the next slice and throws; when the stall detector fires it throws
+					// a plain RuntimeException instead, which inside the try would be caught as a
+					// failed attempt, spend budget, record activity and reset the detector, so a
+					// job that logged "aborting" would carry on (#1523 review).
+					$resumption_check();
+					throw new ResumptionRequiredException( 'Yielding slice before next part.' );
 				}
 
 				if ( ! $succeeded && $last_attempt_deferred_only ) {
@@ -901,6 +1001,9 @@ class StorageManager {
 					$round      = (int) ( $fail_state[ $rounds_key ] ?? 0 ) + 1;
 					$max_rounds = (int) ( $p_settings['provider_upload_max_rounds'] ?? self::DEFAULT_UPLOAD_MAX_ROUNDS );
 					$can_defer  = null !== $defer_retry && $round <= $max_rounds;
+					// This round's attempts are spent: the next round (if any) starts with a
+					// full set, and a terminal failure needs no counter (#1523).
+					unset( $fail_state[ $attempts_key ], $fail_state[ $error_key ] );
 
 					if ( $can_defer ) {
 						$fail_state[ $rounds_key ] = $round;
@@ -1031,9 +1134,10 @@ class StorageManager {
 				}
 				foreach ( array_keys( $final_state ) as $key ) {
 					// Drop failed_* (terminal failures), started_* (resume-vs-start markers,
-					// #273) and rounds_* (cross-resumption retry budget, #600) on a clean run so
-					// a re-run begins fresh.
-					if ( is_string( $key ) && ( str_starts_with( $key, 'failed_' ) || str_starts_with( $key, 'started_' ) || str_starts_with( $key, 'rounds_' ) ) ) {
+					// #273), rounds_* (cross-resumption retry budget, #600) and attempts_*
+					// / attempt_error_* (attempts spent in the current round, #1523) on a clean
+					// run so a re-run begins fresh.
+					if ( is_string( $key ) && ( str_starts_with( $key, 'failed_' ) || str_starts_with( $key, 'started_' ) || str_starts_with( $key, 'rounds_' ) || str_starts_with( $key, 'attempts_' ) || str_starts_with( $key, 'attempt_error_' ) ) ) {
 						unset( $final_state[ $key ] );
 					}
 				}
@@ -1046,6 +1150,39 @@ class StorageManager {
 		}
 
 		return $results;
+	}
+
+	/**
+	 * Persist how many of the current round's attempts a destination has spent (#1523), and
+	 * announce it.
+	 *
+	 * Written as soon as an attempt fails, so a slice yield before the next attempt cannot
+	 * hand the destination a fresh set of attempts. The `backupridge_upload_provider_attempt_spent`
+	 * action is how the caller learns the destination moved towards a terminal state even though
+	 * no part landed: BackupEngine counts it as activity, so the stall detector does not abort a
+	 * job whose only problem is one destination working through a bounded retry budget.
+	 *
+	 * @since 1.49.0
+	 *
+	 * @param string               $state_option Upload-state option name.
+	 * @param string               $provider_id  Destination ID.
+	 * @param int                  $spent        Attempts spent in this round, including the one that just failed.
+	 * @param int                  $per_round    Attempts a round allows (provider_upload_max_retries + 1).
+	 * @param string               $message      The attempt's failure message, kept for a slice that has to record the round.
+	 * @param array<string, mixed> $job          Job data.
+	 * @return void
+	 */
+	private function record_spent_attempt( string $state_option, string $provider_id, int $spent, int $per_round, string $message, array $job ): void {
+		$state = \get_option( $state_option, [] );
+		$state = \is_array( $state ) ? $state : [];
+		if ( (int) ( $state[ 'attempts_' . $provider_id ] ?? 0 ) >= $spent ) {
+			return; // Already recorded (a cut slice whose pass then ran to its end).
+		}
+		$state[ 'attempts_' . $provider_id ]      = $spent;
+		$state[ 'attempt_error_' . $provider_id ] = $message;
+		OptionPersistence::persist_with_retry( $state_option, $state, false );
+
+		\do_action( 'backupridge_upload_provider_attempt_spent', $provider_id, $spent, $per_round, $job );
 	}
 
 	/**
@@ -1233,6 +1370,52 @@ class StorageManager {
 	public function get_configured_providers(): array {
 		$settings = \get_option( 'backupridge_settings', [] );
 		return $settings['storage_providers'] ?? [];
+	}
+
+	/**
+	 * Display name of a configured destination, for messages. Never the provider ID: falls back
+	 * to the configured type, then to a generic label (#1525).
+	 *
+	 * @since 1.49.0
+	 *
+	 * @param string $provider_id Provider ID.
+	 * @return string
+	 */
+	public function get_destination_name( string $provider_id ): string {
+		$config = $this->get_configured_providers()[ $provider_id ] ?? null;
+		if ( \is_array( $config ) ) {
+			$name = isset( $config['name'] ) && \is_string( $config['name'] ) ? \trim( $config['name'] ) : '';
+			if ( '' !== $name ) {
+				return $name;
+			}
+			$type = isset( $config['type'] ) && \is_string( $config['type'] ) ? \trim( $config['type'] ) : '';
+			if ( '' !== $type ) {
+				return $type;
+			}
+		}
+		return \__( 'a storage destination', 'backupridge' );
+	}
+
+	/**
+	 * Provider instance for a configured destination, or null when it is not configured or cannot
+	 * be built (unknown type, broken credentials). Lets callers pass the provider to
+	 * `backupridge_retention_error` so the notice names it and recovery clears it (#1525).
+	 *
+	 * @since 1.49.0
+	 *
+	 * @param string $provider_id Provider ID.
+	 * @return AbstractProvider|null
+	 */
+	public function get_provider_instance( string $provider_id ): ?AbstractProvider {
+		$config = $this->get_configured_providers()[ $provider_id ] ?? null;
+		if ( ! \is_array( $config ) ) {
+			return null;
+		}
+		try {
+			return $this->instantiate_provider( $config );
+		} catch ( \Throwable $e ) {
+			return null;
+		}
 	}
 
 	/**
@@ -2080,9 +2263,14 @@ class StorageManager {
 	 * @since 1.30.0
 	 * @since 1.45.3 Returns the IDs of destinations that could not be fully cleaned (#1422).
 	 *
+	 * @since 1.49.0 Returns provider ID => the provider's own error instead of a list of IDs (#1525).
+	 *
 	 * @param string             $stem         Archive stem (backup_name_stem, without part suffix or extension).
 	 * @param array<int, string> $destinations Provider IDs the job uploaded to (job['remote_destinations']).
-	 * @return array<int, string> Provider IDs whose remote copies could not be deleted; empty when all succeeded or were skipped.
+	 * @return array<string, string> Failed provider ID => the first error message that provider raised (raw:
+	 *                               sanitise before showing it, see
+	 *                               {@see RetentionDeleteFailureMessage::sanitize_reason()}); empty when all
+	 *                               succeeded or were skipped.
 	 */
 	public function delete_remote_archives_for_stem( string $stem, array $destinations ): array {
 		if ( '' === $stem || empty( $destinations ) ) {
@@ -2118,7 +2306,7 @@ class StorageManager {
 						)
 					);
 				}
-				$failed[] = $provider_id;
+				$failed[ $provider_id ] = $e->getMessage();
 				continue;
 			}
 
@@ -2143,8 +2331,8 @@ class StorageManager {
 							)
 						);
 					}
-					if ( ! \in_array( $provider_id, $failed, true ) ) {
-						$failed[] = $provider_id;
+					if ( ! isset( $failed[ $provider_id ] ) ) {
+						$failed[ $provider_id ] = $e->getMessage();
 					}
 				}
 			}

@@ -35,6 +35,8 @@ class RestoreAjaxHandler extends AjaxHandler {
 	public function register_hooks(): void {
 		\add_action( 'wp_ajax_backupridge_start_restore', [ $this, 'handle_start_restore' ] );
 		\add_action( 'wp_ajax_backupridge_get_restore_status', [ $this, 'handle_get_restore_status' ] );
+		\add_action( 'wp_ajax_backupridge_continue_database_restore', [ $this, 'handle_continue_database_restore' ] );
+		\add_action( 'wp_ajax_nopriv_backupridge_continue_database_restore', [ $this, 'handle_continue_database_restore' ] );
 		\add_action( 'wp_ajax_backupridge_check_restore_availability', [ $this, 'handle_check_restore_availability' ] );
 		\add_action( 'wp_ajax_backupridge_upload_restore_archive', [ $this, 'handle_upload_restore_archive' ] );
 		\add_action( 'wp_ajax_backupridge_search_replace', [ $this, 'handle_search_replace' ] );
@@ -173,6 +175,11 @@ class RestoreAjaxHandler extends AjaxHandler {
 		}
 		$status_url = RestoreEngine::get_restore_status_url( $job_id );
 		$data       = [ 'job_id' => $job_id ];
+		if ( \in_array( 'database', $components, true ) ) {
+			$token                                = \bin2hex( \random_bytes( 32 ) );
+			$source_options['continuation_token'] = $token;
+			$data['continuation_token']           = $token;
+		}
 		if ( '' !== $status_url ) {
 			$data['status_url'] = $status_url;
 		}
@@ -186,6 +193,21 @@ class RestoreAjaxHandler extends AjaxHandler {
 		$this->close_connection();
 
 		$this->run_restore_engine_safely( $job_id, $components, $source_options, $job_override );
+	}
+
+	/**
+	 * Advance a database restore using the secret issued at the authenticated start.
+	 *
+	 * The restore can replace both the admin session and the user who started it.
+	 */
+	public function handle_continue_database_restore(): void {
+		$job   = \sanitize_text_field( \wp_unslash( $_POST['job_id'] ?? '' ) );
+		$token = \sanitize_text_field( \wp_unslash( $_POST['continuation_token'] ?? '' ) );
+		if ( '' !== $job && $this->create_restore_engine()->continue_database_restore( $job, $token ) ) {
+			$this->send_success( RestoreEngine::get_restore_status( $job ) );
+			return;
+		}
+		$this->send_error( \__( 'No active database restore was found.', 'backupridge' ), 404 );
 	}
 
 	/**

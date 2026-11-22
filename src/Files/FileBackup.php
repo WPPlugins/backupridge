@@ -1321,6 +1321,12 @@ class FileBackup {
 						$db_embed_part_index
 					);
 
+					// The chunk's end_batch() may have split to a new part. Every persist
+					// below must carry the part the handler is on now, or the next slice
+					// reopens the part the embed started on and loses track of the parts
+					// written since -- the same rule every files-phase persist follows.
+					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
+
 					if ( ! $chunk_written ) {
 						// Do not advance offset/part_index: retry the same range next slice.
 						// Deliberately does not call record_activity() here — a chunk that

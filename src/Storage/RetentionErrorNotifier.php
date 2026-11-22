@@ -49,7 +49,7 @@ class RetentionErrorNotifier {
 	 * @return void
 	 */
 	public static function register_hooks(): void {
-		\add_action( 'backupridge_retention_error', [ self::class, 'record' ], 10, 2 );
+		\add_action( 'backupridge_retention_error', [ self::class, 'record' ], 10, 3 );
 	}
 
 	/**
@@ -60,14 +60,21 @@ class RetentionErrorNotifier {
 	 * @param string                $message  Error message.
 	 * @param AbstractProvider|null $provider Destination the error occurred on, or null when
 	 *                                        the failure isn't scoped to one provider.
+	 * @param array<string, string> $context  Optional. `kind`: a {@see RetentionDeleteFailureMessage}
+	 *                                        KIND_* constant, meaning $message is a complete,
+	 *                                        user-ready text the notice prints as-is (#1525).
+	 *                                        `destination`: display name to use when no $provider
+	 *                                        object could be built.
 	 * @return void
 	 */
-	public static function record( string $message, ?AbstractProvider $provider = null ): void {
+	public static function record( string $message, ?AbstractProvider $provider = null, array $context = [] ): void {
+		$destination = null !== $provider ? $provider->get_display_name() : (string) ( $context['destination'] ?? '' );
 		\set_transient(
 			self::TRANSIENT_KEY,
 			[
 				'message'  => $message,
-				'provider' => null !== $provider ? $provider->get_display_name() : '',
+				'provider' => $destination,
+				'kind'     => (string) ( $context['kind'] ?? '' ),
 				'time'     => \time(),
 			],
 			self::TRANSIENT_TTL
@@ -79,7 +86,7 @@ class RetentionErrorNotifier {
 	 *
 	 * @since 1.35.2
 	 *
-	 * @return array{message: string, provider: string, time: int}|null
+	 * @return array{message: string, provider: string, kind: string, time: int}|null
 	 */
 	public static function get_last_error(): ?array {
 		$stored = \get_transient( self::TRANSIENT_KEY );
@@ -90,6 +97,7 @@ class RetentionErrorNotifier {
 		return [
 			'message'  => (string) $stored['message'],
 			'provider' => isset( $stored['provider'] ) ? (string) $stored['provider'] : '',
+			'kind'     => isset( $stored['kind'] ) ? (string) $stored['kind'] : '',
 			'time'     => (int) $stored['time'],
 		];
 	}

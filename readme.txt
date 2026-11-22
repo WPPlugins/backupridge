@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.48.0
+Stable tag: 1.49.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,16 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.49.0 =
+**Large restores that finish on strict hosts, and a restore screen that tells you what is happening.**
+
+* Fix: Database restores run in short steps and switch to the new database only once it is ready, so large restores finish on hosts that stop long requests. Temporary database errors are retried.
+* Fix: Restoring to a different address updates links in batches and resumes if the host stops a request.
+* Fix: The restore screen shows database progress, says when a restore may still be running, and shows the reason if PHP stopped it.
+* Fix: If one backup destination fails every upload, the backup now finishes with a warning and keeps the copies on the other destinations, instead of failing as "stalled".
+* Fix: The "retention cleanup failed" notice names the destination, shows its error and links to the troubleshooting page.
+* Fix: Backups with a small maximum archive part size no longer fail verification with database parts missing.
+
 = 1.48.0 =
 **Push migrations you can undo, and backups named after your site.**
 
@@ -329,13 +339,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: Moving a Pro license to a new site works in one step.
 * Fix: After switching back to Pro, destinations the free version marked unavailable are re-tested automatically.
 * Changed: New sites no longer get a success email for every scheduled backup. Existing sites keep their current behaviour.
-
-= 1.46.0 =
-**Clean up leftover remote backups, clearer notices, and smoother Pro-to-Free downgrades.**
-
-* New: "Delete all leftover backups" under Storage clears backups a destination still holds that BackupRidge no longer tracks, showing how many and how much space first. Pinned and ignored backups are never touched.
-* New: After a Pro-to-Free downgrade, notices explain which Pro settings are inactive and flag a leftover Pro license. Encrypted backups are labelled, with a clear message and key download on Free.
-* Improved: Admin notices share one compact layout with details behind a toggle.
-* Fix: An update started while you switched tabs during the pre-update restore point now resumes on the next admin page load.
-* Fix: Backups whose remote copies could not be deleted are retried instead of being left behind.
-* Fix: Pro-only destinations no longer block Backup Now or Settings on Free, and several misleading warnings were quietened.

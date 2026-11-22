@@ -66,12 +66,13 @@ class RemoteArchiveDownloader {
 	 *
 	 * @param array<string, mixed> $job         Job data (remote_archives, manifest.checksums, id).
 	 * @param string               $provider_id Provider ID to download from.
-	 * @param callable|null        $on_progress Optional. Progress callback (downloaded_bytes, total_bytes, file_index, file_count).
+	 * @param callable|null        $on_progress  Optional. Progress callback (downloaded_bytes, total_bytes, file_index, file_count).
+	 * @param callable|null        $on_heartbeat Optional callback while HTTP download work is running.
 	 * @return array<int, string> Local temp paths of downloaded archives (same order as job['archives']).
 	 * @throws \RuntimeException If provider not found, remote_archives missing, or download/checksum fails.
 	 * @throws \Throwable Rethrown from provider or filesystem operations.
 	 */
-	public function download( array $job, string $provider_id, ?callable $on_progress = null ): array {
+	public function download( array $job, string $provider_id, ?callable $on_progress = null, ?callable $on_heartbeat = null ): array {
 		$remote_paths = $job['remote_archives'][ $provider_id ] ?? null;
 		if ( ! is_array( $remote_paths ) || empty( $remote_paths ) ) {
 			throw new \RuntimeException(
@@ -118,7 +119,7 @@ class RemoteArchiveDownloader {
 				if ( is_callable( $on_progress ) ) {
 					$on_progress( 0, 0, $index, $file_count );
 				}
-				$ok = $provider->download_file( $remote_path, $local_path );
+				$ok = $this->download_file( $provider, $remote_path, $local_path, $on_heartbeat );
 				if ( ! $ok ) {
 					$this->cleanup_download_dir( $extract_base );
 					throw new \RuntimeException(
@@ -196,11 +197,12 @@ class RemoteArchiveDownloader {
 	 *                                           part downloads and verifies; must finish using the file (e.g. extract
 	 *                                           it) before returning -- it is deleted immediately afterward.
 	 * @param callable|null        $on_progress  Optional. Progress callback (downloaded_bytes, total_bytes, file_index, file_count).
+	 * @param callable|null        $on_heartbeat Optional callback while HTTP download work is running.
 	 * @return void
 	 * @throws \RuntimeException If provider not found, remote_archives missing, or download/checksum fails.
 	 * @throws \Throwable Rethrown from provider, filesystem operations, or $process_part.
 	 */
-	public function download_streaming( array $job, string $provider_id, callable $process_part, ?callable $on_progress = null ): void {
+	public function download_streaming( array $job, string $provider_id, callable $process_part, ?callable $on_progress = null, ?callable $on_heartbeat = null ): void {
 		$remote_paths = $job['remote_archives'][ $provider_id ] ?? null;
 		if ( ! is_array( $remote_paths ) || empty( $remote_paths ) ) {
 			throw new \RuntimeException(
@@ -246,7 +248,7 @@ class RemoteArchiveDownloader {
 				if ( is_callable( $on_progress ) ) {
 					$on_progress( 0, 0, $index, $file_count );
 				}
-				$ok = $provider->download_file( $remote_path, $local_path );
+				$ok = $this->download_file( $provider, $remote_path, $local_path, $on_heartbeat );
 				if ( ! $ok ) {
 					throw new \RuntimeException(
 						sprintf(
@@ -309,6 +311,70 @@ class RemoteArchiveDownloader {
 		// Every part was individually unlinked above; the temp dir itself is now empty. Removing
 		// it too (rather than leaving an empty directory behind) matches the point of streaming.
 		@rmdir( $extract_base );
+	}
+
+	/**
+	 * Observe progress ticks from WordPress's cURL transport during a provider download.
+	 *
+	 * @param \BackupRidge\Storage\AbstractProvider $provider     Storage provider.
+	 * @param string                                $remote_path Remote archive path.
+	 * @param string                                $local_path  Local destination.
+	 * @param callable|null                         $heartbeat   Restore heartbeat callback.
+	 * @return bool Whether the provider downloaded the archive.
+	 */
+	private function download_file( \BackupRidge\Storage\AbstractProvider $provider, string $remote_path, string $local_path, ?callable $heartbeat ): bool {
+		if ( null === $heartbeat ) {
+			return $provider->download_file( $remote_path, $local_path );
+		}
+		$option = $this->curl_progress_option();
+		if ( null === $option ) {
+			// No progress option on this PHP build: the download runs without heartbeat ticks.
+			return $provider->download_file( $remote_path, $local_path );
+		}
+		$observe = static function ( $handle ) use ( $heartbeat, $option ): void {
+			// WordPress owns the request. Only add a liveness callback for this transfer, and
+			// never let a failure here escape the http_api_curl hook and kill the download.
+			try {
+				$set = curl_setopt(
+					$handle,
+					$option,
+					static function () use ( $heartbeat ): int {
+						$heartbeat();
+						return 0;
+					}
+				);
+				if ( $set ) {
+					curl_setopt( $handle, CURLOPT_NOPROGRESS, false );
+				}
+			} catch ( \Throwable $e ) {
+				unset( $e ); // The transfer still runs, only without heartbeat ticks.
+			}
+		};
+		add_action( 'http_api_curl', $observe, PHP_INT_MIN );
+		try {
+			return $provider->download_file( $remote_path, $local_path );
+		} finally {
+			remove_action( 'http_api_curl', $observe, PHP_INT_MIN );
+		}
+	}
+
+	/**
+	 * The cURL option that registers the per-transfer progress callback.
+	 *
+	 * CURLOPT_XFERINFOFUNCTION exists only from PHP 8.2; the plugin supports PHP 8.0, so fall back
+	 * to CURLOPT_PROGRESSFUNCTION (same callback contract here: return 0 to continue). The names
+	 * are resolved through constant() behind defined() so an older PHP cannot hit an undefined
+	 * constant. Protected so tests can force each branch on any PHP version.
+	 *
+	 * @return int|null The option, or null when this PHP build has neither.
+	 */
+	protected function curl_progress_option(): ?int {
+		foreach ( [ 'CURLOPT_XFERINFOFUNCTION', 'CURLOPT_PROGRESSFUNCTION' ] as $name ) {
+			if ( defined( $name ) ) {
+				return (int) constant( $name );
+			}
+		}
+		return null;
 	}
 
 	/**

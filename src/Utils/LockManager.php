@@ -51,7 +51,7 @@ class LockManager {
 	 * while the new owner locks the new one), letting two workers write the same archive
 	 *
 	 * @param string $job_id         Job ID.
-	 * @param int    $overlap_window Overlap window in seconds (default 30).
+	 * @param int    $overlap_window Overlap window in seconds (default 30), or zero to rely only on flock.
 	 * @return bool True if lock acquired, false if active lock exists.
 	 */
 	public function acquire( string $job_id, int $overlap_window = 30 ): bool {
@@ -68,6 +68,11 @@ class LockManager {
 			$this->write_pid_and_touch( $handle, $path );
 			$this->handles[ $job_id ] = $handle;
 			return true;
+		}
+
+		if ( 0 === $overlap_window ) {
+			fclose( $handle );
+			return false;
 		}
 
 		// Could not get lock. Check if lock file looks stale (no recent heartbeat).
@@ -239,17 +244,18 @@ class LockManager {
 	 *
 	 * Releases flock, closes handle, and removes lock file.
 	 *
-	 * @param string $job_id Job ID.
+	 * @param string $job_id    Job ID.
+	 * @param bool   $keep_file Keep the inode stable for flock-only callers.
 	 * @return void
 	 */
-	public function release( string $job_id ): void {
+	public function release( string $job_id, bool $keep_file = false ): void {
 		$path = $this->lock_path( $job_id );
 		if ( isset( $this->handles[ $job_id ] ) && is_resource( $this->handles[ $job_id ] ) ) {
 			flock( $this->handles[ $job_id ], LOCK_UN );
 			fclose( $this->handles[ $job_id ] );
 			unset( $this->handles[ $job_id ] );
 		}
-		if ( file_exists( $path ) ) {
+		if ( ! $keep_file && file_exists( $path ) ) {
 			@unlink( $path );
 		}
 	}

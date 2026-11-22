@@ -34,7 +34,7 @@ class SearchReplace {
 	 * @since 1.0.0
 	 * @var string[]
 	 */
-	private const EXCLUDED_OPTIONS = [
+	public const EXCLUDED_OPTIONS = [
 		'backupridge_encryption_key',
 		'backupridge_archive_encryption_key',
 	];
@@ -47,7 +47,7 @@ class SearchReplace {
 	 * @since 1.29.0
 	 * @var string[]
 	 */
-	private const CORE_TABLES = [
+	public const CORE_TABLES = [
 		'commentmeta',
 		'comments',
 		'links',
@@ -68,7 +68,7 @@ class SearchReplace {
 	 * @since 1.29.0
 	 * @var string[]
 	 */
-	private const TEXT_COLUMN_TYPES = [
+	public const TEXT_COLUMN_TYPES = [
 		'char',
 		'varchar',
 		'tinytext',
@@ -572,6 +572,16 @@ class SearchReplace {
 	 * @return string Replaced value (re-serialized if needed).
 	 */
 	public function replace_value( string $value, string $old_url, string $new_url ): string {
+		return '' === $old_url ? $value : $this->replace_mapped_value( $value, [ $old_url => $new_url ] );
+	}
+
+	/**
+	 * Apply the longest matching URL once in each original string.
+	 *
+	 * @param string                $value Stored value.
+	 * @param array<string, string> $map   Source to destination URLs.
+	 */
+	public function replace_mapped_value( string $value, array $map ): string {
 		if ( is_serialized( $value ) ) {
 			// Guarded unserialize (H-1): allowed_classes => false prevents PHP Object Injection
 			// from a crafted/untrusted archive or migration source. A serialized object surfaces
@@ -588,10 +598,10 @@ class SearchReplace {
 				return $value;
 			}
 
-			return serialize( $this->maybe_unserialize_replace( $decoded, $old_url, $new_url ) );
+			return serialize( $this->maybe_unserialize_replace( $decoded, $map ) );
 		}
 
-		return str_replace( $old_url, $new_url, $value );
+		return strtr( $value, $map );
 	}
 
 	/**
@@ -623,26 +633,25 @@ class SearchReplace {
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param mixed  $data    Value (array, object, or string).
-	 * @param string $old_url Old URL.
-	 * @param string $new_url New URL.
+	 * @param mixed                 $data Decoded value.
+	 * @param array<string, string> $map  Substitutions.
 	 * @return mixed Replaced value.
 	 */
-	private function maybe_unserialize_replace( $data, string $old_url, string $new_url ) {
+	private function maybe_unserialize_replace( $data, array $map ) {
 		if ( is_string( $data ) ) {
-			return str_replace( $old_url, $new_url, $data );
+			return $this->replace_mapped_value( $data, $map );
 		}
 		if ( is_array( $data ) ) {
 			$out = [];
 			foreach ( $data as $k => $v ) {
-				$out[ $k ] = $this->maybe_unserialize_replace( $v, $old_url, $new_url );
+				$out[ $k ] = $this->maybe_unserialize_replace( $v, $map );
 			}
 			return $out;
 		}
 		if ( is_object( $data ) ) {
 			$out = clone $data;
 			foreach ( get_object_vars( $data ) as $k => $v ) {
-				$out->$k = $this->maybe_unserialize_replace( $v, $old_url, $new_url );
+				$out->$k = $this->maybe_unserialize_replace( $v, $map );
 			}
 			return $out;
 		}

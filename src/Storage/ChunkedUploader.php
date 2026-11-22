@@ -176,6 +176,20 @@ class ChunkedUploader {
 	}
 
 	/**
+	 * Whether the current slice has reached its deadline, without yielding (#1523).
+	 *
+	 * The same check this uploader makes before each chunk, exposed so StorageManager can
+	 * decide between parts whether a cut-short pass spends an attempt before it yields.
+	 *
+	 * @since 1.49.0
+	 *
+	 * @return bool True when the slice should hand off.
+	 */
+	public function is_slice_deadline_reached(): bool {
+		return $this->resumption->should_resume();
+	}
+
+	/**
 	 * Upload a local file to a remote destination with chunking and resumption.
 	 *
 	 * 1. Determine file size
@@ -261,6 +275,10 @@ class ChunkedUploader {
 			// throwing -- the same "report what committed, not what was attempted" rule (#490)
 			// as the chunked path below, just at file granularity instead of chunk granularity.
 			$this->resumption->record_committed_progress( 0, (int) $file_size );
+			// A landed part is forward progress, the same tick the chunk loop gives per chunk.
+			// Without it a slice that lands only single-shot parts (FTP, SFTP, local, or a part
+			// no larger than one chunk) read as "no forward progress" to the stall detector.
+			$this->resumption->record_activity();
 			// Non-multipart uploads previously reported nothing to the phase-wide progress
 			// model at all (#1064) -- the file lands in one call, so report it complete now.
 			if ( $phase_bytes_total > 0 ) {

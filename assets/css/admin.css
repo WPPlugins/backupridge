@@ -6139,6 +6139,20 @@ a:focus-visible {
   background: var(--backupridge-phase-finalize);
 }
 
+.backupridge-restore-phase-timeline .is-failed {
+  background: var(--backupridge-error);
+  opacity: 1;
+}
+
+.backupridge-restore-phase-labels .is-failed {
+  color: var(--backupridge-error);
+  font-weight: 600;
+}
+
+.backupridge-restore-phase-labels .is-failed::before {
+  content: '× ';
+}
+
 .backupridge-restore-progress-wrap {
   margin-top: var(--backupridge-space-sm);
 }

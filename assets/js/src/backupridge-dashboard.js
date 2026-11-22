@@ -5726,6 +5726,22 @@
   backupridgeAdmin.Dashboard.restoreCompletionComponents = [];
 
   /**
+   * Check heartbeat age when polling the static JSON without WordPress.
+   *
+   * @param {Object} status Restore status file contents.
+   * @param {number} nowMs Current time on the status server (ms).
+   * @param {number} warningSeconds Age at which to show the warning.
+   * @param {number} opaqueWarningSeconds Age during work with no progress callback.
+   * @return {boolean} Whether a running restore has a stale heartbeat.
+   */
+  backupridgeAdmin.Dashboard.isRestoreHeartbeatStale = function(status, nowMs, warningSeconds, opaqueWarningSeconds) {
+    var threshold = status.heartbeat_expected === false ? opaqueWarningSeconds : warningSeconds;
+    return Boolean(status.phase) && status.phase !== 'complete' && status.phase !== 'failed' && !status.db_restore_id &&
+      Number.isInteger(status.heartbeat_at) && threshold > 0 &&
+      nowMs - status.heartbeat_at * 1000 >= threshold * 1000;
+  };
+
+  /**
    * Compute stuck-restore hint HTML and next stuck-tracking state (for tests and UI).
    *
    * @param {string} phase Restore phase.
@@ -5810,10 +5826,10 @@
       bar.setAttribute('aria-valuenow', '0');
     }
     modal.querySelectorAll('.backupridge-restore-phase-timeline .backupridge-phase-timeline__segment').forEach(function(seg) {
-      seg.classList.remove('is-current', 'is-completed');
+      seg.classList.remove('is-current', 'is-completed', 'is-failed');
     });
     modal.querySelectorAll('.backupridge-restore-phase-labels .backupridge-phase-label').forEach(function(lab) {
-      lab.classList.remove('is-current', 'is-completed');
+      lab.classList.remove('is-current', 'is-completed', 'is-failed');
     });
     var startBtn = document.getElementById('backupridge-restore-start-btn');
     var cancelBtn = document.getElementById('backupridge-restore-modal-cancel');
@@ -5891,7 +5907,7 @@
     if (phase === 'search_replace') {
       return 3;
     }
-    if (phase === 'complete' || phase === 'failed') {
+    if (phase === 'complete') {
       return 4;
     }
     return 0;
@@ -5902,52 +5918,20 @@
    *
    * @param {HTMLElement} modal Restore modal element.
    * @param {string} phase Current phase.
+   * @param {string} lastPhase Last working phase when the restore failed.
    * @return {void}
    */
-  backupridgeAdmin.Dashboard.updateRestorePhaseTimeline = function(modal, phase) {
-    var step = this.mapRestorePhaseToStep(phase);
-    var i;
-    for (i = 0; i < 5; i++) {
+  backupridgeAdmin.Dashboard.updateRestorePhaseTimeline = function(modal, phase, lastPhase) {
+    var step = this.mapRestorePhaseToStep(phase === 'failed' ? lastPhase : phase);
+    for (var i = 0; i < 5; i++) {
       var seg = modal.querySelector('.backupridge-restore-phase-timeline [data-restore-step="' + i + '"]');
       var lab = modal.querySelector('.backupridge-restore-phase-labels [data-restore-step="' + i + '"]');
-      if (seg) {
-        seg.classList.remove('is-current', 'is-completed');
-      }
-      if (lab) {
-        lab.classList.remove('is-current', 'is-completed');
-      }
-      if (phase === 'complete') {
-        if (seg) {
-          seg.classList.add('is-completed');
-        }
-        if (lab) {
-          lab.classList.add('is-completed');
-        }
-      } else if (i < step) {
-        if (seg) {
-          seg.classList.add('is-completed');
-        }
-        if (lab) {
-          lab.classList.add('is-completed');
-        }
-      } else if (i === step && phase !== 'failed') {
-        if (seg) {
-          seg.classList.add('is-current');
-        }
-        if (lab) {
-          lab.classList.add('is-current');
-        }
-      }
-    }
-    if (phase === 'failed') {
-      var s = modal.querySelector('.backupridge-restore-phase-timeline [data-restore-step="' + step + '"]');
-      var l = modal.querySelector('.backupridge-restore-phase-labels [data-restore-step="' + step + '"]');
-      if (s) {
-        s.classList.add('is-current');
-      }
-      if (l) {
-        l.classList.add('is-current');
-      }
+      [seg, lab].forEach(function(el) {
+        if (!el) return;
+        el.classList.toggle('is-completed', phase === 'complete' || i < step);
+        el.classList.toggle('is-current', i === step && phase !== 'failed' && phase !== 'complete');
+        el.classList.toggle('is-failed', i === step && phase === 'failed');
+      });
     }
   };
 
@@ -6651,13 +6635,17 @@
         statusMsg.textContent = t('restore_started_checking', 'Restore started. Checking progress...');
       }
       var statusUrl = (res.data && res.data.status_url) ? res.data.status_url : '';
+      var restoreFinished = false;
+      var lastRestorePhase = 'starting';
 
-      function handleRestoreStatus(data) {
-        if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+      function handleRestoreStatus(data, statusServerTime) {
+        if (restoreFinished || !data || typeof data !== 'object' || Array.isArray(data)) return;
         var modalEl = document.getElementById('backupridge-restore-modal');
         if (!modalEl) return;
 
         var phase = (data.phase != null && data.phase !== '') ? String(data.phase) : '';
+        restoreFinished = phase === 'complete' || phase === 'failed';
+        if (!restoreFinished && phase && phase !== 'pending') lastRestorePhase = phase;
         var msg = (data.message != null && data.message !== '') ? String(data.message) : '';
         var err = (data.error != null && data.error !== '') ? String(data.error) : '';
         var warnings = Array.isArray(data.warnings) ? data.warnings : [];
@@ -6691,7 +6679,7 @@
           }
         }
 
-        backupridgeAdmin.Dashboard.updateRestorePhaseTimeline(modalEl, phase);
+        backupridgeAdmin.Dashboard.updateRestorePhaseTimeline(modalEl, phase, data.failed_phase || lastRestorePhase);
 
         if (phase === 'complete' && bar) {
           bar.classList.add('backupridge-progress--complete');
@@ -6702,16 +6690,25 @@
         }
 
         var stuckEl = document.getElementById('backupridge-restore-stuck-hint');
-        var nowMs = Date.now();
-        var stuckRes = backupridgeAdmin.Dashboard.computeRestoreStuckState(phase, data.progress, self.restoreStuckState, nowMs);
-        self.restoreStuckState = stuckRes.state;
         if (stuckEl) {
-          if (phase === 'complete' || phase === 'failed') {
+          if (phase === 'complete' || phase === 'failed' || data.db_restore_id) {
             stuckEl.style.display = 'none';
             stuckEl.textContent = '';
-          } else if (stuckRes.html) {
-            stuckEl.style.display = '';
-            stuckEl.textContent = stuckRes.html;
+          } else if (Number.isInteger(data.heartbeat_at)) {
+            var heartbeatStale = typeof data.heartbeat_stale === 'boolean' ? data.heartbeat_stale :
+              backupridgeAdmin.Dashboard.isRestoreHeartbeatStale(
+                data, statusServerTime, backupridgeAdmin.restoreHeartbeatWarningSeconds, backupridgeAdmin.restoreOpaqueHeartbeatWarningSeconds
+              );
+            stuckEl.textContent = heartbeatStale ? backupridgeAdmin.i18n.restoreHeartbeatStale : '';
+            stuckEl.style.display = heartbeatStale ? '' : 'none';
+          } else {
+            // Older status files did not include a heartbeat.
+            var stuckRes = backupridgeAdmin.Dashboard.computeRestoreStuckState(phase, data.progress, self.restoreStuckState, Date.now());
+            self.restoreStuckState = stuckRes.state;
+            if (stuckRes.html) {
+              stuckEl.style.display = '';
+              stuckEl.textContent = stuckRes.html;
+            }
           }
         }
 
@@ -6772,14 +6769,34 @@
           if (xhr.status === 200) {
             try {
               var data = JSON.parse(xhr.responseText);
-              handleRestoreStatus(data);
+              var serverTime = Date.parse(xhr.getResponseHeader('Date'));
+              handleRestoreStatus(data, Number.isFinite(serverTime) ? serverTime : Date.now());
             } catch (e) { /* ignore parse errors */ }
           }
         };
         xhr.send();
       }
 
+      var continuationToken = res.data && res.data.continuation_token;
+      var batchPending = false;
+
       function doRestorePoll() {
+        if (continuationToken) {
+          if (batchPending) return;
+          batchPending = true;
+          backupridgeAdmin.Core.ajax('backupridge_continue_database_restore', {
+            job_id: jobId,
+            continuation_token: continuationToken
+          }, function(batchRes) {
+            batchPending = false;
+            if (batchRes && batchRes.success) {
+              handleRestoreStatus(batchRes.data);
+            } else {
+              pollStatusFileDirect();
+            }
+          }, { timeout: 45000, suppressSlowFeedback: true });
+          return;
+        }
         backupridgeAdmin.Core.ajax('backupridge_get_restore_status', { job_id: jobId }, function(pollRes) {
           if (!pollRes || !pollRes.success) {
             pollStatusFileDirect();

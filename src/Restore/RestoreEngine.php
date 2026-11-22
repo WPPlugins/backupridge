@@ -50,6 +50,36 @@ class RestoreEngine {
 	private const STATUS_FILE_PREFIX = 'restore-status-';
 
 	/**
+	 * Seconds without a status write before polling shows a warning.
+	 *
+	 * The import normally reports once per second when SQL calls return.
+	 *
+	 * @var int
+	 */
+	public const HEARTBEAT_WARNING_SECONDS = 120;
+
+	/**
+	 * Seconds without an update during a blocking operation with no progress callback.
+	 *
+	 * @var int
+	 */
+	public const OPAQUE_HEARTBEAT_WARNING_SECONDS = 900;
+
+	/**
+	 * Status path captured before the database can change uploads settings.
+	 *
+	 * @var string|null
+	 */
+	private ?string $restore_status_path = null;
+
+	/**
+	 * Recovery for an import interrupted before its finally block finishes.
+	 *
+	 * @var (\Closure(): void)|null
+	 */
+	private ?\Closure $recover_db_import = null;
+
+	/**
 	 * WordPress core table name suffixes (longest first) for orphan-prefix detection after restore.
 	 *
 	 * @since 1.21.4
@@ -155,7 +185,54 @@ class RestoreEngine {
 	 * @throws \RuntimeException If job invalid or restore fails.
 	 */
 	public function run( string $job_id, array $components, array $source_options = [], ?array $job_override = null ): void {
+		$stop_watching = $this->watch_restore_shutdown( $job_id );
+		try {
+			$this->run_restore( $job_id, $components, $source_options, $job_override );
+		} finally {
+			$stop_watching();
+		}
+	}
+
+	/**
+	 * Watch for a fatal while the request owns work that cannot be resumed.
+	 *
+	 * @param string $job_id Backup job ID.
+	 * @return \Closure(): void Disarm the handler after a normal exit.
+	 */
+	private function watch_restore_shutdown( string $job_id ): \Closure {
+		$path                      = self::get_restore_status_file_path( $job_id );
+		$this->restore_status_path = $path;
+		// Release this reserve before handling an out-of-memory fatal.
+		$reserve = str_repeat( ' ', 1024 * 1024 );
+		register_shutdown_function(
+			function () use ( $job_id, $path, &$reserve ): void {
+				if ( null === $reserve ) {
+					return;
+				}
+				$reserve = null;
+				$this->record_restore_fatal( $job_id, $path, error_get_last() );
+			}
+		);
+		return function () use ( &$reserve ): void {
+			$reserve                   = null;
+			$this->restore_status_path = null;
+		};
+	}
+
+	/**
+	 * Execute the restore with the shutdown handler armed.
+	 *
+	 * @param string                    $job_id         Backup job ID.
+	 * @param array<string>             $components     Components to restore.
+	 * @param array<string, mixed>      $source_options Restore source options.
+	 * @param array<string, mixed>|null $job_override   Optional job for an uploaded backup.
+	 * @return void
+	 *
+	 * @throws \RuntimeException If job invalid or restore fails.
+	 */
+	private function run_restore( string $job_id, array $components, array $source_options, ?array $job_override ): void {
 		$pre_restore_snapshot = ! empty( $source_options['pre_restore_snapshot'] );
+		$batched              = isset( $source_options['continuation_token'] );
 		$initial_message      = $pre_restore_snapshot
 			? __( 'Creating a safety copy of your database before restore...', 'backupridge' )
 			: __( 'Preparing restore...', 'backupridge' );
@@ -206,7 +283,7 @@ class RestoreEngine {
 		// re-overlaid, which can otherwise let a concurrent request see a stale "running" copy
 		// of this same job (AjaxHandler::reconcile_stale_job_if_needed) and resume it — running
 		// a second, spurious BackupEngine pass that overwrites this archive mid-restore.
-		if ( ! $this->lock_manager->acquire( $job_id, 120 ) ) {
+		if ( ! $this->lock_manager->acquire( $job_id, $batched ? 0 : 120 ) ) {
 			$error = __( 'Another operation is currently active for this backup job. Please wait for it to finish before restoring.', 'backupridge' );
 			$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $error ] );
 			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML.
@@ -293,7 +370,9 @@ class RestoreEngine {
 			// 1. Pre-restore safety (optional DB export + audit JSON).
 			$snapshot_created = false;
 			if ( $pre_restore_snapshot ) {
-				PreRestoreSafety::create_pre_restore_snapshot( $this->db_backup, $job_id, $this->backupridge_dir );
+				// An external mysqldump process has no in-request progress callback.
+				$this->set_restore_status( $job_id, [ 'message' => $initial_message, 'heartbeat_expected' => false ] );
+				PreRestoreSafety::create_pre_restore_snapshot( $this->db_backup, $job_id, $this->backupridge_dir, $this->restore_heartbeat_callback( $job_id ) );
 				$snapshot_created = true;
 			}
 			PreRestoreSafety::log_restore_context( $this->backupridge_dir );
@@ -434,7 +513,7 @@ class RestoreEngine {
 				[
 					'phase'    => 'db',
 					'progress' => 70,
-					'message'  => __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen -- please wait and keep this tab open.', 'backupridge' ),
+					'message'  => $this->format_restore_database_status_message( 0 ),
 				]
 			);
 
@@ -486,51 +565,30 @@ class RestoreEngine {
 				// path-pair mechanism could be built -- documented as a limitation rather than
 				// shipped speculatively (see tests/Fixtures/wpress/README.md).
 				$manifest_prefix = $is_wpress ? '' : ( $manifest['host_environment']['wordpress']['table_prefix'] ?? '' );
+				if ( $batched ) {
+					$this->begin_database_batches(
+						$job_id,
+						(string) $source_options['continuation_token'],
+						[
+							'path'       => $db_file,
+							'size'       => $db_size,
+							'prefix'     => '' !== $manifest_prefix ? $manifest_prefix : $this->detect_sql_table_prefix( $db_file ),
+							'components' => $components,
+							'manifest'   => $manifest,
+							'site_url'   => $saved_current_site_url,
+							'home_url'   => $saved_current_home_url,
+							'search_replace' => false !== ( $source_options['search_replace'] ?? true ),
+							'snapshot'   => $snapshot_created,
+							'wpress'     => $is_wpress,
+						]
+					);
+					return;
+				}
 				$this->import_sql_file( $db_file, $manifest_prefix, $job_id );
 				$this->log_manager->log( $job_id, 'info', 'Database restore completed.' );
 			}
 
-			if ( $is_wpress ) {
-				// Post-import note (#1226 / investigation doc §4): extracting plugins/ installs
-				// the source site's plugin set, including all-in-one-wp-migration itself --
-				// same semantics as migration-receive. Logged (not surfaced via $warnings
-				// below) because $warnings drives the restore-completion UI's "Completed with
-				// warnings" state (see backupridge-dashboard.js's
-				// showRestoreCompletionPanel()), which would misrepresent this as something
-				// having gone wrong rather than expected, routine behavior.
-				$this->log_manager->log(
-					$job_id,
-					'info',
-					__( 'This import restored the source site\'s plugins, including All-in-One WP Migration itself. Review the active plugin list after restore.', 'backupridge' )
-				);
-			}
-
-			// 4. URL search-and-replace when site URL changed (REST-F-004).
-			$this->set_restore_status( $job_id, [ 'phase' => 'search_replace', 'progress' => 85, 'message' => __( 'Checking for URL changes...', 'backupridge' ) ] );
-			$search_replace_result = $this->maybe_run_search_replace( $job_id, $source_options, $saved_current_site_url, $saved_current_home_url, $manifest, in_array( 'database', $components, true ) );
-
-			$warnings        = $this->verify_restore( $job_id, $components );
-			$complete_status = [
-				'phase'                        => 'complete',
-				'progress'                     => 100,
-				'message'                      => __( 'Restore complete.', 'backupridge' ),
-				'pre_restore_snapshot_created' => $snapshot_created,
-			];
-			if ( ! empty( $warnings ) ) {
-				$complete_status['warnings'] = $warnings;
-			}
-			// #718: manifest-less URL detection is a recovery scenario, not a hard failure —
-			// surface the best-effort old/new URLs so the UI can offer a manual fix-up path.
-			if ( false === $search_replace_result['manifest_reliable'] ) {
-				$complete_status['search_replace'] = [
-					'old_site_url' => $search_replace_result['old_site_url'],
-					'new_site_url' => $search_replace_result['new_site_url'],
-					'old_home_url' => $search_replace_result['old_home_url'],
-					'new_home_url' => $search_replace_result['new_home_url'],
-				];
-			}
-			$this->set_restore_status( $job_id, $complete_status );
-			$this->log_manager->log( $job_id, 'info', 'Restore completed successfully.' );
+			$this->finish_restore( $job_id, $components, $source_options, $manifest, $saved_current_site_url, $saved_current_home_url, $snapshot_created, $is_wpress );
 		} catch ( \Throwable $e ) {
 			// Status update must succeed even when the DB is broken mid-import.
 			$this->set_restore_status( $job_id, [ 'phase' => 'failed', 'error' => $e->getMessage() ] );
@@ -542,7 +600,534 @@ class RestoreEngine {
 			}
 			throw $e;
 		} finally {
-			$this->lock_manager->release( $job_id );
+			$this->lock_manager->release( $job_id, $batched );
+		}
+	}
+
+	/**
+	 * Verify and report the outcome of a restore after database and file writes.
+	 *
+	 * @param string                    $job_id                 Backup job ID.
+	 * @param array<string>             $components             Restored components.
+	 * @param array<string, mixed>      $source_options         Restore options.
+	 * @param array<string, mixed>      $manifest               Backup manifest.
+	 * @param string                    $saved_current_site_url Destination site URL.
+	 * @param string                    $saved_current_home_url Destination home URL.
+	 * @param bool                      $snapshot_created      Whether a safety copy was saved.
+	 * @param bool                      $is_wpress             Whether the source was a .wpress archive.
+	 * @param array<string, mixed>|null $staged_result URL replacement result from staging.
+	 */
+	private function finish_restore( string $job_id, array $components, array $source_options, array $manifest, string $saved_current_site_url, string $saved_current_home_url, bool $snapshot_created, bool $is_wpress, ?array $staged_result = null ): void {
+		if ( $is_wpress ) {
+			// Post-import note (#1226 / investigation doc §4): extracting plugins/ installs
+			// the source site's plugin set, including all-in-one-wp-migration itself --
+			// same semantics as migration-receive. Logged (not surfaced via $warnings
+			// below) because $warnings drives the restore-completion UI's "Completed with
+			// warnings" state (see backupridge-dashboard.js's
+			// showRestoreCompletionPanel()), which would misrepresent this as something
+			// having gone wrong rather than expected, routine behavior.
+			$this->log_manager->log(
+				$job_id,
+				'info',
+				__( 'This import restored the source site\'s plugins, including All-in-One WP Migration itself. Review the active plugin list after restore.', 'backupridge' )
+			);
+		}
+
+		// 4. URL search-and-replace when site URL changed (REST-F-004).
+		$this->set_restore_status( $job_id, [ 'phase' => 'search_replace', 'progress' => 85, 'message' => __( 'Checking for URL changes...', 'backupridge' ) ] );
+		$search_replace_result = $staged_result ?? $this->maybe_run_search_replace( $job_id, $source_options, $saved_current_site_url, $saved_current_home_url, $manifest, in_array( 'database', $components, true ) );
+
+		$warnings        = $this->verify_restore( $job_id, $components );
+		$complete_status = [
+			'phase'                        => 'complete',
+			'progress'                     => 100,
+			'message'                      => __( 'Restore complete.', 'backupridge' ),
+			'pre_restore_snapshot_created' => $snapshot_created,
+		];
+		if ( ! empty( $warnings ) ) {
+			$complete_status['warnings'] = $warnings;
+		}
+		// #718: manifest-less URL detection is a recovery scenario, not a hard failure —
+		// surface the best-effort old/new URLs so the UI can offer a manual fix-up path.
+		if ( false === $search_replace_result['manifest_reliable'] ) {
+			$complete_status['search_replace'] = [
+				'old_site_url' => $search_replace_result['old_site_url'],
+				'new_site_url' => $search_replace_result['new_site_url'],
+				'old_home_url' => $search_replace_result['old_home_url'],
+				'new_home_url' => $search_replace_result['new_home_url'],
+			];
+		}
+		$this->set_restore_status( $job_id, $complete_status );
+		$this->log_manager->log( $job_id, 'info', 'Restore completed successfully.' );
+	}
+
+	/**
+	 * Save immutable restore inputs before the first batch can start.
+	 *
+	 * @param string               $job_id Backup job ID.
+	 * @param string               $token  Per-restore secret.
+	 * @param array<string, mixed> $state  Restore inputs.
+	 * @throws \RuntimeException If the checkpoint cannot be created.
+	 */
+	private function begin_database_batches( string $job_id, string $token, array $state ): void {
+		$free = disk_free_space( dirname( (string) $state['path'] ) );
+		if ( false !== $free && $free < (int) $state['size'] ) {
+			throw new \RuntimeException( __( 'The web server reports less free disk space than the size of the database dump. Free some space before restoring.', 'backupridge' ) );
+		}
+		// A subsequent restore of the same backup may reuse the extraction path.
+		// Preserve this run's input under an immutable, per-restore name.
+		$id        = substr( hash( 'sha256', $token ), 0, 24 );
+		$directory = dirname( (string) $state['path'] ) . '/batches';
+		$dump      = $directory . '/' . $id . '.sql';
+		require_once ABSPATH . 'wp-admin/includes/class-wp-filesystem-base.php';
+		require_once ABSPATH . 'wp-admin/includes/class-wp-filesystem-direct.php';
+		$filesystem = new \WP_Filesystem_Direct( null );
+		if ( ! wp_mkdir_p( $directory ) || ! $filesystem->move( (string) $state['path'], $dump ) ) {
+			throw new \RuntimeException( __( 'Could not prepare an isolated database dump for this restore.', 'backupridge' ) );
+		}
+		$state['path'] = $dump;
+		$state['id']   = $id;
+		$this->write_database_batch_state( $filesystem, self::database_batch_path( $job_id, $token ), $state );
+		$this->set_restore_status( $job_id, [ 'db_restore_id' => $id ] );
+		$this->schedule_database_batch( $job_id, $token, 1 );
+	}
+
+	/**
+	 * Write the checkpoint to a private temporary file before publishing it.
+	 *
+	 * @param \WP_Filesystem_Direct $filesystem Local, same-filesystem moves.
+	 * @param string                $path       Restore checkpoint path.
+	 * @param array<string, mixed>  $state Restore inputs.
+	 * @throws \RuntimeException If the checkpoint cannot be written.
+	 */
+	private function write_database_batch_state( \WP_Filesystem_Direct $filesystem, string $path, array $state ): void {
+		$json = wp_json_encode( $state );
+		if ( '' === $path || false === $json ) {
+			throw new \RuntimeException( __( 'Could not prepare the database restore checkpoint.', 'backupridge' ) );
+		}
+		$tmp = tempnam( dirname( $path ), 'br-restore-' );
+		if ( false === $tmp ) {
+			throw new \RuntimeException( __( 'Could not create the database restore checkpoint.', 'backupridge' ) );
+		}
+		try {
+			$contents = "<?php exit; ?>\n" . $json;
+			if ( strlen( $contents ) !== file_put_contents( $tmp, $contents ) || ! $filesystem->move( $tmp, $path ) ) {
+				throw new \RuntimeException( __( 'Could not save the database restore checkpoint.', 'backupridge' ) );
+			}
+		} finally {
+			if ( is_file( $tmp ) ) {
+				wp_delete_file( $tmp );
+			}
+		}
+	}
+
+	/**
+	 * Locate the checkpoint using a one-way hash of the continuation secret.
+	 *
+	 * @param string $job_id Backup job ID.
+	 * @param string $token  Per-restore secret.
+	 * @return string Absolute path, or empty string on invalid input.
+	 */
+	private static function database_batch_path( string $job_id, string $token ): string {
+		$status = self::get_restore_status_file_path( $job_id );
+		if ( '' === $status || 1 !== preg_match( '/^[a-f0-9]{64}$/D', $token ) ) {
+			return '';
+		}
+		return dirname( $status ) . '/restore-db-' . hash( 'sha256', $job_id . ':' . $token ) . '.php';
+	}
+
+	/**
+	 * Schedule a fallback when the browser is closed or a worker is stopped.
+	 *
+	 * @param string $job_id Backup job ID.
+	 * @param string $token  Per-restore secret.
+	 * @param int    $delay  Seconds until the fallback becomes eligible.
+	 */
+	private function schedule_database_batch( string $job_id, string $token, int $delay ): void {
+		$args = [ $job_id, $token ];
+		if ( ! wp_next_scheduled( 'backupridge_continue_database_restore', $args ) ) {
+			wp_schedule_single_event( time() + $delay, 'backupridge_continue_database_restore', $args );
+		}
+	}
+
+	/**
+	 * Run one batch after authenticating against the private restore checkpoint.
+	 *
+	 * @param string $job_id Backup job ID.
+	 * @param string $token  Per-restore secret.
+	 * @return bool Whether the request matched an active checkpoint.
+	 * @throws \RuntimeException On corrupt or unreadable restore state.
+	 */
+	public function continue_database_restore( string $job_id, string $token ): bool {
+		global $wpdb;
+		$path = self::database_batch_path( $job_id, $token );
+		if ( '' === $path || ! is_file( $path ) ) {
+			return false;
+		}
+		if ( ! $this->lock_manager->acquire( $job_id, 0 ) ) {
+			$this->schedule_database_batch( $job_id, $token, 45 );
+			return true;
+		}
+
+		$site_lock = '__backupridge_staged_database_restore';
+		if ( ! $this->lock_manager->acquire( $site_lock, 0 ) ) {
+			$this->lock_manager->release( $job_id, true );
+			$this->schedule_database_batch( $job_id, $token, 45 );
+			return true;
+		}
+		$import          = null;
+		$state           = [];
+		$retryable_batch = false;
+		$stop_watching   = null;
+		try {
+			// A competing request can finish and remove the file before this lock is acquired.
+			$raw = @file_get_contents( $path );
+			if ( false === $raw ) {
+				return false;
+			}
+			$state = json_decode( substr( $raw, strlen( "<?php exit; ?>\n" ) ), true, 512, JSON_THROW_ON_ERROR );
+			$db    = $wpdb->dbh;
+			if ( ! is_array( $state ) ) {
+				throw new \RuntimeException( __( 'Database connection not available.', 'backupridge' ) );
+			}
+			$import = new StagedDatabaseImport( $db, substr( hash( 'sha256', $token ), 0, 24 ) );
+			$status = self::get_restore_status( $job_id );
+			if ( isset( $state['id'] ) && ! hash_equals( (string) $state['id'], (string) ( $status['db_restore_id'] ?? '' ) ) ) {
+				wp_clear_scheduled_hook( 'backupridge_continue_database_restore', [ $job_id, $token ] );
+				$this->discard_database_batch( $import, $state, $job_id );
+				wp_delete_file( $path );
+				return false;
+			}
+			if ( 'restore_php_fatal' === ( $status['error_code'] ?? '' ) && 'failed' === ( $status['phase'] ?? '' ) ) {
+				// The published options table may differ from cached pre-restore values.
+				wp_cache_flush();
+				$this->discard_database_batch( $import, $state, $job_id );
+				wp_clear_scheduled_hook( 'backupridge_continue_database_restore', [ $job_id, $token ] );
+				wp_delete_file( $path );
+				return true;
+			}
+			$this->schedule_database_batch( $job_id, $token, 45 );
+			if ( ! $import->is_published() ) {
+				if ( 'search_replace' !== ( $status['phase'] ?? '' ) ) {
+					$retryable_batch = true;
+					$offset          = $this->run_database_batch( $import, (string) $state['path'], (string) $state['prefix'], $wpdb->prefix );
+					$retryable_batch = false;
+					if ( $import->skipped_definitions ) {
+						$this->log_manager->log( $job_id, 'warning', 'Skipped view, trigger, routine or event definitions during staged database import.' );
+					}
+					$pct = min( 100, (int) floor( 100 * $offset / max( 1, (int) $state['size'] ) ) );
+					$this->set_restore_status(
+						$job_id,
+						[
+							'phase'          => 'db',
+							'progress'       => 70 + 14 * $pct / 100,
+							'db_offset'      => $offset,
+							'db_retry_count' => 0,
+							'db_batches'     => (int) ( $status['db_batches'] ?? 0 ) + 1,
+							'message'        => sprintf(
+								/* translators: %d: percentage of the database dump staged. */
+								__( 'Restoring the database in batches (%d%%).', 'backupridge' ),
+								$pct
+							),
+						]
+					);
+					if ( (int) ( $status['db_offset'] ?? 0 ) < (int) $state['size'] || $offset < (int) $state['size'] ) {
+						wp_clear_scheduled_hook( 'backupridge_continue_database_restore', [ $job_id, $token ] );
+						$this->schedule_database_batch( $job_id, $token, 1 );
+						return true;
+					}
+				}
+				$journal = $import->state();
+				$tables  = $journal['tables'];
+				if ( [] === $tables ) {
+					throw new \RuntimeException( __( 'The database backup contains no tables to restore.', 'backupridge' ) );
+				}
+				if ( null === $journal['source_urls'] ) {
+					if ( $state['search_replace'] ?? true ) {
+						$this->log_url_fallbacks( $job_id, $state['manifest'] );
+					}
+					$journal['source_urls'] = $this->read_staged_site_urls( $import, $tables ) + [ 'siteurl' => $state['site_url'], 'home' => $state['home_url'] ];
+					$import->remember_source_urls( $journal['source_urls'] );
+				}
+				$urls  = $this->replacement_urls( [ 'imported_site_urls' => $journal['source_urls'] ], $state['site_url'], $state['home_url'], $state['manifest'] );
+				$pairs = ( $state['search_replace'] ?? true ) ? $this->build_search_replace_pairs( $urls['old_site_url'], $urls['new_site_url'], $urls['old_home_url'], $urls['new_home_url'] ) : [];
+				if ( $pairs ) {
+					$this->set_restore_status( $job_id, [ 'phase' => 'search_replace', 'progress' => 85, 'message' => __( 'Replacing URLs in the staged database.', 'backupridge' ) ] );
+					$changed         = 0;
+					$skipped         = 0;
+					$skipped_details = [];
+					$retryable_batch = true;
+					$finished        = $import->replace_urls( $pairs, 20.0, $changed, $skipped, $skipped_details );
+					$retryable_batch = false;
+					if ( ! $finished ) {
+						$this->set_restore_status( $job_id, [ 'db_retry_count' => 0 ] );
+						wp_clear_scheduled_hook( 'backupridge_continue_database_restore', [ $job_id, $token ] );
+						$this->schedule_database_batch( $job_id, $token, 1 );
+						return true;
+					}
+				}
+				$urls['ran'] = [] !== $pairs;
+				if ( $pairs ) {
+					$urls['pairs']   = $pairs;
+					$urls['changed'] = $changed;
+					$urls['skipped'] = $skipped;
+					$urls['skipped_details'] = $skipped_details;
+				} elseif ( false === ( $state['search_replace'] ?? true ) ) {
+					$urls['manifest_reliable'] = true;
+				}
+				$import->record_url_result( $urls );
+				$this->preserve_staged_options( $import, $tables, $state );
+				$import->publish( $tables );
+			}
+			$published = $import->state( true );
+
+			wp_cache_flush();
+			if ( 'complete' === ( $status['phase'] ?? '' ) ) {
+				wp_clear_scheduled_hook( 'backupridge_continue_database_restore', [ $job_id, $token ] );
+				wp_delete_file( $path );
+				return true;
+			}
+			if ( ! empty( $status['db_finishing'] ) ) {
+				throw new \RuntimeException( __( 'The server stopped before restore verification finished. The restored database is online. Check the restore log before retrying.', 'backupridge' ) );
+			}
+			// Published tables and interrupted final verification cannot be replayed as a batch.
+			$stop_watching = $this->watch_restore_shutdown( $job_id );
+			$this->set_restore_status( $job_id, [ 'db_finishing' => true ] );
+			$this->schedule_database_batch( $job_id, $token, 45 );
+			$this->log_manager->log( $job_id, 'info', 'Database restore completed.' );
+			$url_result = $import->published_url_result();
+			if ( isset( $url_result['pairs'], $url_result['changed'] ) ) {
+				$this->log_manager->log(
+					$job_id,
+					'info',
+					sprintf(
+						/* translators: 1: number of URL pairs, 2: number of changed database rows, 3: the mappings applied. */
+						__( 'URL search-and-replace completed: %1$d pair(s), %2$d rows changed. %3$s', 'backupridge' ),
+						count( $url_result['pairs'] ),
+						$url_result['changed'],
+						implode( ', ', array_map( static fn( $pair ) => esc_url_raw( $pair[0] ) . ' -> ' . esc_url_raw( $pair[1] ), $url_result['pairs'] ) )
+					)
+				);
+			}
+			foreach ( (array) ( $url_result['skipped_details']['by_table'] ?? [] ) as $table => $details ) {
+				if ( '' === $details['key'] ) {
+					$this->log_manager->log(
+						$job_id,
+						'warning',
+						sprintf(
+							/* translators: 1: rows skipped, 2: database table. */
+							__( 'URL replacement skipped %1$d row(s) in table %2$s because the destination conflicts with a unique index. The table has no primary key.', 'backupridge' ),
+							(int) $details['count'],
+							sanitize_text_field( (string) $table )
+						)
+					);
+					continue;
+				}
+				$key       = sanitize_text_field( (string) ( $details['key'] ?? 'row' ) );
+				$identities = array_map( static fn( $id ) => $key . '=' . sanitize_text_field( (string) $id ), (array) ( $details['ids'] ?? [] ) );
+				$omitted   = (int) ( $details['omitted'] ?? 0 );
+				$omitted_message = $omitted
+					? sprintf(
+						/* translators: %d: number of row identities omitted from the restore log. */
+						__( '; %d additional row identity/identities omitted by the log limit.', 'backupridge' ),
+						$omitted
+					)
+					: '';
+				$this->log_manager->log(
+					$job_id,
+					'warning',
+					sprintf(
+						/* translators: 1: rows skipped, 2: database table, 3: capped row key/identity list, 4: omitted-row note. */
+						__( 'URL replacement skipped %1$d row(s) in table %2$s because the destination conflicts with a unique index. Row identities: %3$s%4$s', 'backupridge' ),
+						(int) $details['count'],
+						sanitize_text_field( (string) $table ),
+						$identities ? implode( ', ', $identities ) : __( 'none recorded', 'backupridge' ),
+						$omitted_message
+					)
+				);
+			}
+			$this->finish_restore(
+				$job_id,
+				(array) $state['components'],
+				[ 'imported_site_urls' => $published['source_urls'] ?? [] ],
+				(array) $state['manifest'],
+				(string) $state['site_url'],
+				(string) $state['home_url'],
+				(bool) $state['snapshot'],
+				(bool) $state['wpress'],
+				$url_result
+			);
+			wp_clear_scheduled_hook( 'backupridge_continue_database_restore', [ $job_id, $token ] );
+			wp_delete_file( $path );
+			if ( is_file( (string) $state['path'] ) ) {
+				wp_delete_file( (string) $state['path'] );
+			}
+			try {
+				$import->clean_up( $published['tables'] );
+			} catch ( \Throwable $cleanup_error ) {
+				$this->log_manager->log( $job_id, 'warning', 'Could not remove the pre-restore tables.' );
+			}
+			do_action( 'backupridge_restore_completed', $job_id );
+		} catch ( \Throwable $error ) {
+			$attempts = (int) ( $status['db_retry_count'] ?? 0 );
+			if ( $retryable_batch && $attempts < 3 && in_array( $error->getCode(), [ 1205, 1213, 2006, 2013 ], true ) ) {
+				$this->log_manager->log(
+					$job_id,
+					'warning',
+					sprintf( 'Retrying database restore batch after MySQL error %d (retry %d of 3).', $error->getCode(), $attempts + 1 )
+				);
+				$this->set_restore_status( $job_id, [ 'db_retry_count' => $attempts + 1 ] );
+				return true;
+			}
+			$message = $error instanceof \mysqli_sql_exception
+				? __( 'The database server could not apply this restore batch.', 'backupridge' )
+				: $error->getMessage();
+			self::set_failed_restore_status( $job_id, $message );
+			if ( $import instanceof StagedDatabaseImport && is_array( $state ) ) {
+				$this->discard_database_batch( $import, $state, $job_id );
+			}
+			wp_clear_scheduled_hook( 'backupridge_continue_database_restore', [ $job_id, $token ] );
+			wp_delete_file( $path );
+		} finally {
+			if ( null !== $stop_watching ) {
+				$stop_watching();
+			}
+			$this->lock_manager->release( $site_lock, true );
+			$this->lock_manager->release( $job_id, true );
+		}
+		return true;
+	}
+
+	/**
+	 * Stage one transactionally checkpointed batch.
+	 *
+	 * @param StagedDatabaseImport $import Staging session.
+	 * @param string               $path   SQL dump.
+	 * @param string               $source Source table prefix.
+	 * @param string               $target Destination table prefix.
+	 * @return int Committed byte position.
+	 */
+	protected function run_database_batch( StagedDatabaseImport $import, string $path, string $source, string $target ): int {
+		return $import->batch( $path, $source, $target, 20.0, \Closure::fromCallable( [ $this, 'split_insert_statement_in_half' ] ) );
+	}
+	/**
+	 * Release staging storage without deleting pre-restore copies after publication.
+	 *
+	 * @param StagedDatabaseImport $import Staging session.
+	 * @param array<string, mixed> $state  Restore inputs.
+	 * @param string               $job_id Backup job ID.
+	 */
+	private function discard_database_batch( StagedDatabaseImport $import, array $state, string $job_id ): void {
+		try {
+			$import->discard();
+			if ( isset( $state['path'] ) ) {
+				wp_delete_file( (string) $state['path'] );
+			}
+		} catch ( \Throwable $cleanup_error ) {
+			$this->log_manager->log( $job_id, 'warning', 'Could not remove temporary database restore data.' );
+		}
+	}
+
+	/**
+	 * Read source URLs before the staged options receive destination URLs.
+	 *
+	 * @param StagedDatabaseImport       $import Staging session.
+	 * @param array<string, string|bool> $tables Tables to publish.
+	 * @return array<string, string> Original source URLs by option name.
+	 */
+	private function read_staged_site_urls( StagedDatabaseImport $import, array $tables ): array {
+		global $wpdb;
+		if ( ! isset( $tables[ $wpdb->options ] ) ) {
+			return [];
+		}
+		$table = trim( $import->stage_name( $wpdb->options ), '`' );
+		$urls  = [];
+		foreach ( [ 'siteurl', 'home' ] as $option ) {
+			$urls[ $option ] = (string) $wpdb->get_var(
+				$wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $table, $option )
+			);
+		}
+		return $urls;
+	}
+
+	/**
+	 * Overlay destination settings before making the staged options table live.
+	 *
+	 * @param StagedDatabaseImport       $import Staging session.
+	 * @param array<string, string|bool> $tables Tables to publish.
+	 * @param array<string, mixed>       $state  Restore inputs.
+	 * @throws \RuntimeException If the options cannot be preserved.
+	 */
+	private function preserve_staged_options( StagedDatabaseImport $import, array $tables, array $state ): void {
+		global $wpdb;
+		if ( ! isset( $tables[ $wpdb->options ] ) ) {
+			return;
+		}
+		$saved         = $this->save_plugin_options_before_import();
+		$live          = $wpdb->options;
+		$stage         = $import->stage_name( $live );
+		$wpdb->options = trim( $stage, '`' );
+		try {
+			$this->restore_plugin_options_after_import( $saved );
+			$this->purge_imported_backupridge_state();
+			$raw    = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, 'active_plugins' ) );
+			$active = is_string( $raw ) ? @unserialize( $raw, [ 'allowed_classes' => false ] ) : [];
+			$active = is_array( $active ) ? $active : [];
+			if ( defined( 'BACKUPRIDGE_PLUGIN_FILE' ) ) {
+				$active[] = plugin_basename( BACKUPRIDGE_PLUGIN_FILE );
+			}
+			$values = [
+				'active_plugins' => serialize( array_values( array_unique( $active ) ) ),
+				'siteurl'        => (string) $state['site_url'],
+				'home'           => (string) $state['home_url'],
+			];
+			foreach ( $values as $name => $value ) {
+				if ( false === $wpdb->query( $wpdb->prepare( "INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %s, 'yes') ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)", $wpdb->options, $name, $value ) ) ) {
+					throw new \RuntimeException( __( 'Could not preserve the destination settings for the restored database.', 'backupridge' ) );
+				}
+			}
+		} finally {
+			$wpdb->options = $live;
+		}
+	}
+
+	/**
+	 * Record an observed PHP fatal before attempting database recovery.
+	 *
+	 * @param string                                 $job_id Backup job ID.
+	 * @param string                                 $path   Status file path captured before restore.
+	 * @param array{type: int, message: string}|null $error  Last PHP error.
+	 * @return void
+	 */
+	private function record_restore_fatal( string $job_id, string $path, ?array $error ): void {
+		if ( null === $error || ! in_array( $error['type'], [ E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR ], true ) ) {
+			return;
+		}
+
+		if ( str_starts_with( $error['message'], 'Allowed memory size' ) ) {
+			$reason = __( 'Your server reached its memory limit during the restore. Review the restore log and contact your hosting provider before trying again.', 'backupridge' );
+		} elseif ( str_starts_with( $error['message'], 'Maximum execution time' ) ) {
+			$reason = __( 'Your server reached its time limit during the restore. Review the restore log and contact your hosting provider before trying again.', 'backupridge' );
+		} else {
+			$reason = __( 'Your server stopped the restore before it finished. Review the restore log and contact your hosting provider before trying again.', 'backupridge' );
+		}
+
+		$status = self::read_restore_status_file( $path );
+		if ( 'complete' === ( $status['phase'] ?? '' ) ) {
+			return;
+		}
+		$status = array_merge(
+			$status,
+			[ 'phase' => 'failed', 'failed_phase' => $status['failed_phase'] ?? $status['phase'] ?? '', 'error' => $reason, 'error_code' => 'restore_php_fatal' ]
+		);
+		self::write_restore_status_file( $path, $status );
+		try {
+			$this->log_manager->log( $job_id, 'critical', $error['message'] );
+		} finally {
+			if ( null !== $this->recover_db_import ) {
+				( $this->recover_db_import )();
+			}
+			self::persist_restore_status_option( $job_id, $status );
 		}
 	}
 
@@ -631,16 +1216,27 @@ class RestoreEngine {
 	 * @return array<string, mixed> Status (phase, progress, message, error).
 	 */
 	public static function get_restore_status( string $job_id ): array {
-		$path = self::get_restore_status_file_path( $job_id );
-		if ( '' !== $path && is_readable( $path ) ) {
-			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local status file for restore polling.
-			$raw = file_get_contents( $path );
-			if ( false !== $raw ) {
-				$decoded = json_decode( $raw, true );
-				if ( is_array( $decoded ) && isset( $decoded['phase'] ) ) {
-					return $decoded;
-				}
-			}
+		$status    = self::read_restore_status( $job_id, self::get_restore_status_file_path( $job_id ) );
+		$heartbeat = $status['heartbeat_at'] ?? null;
+		if ( is_int( $heartbeat ) && isset( $status['phase'] ) && ! in_array( $status['phase'], [ 'complete', 'failed' ], true ) ) {
+			// A staged checkpoint can sit idle until the dashboard or cron starts its next batch.
+			$warning_seconds           = false === ( $status['heartbeat_expected'] ?? true ) ? self::OPAQUE_HEARTBEAT_WARNING_SECONDS : self::HEARTBEAT_WARNING_SECONDS;
+			$status['heartbeat_stale'] = empty( $status['db_restore_id'] ) && time() - $heartbeat >= $warning_seconds;
+		}
+		return $status;
+	}
+
+	/**
+	 * Read persisted status without adding information derived by polling.
+	 *
+	 * @param string $job_id Job ID.
+	 * @param string $path   Status file path.
+	 * @return array<string, mixed>
+	 */
+	private static function read_restore_status( string $job_id, string $path ): array {
+		$status = self::read_restore_status_file( $path );
+		if ( [] !== $status ) {
+			return $status;
 		}
 		$opt = [];
 		try {
@@ -653,31 +1249,95 @@ class RestoreEngine {
 	}
 
 	/**
+	 * Read status from the file shared with static polling.
+	 *
+	 * @param string $path Status file path.
+	 * @return array<string, mixed>
+	 */
+	private static function read_restore_status_file( string $path ): array {
+		if ( '' === $path || ! is_readable( $path ) ) {
+			return [];
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Local status file for restore polling.
+		$raw     = file_get_contents( $path );
+		$decoded = false === $raw ? null : json_decode( $raw, true );
+		return is_array( $decoded ) && isset( $decoded['phase'] ) ? $decoded : [];
+	}
+
+	/**
 	 * Persist restore status to file (and option) so polling survives DB import.
 	 *
 	 * @since 1.0.0
 	 *
-	 * @param string               $job_id Job ID.
+	 * @param string               $job_id    Job ID.
+	 * @param array<string, mixed> $status    Status data.
+	 * @param string|null          $path      Previously resolved status file path.
+	 * @param bool                 $file_only Store progress without accessing wp_options.
+	 * @return void
+	 */
+	private static function persist_restore_status( string $job_id, array $status, ?string $path = null, bool $file_only = false ): void {
+		$path    = $path ?? self::get_restore_status_file_path( $job_id );
+		$current = [];
+		if ( ! in_array( $status['phase'] ?? null, [ 'safety', 'starting' ], true ) ) {
+			$current = $file_only ? self::read_restore_status_file( $path ) : self::read_restore_status( $job_id, $path );
+		}
+		if ( 'failed' === ( $status['phase'] ?? null ) && 'failed' !== ( $current['phase'] ?? null ) ) {
+			$status['failed_phase'] = $current['phase'] ?? '';
+		}
+		if ( isset( $status['phase'] ) && ( $current['phase'] ?? null ) !== $status['phase'] ) {
+			$status['heartbeat_expected'] ??= true;
+		}
+		$merged = array_merge( $current, $status, [ 'heartbeat_at' => time() ] );
+
+		self::write_restore_status_file( $path, $merged );
+		if ( ! $file_only ) {
+			self::persist_restore_status_option( $job_id, $merged );
+		}
+	}
+
+	/**
+	 * Replace the status file without exposing a partial write to pollers.
+	 *
+	 * @param string               $path   Status file path.
 	 * @param array<string, mixed> $status Status data.
 	 * @return void
 	 */
-	private static function persist_restore_status( string $job_id, array $status ): void {
-		$current = self::get_restore_status( $job_id );
-		$merged  = array_merge( $current, $status );
-
-		// Write file FIRST — this survives DB import (wp_options drop/recreate).
-		$path = self::get_restore_status_file_path( $job_id );
-		if ( '' !== $path ) {
-			$dir = dirname( $path );
-			if ( is_dir( $dir ) || wp_mkdir_p( $dir ) ) {
-				$json = wp_json_encode( $merged );
-				if ( false !== $json ) {
-					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Local status file for restore polling.
-					file_put_contents( $path, $json, LOCK_EX );
-				}
-			}
+	private static function write_restore_status_file( string $path, array $status ): void {
+		if ( '' === $path ) {
+			return;
 		}
+		$dir = dirname( $path );
+		if ( ! is_dir( $dir ) && ! wp_mkdir_p( $dir ) ) {
+			return;
+		}
+		$json = wp_json_encode( $status );
+		if ( false === $json ) {
+			return;
+		}
+		$temp = $path . '.tmp-' . uniqid();
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Stage local status JSON beside the destination for atomic replacement.
+		if ( strlen( $json ) === file_put_contents( $temp, $json ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Atomic replacement of the local status file.
+			if ( rename( $temp, $path ) ) {
+				return;
+			}
+			// Windows can reject an overwrite while a static poll holds the file open.
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- A complete temporary write succeeded, so retry the destination under a lock.
+			file_put_contents( $path, $json, LOCK_EX );
+		}
+		if ( is_file( $temp ) ) {
+			wp_delete_file( $temp );
+		}
+	}
 
+	/**
+	 * Mirror status in the database when it is available.
+	 *
+	 * @param string               $job_id Job ID.
+	 * @param array<string, mixed> $merged Status data.
+	 * @return void
+	 */
+	private static function persist_restore_status_option( string $job_id, array $merged ): void {
 		// Best-effort option persist. During DB import, wp_options may be
 		// dropped/recreated causing update_option to fail; file is authoritative.
 		try {
@@ -699,7 +1359,21 @@ class RestoreEngine {
 	public static function set_initial_restore_status( string $job_id ): void {
 		self::persist_restore_status(
 			$job_id,
-			[ 'phase' => 'starting', 'progress' => 0, 'message' => __( 'Restore started.', 'backupridge' ) ]
+			[
+				'phase'                        => 'starting',
+				'progress'                     => 0,
+				'message'                      => __( 'Restore started.', 'backupridge' ),
+				'db_offset'                    => 0,
+				'db_batches'                   => 0,
+				'db_restore_id'                => '',
+				'db_finishing'                 => false,
+				'db_retry_count'               => 0,
+				'error'                        => '',
+				'error_code'                   => '',
+				'warnings'                     => [],
+				'search_replace'               => null,
+				'pre_restore_snapshot_created' => false,
+			]
 		);
 	}
 
@@ -733,7 +1407,10 @@ class RestoreEngine {
 	 * @return void
 	 */
 	protected function set_restore_status( string $job_id, array $status ): void {
-		self::persist_restore_status( $job_id, $status );
+		// The live SQL import replaces wp_options. WordPress can still cache the
+		// old status row, so update_option retries would stall each progress tick.
+		$file_only = null !== $this->recover_db_import && 'db' === ( $status['phase'] ?? null );
+		self::persist_restore_status( $job_id, $status, $this->restore_status_path, $file_only );
 	}
 
 	/**
@@ -938,9 +1615,9 @@ class RestoreEngine {
 					$n,
 					$file_count
 				);
-				$this->set_restore_status( $job_id, [ 'phase' => 'download', 'progress' => $p, 'message' => $msg ] );
+				$this->set_restore_status( $job_id, [ 'phase' => 'download', 'progress' => $p, 'message' => $msg, 'heartbeat_expected' => $done ] );
 			};
-			return $this->remote_downloader->download( $job, $provider_id, $on_progress );
+			return $this->remote_downloader->download( $job, $provider_id, $on_progress, $this->restore_heartbeat_callback( $job_id ) );
 		}
 
 		if ( 'upload' === $source ) {
@@ -1189,7 +1866,19 @@ class RestoreEngine {
 			$this->extract_streamed_part( $job_id, $local_path, $index, $count, $job, $extract_base, $extract_opts );
 		};
 
-		$this->remote_downloader->download_streaming( $job, $provider_id, $process_part );
+		$on_progress = function ( int $bytes ) use ( $job_id ): void {
+			if ( 0 === $bytes ) {
+				$this->set_restore_status(
+					$job_id,
+					[
+						'phase'              => 'download',
+						'message'            => __( 'Downloading and unpacking your backup, one part at a time...', 'backupridge' ),
+						'heartbeat_expected' => false,
+					]
+				);
+			}
+		};
+		$this->remote_downloader->download_streaming( $job, $provider_id, $process_part, $on_progress, $this->restore_heartbeat_callback( $job_id ) );
 	}
 
 	/**
@@ -1732,7 +2421,9 @@ class RestoreEngine {
 					'no'
 				)
 			);
+			wp_cache_delete( $option_name, 'options' );
 		}
+		wp_cache_delete( 'notoptions', 'options' );
 	}
 
 	/**
@@ -2354,47 +3045,56 @@ class RestoreEngine {
 	}
 
 	/**
-	 * User-facing database-restore status (non-technical; progress is overall restore 70–84).
+	 * User-facing database-restore status.
 	 *
-	 * @since 1.21.5
-	 *
-	 * @param int $progress_percent Progress value in the database sub-range (70–84).
+	 * @param int $progress_percent Progress within the database step (0–100).
 	 * @return string Message for restore status JSON.
 	 */
 	private function format_restore_database_status_message( int $progress_percent ): string {
-		if ( $progress_percent >= 84 ) {
-			return __( 'Finishing your database update. Almost done -- please keep this window open.', 'backupridge' );
+		if ( $progress_percent >= 100 ) {
+			return __( 'Finishing your database update.', 'backupridge' );
 		}
-		if ( $progress_percent <= 70 ) {
-			return __( 'Starting to apply your site database from the backup. This step often takes several minutes. The page may look frozen -- please wait and keep this tab open.', 'backupridge' );
-		}
-		$capped = min( 83, max( 71, $progress_percent ) );
-		$inner  = (int) round( ( ( $capped - 70 ) / 14 ) * 100 );
-		if ( $inner < 1 ) {
-			$inner = 1;
-		}
-		if ( $inner > 99 ) {
-			$inner = 99;
+		if ( $progress_percent <= 0 ) {
+			return __( 'Starting to apply your site database from the backup.', 'backupridge' );
 		}
 		return sprintf(
-			/* translators: %d: approximate progress within the database step (1–99). */
-			__( 'Applying your site database from the backup. This often takes several minutes on larger sites. The page may look frozen -- please wait and keep this tab open. (%d%% of this step.)', 'backupridge' ),
-			$inner
+			/* translators: %d: percentage of the database step completed. */
+			__( 'Applying your site database from the backup (%d%% of this step).', 'backupridge' ),
+			$progress_percent
 		);
 	}
 
 	/**
-	 * Throttled restore status updates during SQL import (bytes read vs file size).
+	 * Refresh liveness from progress-capable operations without changing their progress.
+	 *
+	 * @param string $job_id Restore job ID.
+	 * @return \Closure(): void Heartbeat throttled to one write per second.
+	 */
+	private function restore_heartbeat_callback( string $job_id ): \Closure {
+		$last_write = 0.0;
+		return function () use ( $job_id, &$last_write ): void {
+			$now = microtime( true );
+			if ( $now - $last_write < 1.0 ) {
+				return;
+			}
+			$last_write = $now;
+			$this->lock_manager->refresh( $job_id );
+			$this->set_restore_status( $job_id, [ 'heartbeat_expected' => true ] );
+		};
+	}
+
+	/**
+	 * Throttled restore status updates during SQL import (processed bytes vs file size).
 	 *
 	 * @since 1.21.4
 	 *
-	 * @param string             $job_id      Restore job id (empty skips reporting).
-	 * @param SqlStatementReader $reader      Active reader (bytes read so far).
-	 * @param int                $total_bytes SQL file size in bytes (0 skips reporting).
-	 * @param float              $throttle_at Last report microtime; updated when a status is written.
+	 * @param string $job_id      Restore job id (empty skips reporting).
+	 * @param int    $processed   Byte offset after the last processed SQL chunk.
+	 * @param int    $total_bytes SQL file size in bytes (0 skips reporting).
+	 * @param float  $throttle_at Last report microtime; updated when a status is written.
 	 * @return void
 	 */
-	private function maybe_report_db_import_progress( string $job_id, SqlStatementReader $reader, int $total_bytes, float &$throttle_at ): void {
+	private function maybe_report_db_import_progress( string $job_id, int $processed, int $total_bytes, float &$throttle_at ): void {
 		if ( '' === $job_id || $total_bytes < 1 ) {
 			return;
 		}
@@ -2408,17 +3108,14 @@ class RestoreEngine {
 		}
 		$throttle_at = $now;
 		$this->lock_manager->refresh( $job_id );
-		$read = $reader->get_bytes_read();
-		$pct  = 70 + (int) ( ( $read / $total_bytes ) * 14 );
-		if ( $pct > 84 ) {
-			$pct = 84;
-		}
+		$step_progress = min( 99, (int) ( ( $processed / $total_bytes ) * 100 ) );
+		$pct           = 70 + (int) ( ( $processed / $total_bytes ) * 14 );
 		$this->set_restore_status(
 			$job_id,
 			[
 				'phase'    => 'db',
 				'progress' => $pct,
-				'message'  => $this->format_restore_database_status_message( $pct ),
+				'message'  => $this->format_restore_database_status_message( $step_progress ),
 			]
 		);
 	}
@@ -2469,17 +3166,31 @@ class RestoreEngine {
 		$remap_placeholder_values = ( self::AIOWM_TABLE_PREFIX_PLACEHOLDER === $detected_prefix && $detected_prefix !== $target_prefix );
 		$value_remapper           = $remap_placeholder_values ? new SqlStatementValueRemapper() : null;
 
-		$this->prepare_db_session_for_import( $wpdb );
-		$this->resolve_import_pacing_for_host( $wpdb, $job_id );
+		$recover_db_import = function () use ( $plugin_options, $wpdb ): void {
+			// Restore the local settings even after a partial import. Flush the option
+			// cache before reading the imported activation state (#1228).
+			$this->restore_plugin_options_after_import( $plugin_options );
+			$this->purge_imported_backupridge_state();
+			wp_cache_delete( 'alloptions', 'options' );
+			$this->ensure_backupridge_plugin_active();
+			$this->restore_db_session_after_import( $wpdb );
+		};
 
-		$sql_errors = [];
+		$this->recover_db_import = $recover_db_import;
+		$sql_errors              = [];
 
 		try {
+			$this->prepare_db_session_for_import( $wpdb );
+			$this->resolve_import_pacing_for_host( $wpdb, $job_id );
 			$in_routine          = false;
 			$reader              = new SqlStatementReader();
 			$executed_statements = 0;
 			$tables_imported     = 0;
+			$statement_end       = 0;
 			foreach ( $reader->read_statement_chunks( $path ) as $sql_chunk ) {
+				$processed     = $statement_end;
+				$statement_end = $reader->get_statement_end_offset();
+				$this->maybe_report_db_import_progress( $job_id, $processed, $total_bytes, $db_throttle_at );
 				$sql = trim( $sql_chunk );
 				if ( '' === $sql ) {
 					continue;
@@ -2581,7 +3292,7 @@ class RestoreEngine {
 
 					++$executed_statements;
 					$this->maybe_pace_import( $executed_statements );
-					$this->maybe_report_db_import_progress( $job_id, $reader, $total_bytes, $db_throttle_at );
+					$this->maybe_report_db_import_progress( $job_id, empty( $statement_queue ) ? $statement_end : $processed, $total_bytes, $db_throttle_at );
 				}
 			}
 			if ( '' !== $job_id && $total_bytes > 0 ) {
@@ -2590,24 +3301,16 @@ class RestoreEngine {
 					[
 						'phase'    => 'db',
 						'progress' => 84,
-						'message'  => $this->format_restore_database_status_message( 84 ),
+						'message'  => $this->format_restore_database_status_message( 100 ),
 					]
 				);
 			}
 		} finally {
-			// Always restore plugin options (backupridge_*) even on partial import,
-			// so backup list and settings survive when wp_options was rebuilt.
-			$this->restore_plugin_options_after_import( $plugin_options );
-			// Defense in depth (#296): a foreign/older backup's SQL may not exclude
-			// live job/status/cron state the way current exporters do, so strip any
-			// imported backupridge_* transients and cron events before they can
-			// re-dispatch the source job that produced this backup.
-			$this->purge_imported_backupridge_state();
-			wp_cache_delete( 'alloptions', 'options' );
-			// After the cache flush so this reads the just-imported active_plugins value,
-			// not a stale pre-import cache (#1228).
-			$this->ensure_backupridge_plugin_active();
-			$this->restore_db_session_after_import( $wpdb );
+			try {
+				$recover_db_import();
+			} finally {
+				$this->recover_db_import = null;
+			}
 		}
 
 		$error_count = count( $sql_errors );
@@ -3292,40 +3995,12 @@ class RestoreEngine {
 			return $no_op_result;
 		}
 
-		$manifest_site_url = $manifest['host_environment']['wordpress']['site_url'] ?? '';
-		$manifest_home_url = $manifest['host_environment']['wordpress']['home_url'] ?? '';
-		$manifest_reliable = '' !== $manifest_site_url && '' !== $manifest_home_url;
-
-		if ( '' !== $manifest_site_url ) {
-			$old_site_url = $manifest_site_url;
-		} else {
-			$old_site_url = get_option( 'siteurl', '' );
-			// #722: no manifest site_url means we're trusting the just-imported DB, which is
-			// unreliable — a failed/partial options import or a previously stuck restore can
-			// leave this value missing or already equal to the destination, silently skipping S&R.
-			$this->log_manager->log( $job_id, 'warning', __( 'URL search-and-replace: manifest has no site_url; falling back to the just-imported siteurl option (less reliable -- a partial DB import can leave this wrong or unchanged).', 'backupridge' ) );
-		}
-
-		if ( '' !== $manifest_home_url ) {
-			$old_home_url = $manifest_home_url;
-		} else {
-			$old_home_url = get_option( 'home', '' );
-			$this->log_manager->log( $job_id, 'warning', __( 'URL search-and-replace: manifest has no home_url; falling back to the just-imported home option (less reliable -- a partial DB import can leave this wrong or unchanged).', 'backupridge' ) );
-		}
-
-		$old_site_url = (string) $old_site_url;
-		$old_home_url = (string) $old_home_url;
-		$new_site_url = $saved_current_site_url;
-		$new_home_url = $saved_current_home_url;
-
-		$result = [
-			'manifest_reliable' => $manifest_reliable,
-			'ran'               => false,
-			'old_site_url'      => $old_site_url,
-			'new_site_url'      => $new_site_url,
-			'old_home_url'      => $old_home_url,
-			'new_home_url'      => $new_home_url,
-		];
+		$this->log_url_fallbacks( $job_id, $manifest );
+		$result       = $this->replacement_urls( $source_options, $saved_current_site_url, $saved_current_home_url, $manifest );
+		$old_site_url = $result['old_site_url'];
+		$new_site_url = $result['new_site_url'];
+		$old_home_url = $result['old_home_url'];
+		$new_home_url = $result['new_home_url'];
 
 		if ( $database_restored ) {
 			$this->fix_up_site_urls_early( $job_id, $old_site_url, $old_home_url, $new_site_url, $new_home_url );
@@ -3364,6 +4039,44 @@ class RestoreEngine {
 
 		$result['ran'] = true;
 		return $result;
+	}
+
+	/**
+	 * Report when a restore had to rely on imported options for its original URLs.
+	 *
+	 * @param string               $job_id Restore job.
+	 * @param array<string, mixed> $manifest Backup manifest.
+	 */
+	private function log_url_fallbacks( string $job_id, array $manifest ): void {
+		if ( '' === ( $manifest['host_environment']['wordpress']['site_url'] ?? '' ) ) {
+			$this->log_manager->log( $job_id, 'warning', __( 'URL search-and-replace: manifest has no site_url; falling back to the just-imported siteurl option (less reliable -- a partial DB import can leave this wrong or unchanged).', 'backupridge' ) );
+		}
+		if ( '' === ( $manifest['host_environment']['wordpress']['home_url'] ?? '' ) ) {
+			$this->log_manager->log( $job_id, 'warning', __( 'URL search-and-replace: manifest has no home_url; falling back to the just-imported home option (less reliable -- a partial DB import can leave this wrong or unchanged).', 'backupridge' ) );
+		}
+	}
+
+	/**
+	 * Resolve URL provenance before any destination options are overlaid.
+	 *
+	 * @param array<string, mixed> $source_options Restore inputs.
+	 * @param string               $saved_current_site_url Destination site URL.
+	 * @param string               $saved_current_home_url Destination home URL.
+	 * @param array<string, mixed> $manifest Backup manifest.
+	 * @return array{manifest_reliable:bool, ran:bool, old_site_url:string, new_site_url:string, old_home_url:string, new_home_url:string}
+	 */
+	private function replacement_urls( array $source_options, string $saved_current_site_url, string $saved_current_home_url, array $manifest ): array {
+		$wp   = $manifest['host_environment']['wordpress'] ?? [];
+		$site = (string) ( $wp['site_url'] ?? '' );
+		$home = (string) ( $wp['home_url'] ?? '' );
+		return [
+			'manifest_reliable' => '' !== $site && '' !== $home,
+			'ran'               => false,
+			'old_site_url'      => '' !== $site ? $site : (string) ( $source_options['imported_site_urls']['siteurl'] ?? get_option( 'siteurl', '' ) ),
+			'new_site_url'      => $saved_current_site_url,
+			'old_home_url'      => '' !== $home ? $home : (string) ( $source_options['imported_site_urls']['home'] ?? get_option( 'home', '' ) ),
+			'new_home_url'      => $saved_current_home_url,
+		];
 	}
 
 	/**

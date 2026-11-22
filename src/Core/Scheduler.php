@@ -18,7 +18,9 @@ use BackupRidge\Core\TaskManager;
 use BackupRidge\Progress\LogManager;
 use BackupRidge\Progress\StatusManager;
 use BackupRidge\Retention\RetentionPolicy;
+use BackupRidge\Storage\AbstractProvider;
 use BackupRidge\Storage\ParallelUploadCoordinator;
+use BackupRidge\Storage\RetentionDeleteFailureMessage;
 use BackupRidge\Utils\HostPerformanceProfile;
 use BackupRidge\Utils\KillForensics;
 use BackupRidge\Utils\LockManager;
@@ -53,11 +55,23 @@ class Scheduler {
 
 	/**
 	 * Destinations whose remote delete already failed during this Scheduler instance's lifetime
-	 * (one request/pass), keyed by provider ID, so later records skip the retry (#1422).
+	 * (one request/pass), keyed by provider ID, so later records skip the retry (#1422). The
+	 * value is the provider's error (raw, '' when unknown), so later records report it too (#1525).
 	 *
-	 * @var array<string, true>
+	 * @var array<string, string>
 	 */
 	private array $remote_delete_failed_destinations = [];
+
+	/**
+	 * Failures of this pass grouped by outcome and destination, so one notice can say "3 backups"
+	 * instead of naming only the last one (#1525). `kind` => provider ID => aggregate.
+	 *
+	 * @var array<string, array<string, array{backups: array<string, string>, since: int, days: int, reason: string}>>
+	 */
+	private array $remote_delete_pass = [
+		RetentionDeleteFailureMessage::KIND_DEFERRED => [],
+		RetentionDeleteFailureMessage::KIND_GAVE_UP  => [],
+	];
 
 	/**
 	 * How long a pruned job is kept while its remote copies cannot be deleted before the prune
@@ -3010,9 +3024,11 @@ class Scheduler {
 	 * logged as an accepted orphan instead of being silent.
 	 *
 	 * @since 1.45.3
+	 * @since 1.49.0 Names the destination, carries the provider's error and aggregates per destination (#1525).
 	 *
-	 * @param array<string, mixed> $job                 Job array.
-	 * @param array<int, string>   $failed_destinations Provider IDs whose remote copies survive.
+	 * @param array<string, mixed>  $job                 Job array.
+	 * @param array<string, string> $failed_destinations Provider ID => the provider's error ('' when unknown) for
+	 *                                                   each destination whose remote copies survive.
 	 * @return bool True when the caller must keep the job; false when it may proceed with the prune.
 	 */
 	private function defer_job_removal_for_failed_remote_delete( array $job, array $failed_destinations ): bool {
@@ -3020,32 +3036,103 @@ class Scheduler {
 		$now     = \time();
 		$since   = (int) ( $job['remote_delete_pending_since'] ?? 0 );
 		$window  = \max( 0, (int) \apply_filters( 'backupridge_remote_delete_give_up_seconds', self::REMOTE_DELETE_GIVE_UP_SECONDS ) );
-		$dests   = \implode( ', ', $failed_destinations );
 		$give_up = $since > 0 && ( $now - $since ) >= $window;
+		$label   = $this->describe_job_for_retention_message( $job );
+		$kind    = $give_up ? RetentionDeleteFailureMessage::KIND_GAVE_UP : RetentionDeleteFailureMessage::KIND_DEFERRED;
+		$first   = $since > 0 ? $since : $now;
+		$days    = (int) \floor( ( $now - $first ) / \DAY_IN_SECONDS );
 
-		if ( $give_up ) {
-			$message = \sprintf(
-				'Retention: giving up on deleting remote copies of this backup from %s after %d days; removing the record anyway. Any surviving copies are now orphaned; delete them at the destination manually.',
-				$dests,
-				(int) \floor( ( $now - $since ) / \DAY_IN_SECONDS )
-			);
-			$this->log_job_retention_message( $job_id, LogManager::LEVEL_WARNING, $message );
-			\do_action( 'backupridge_retention_error', $message );
-			return false;
-		}
-
-		if ( 0 === $since ) {
+		if ( ! $give_up && 0 === $since ) {
 			$this->task_manager->update_job( $job_id, [ 'remote_delete_pending_since' => $now ] );
 		}
 
-		$message = \sprintf(
-			'Retention: this backup is due for deletion but its remote copies could not be removed from %s. Keeping the record so they are not orphaned; will retry on the next retention pass.',
-			$dests
-		);
-		$this->log_job_retention_message( $job_id, LogManager::LEVEL_WARNING, $message );
-		\do_action( 'backupridge_retention_error', $message );
+		foreach ( $failed_destinations as $destination => $reason ) {
+			$destination = (string) $destination;
+			$resolved    = $this->resolve_retention_destination( $destination );
 
-		return true;
+			// Aggregate for the dashboard notice: the stored notice is the last one raised, so it
+			// must already count every backup of this destination seen so far in the pass.
+			$aggregate                      = $this->remote_delete_pass[ $kind ][ $destination ] ?? [
+				'backups' => [],
+				'since'   => $first,
+				'days'    => 0,
+				'reason'  => '',
+			];
+			$aggregate['backups'][ $job_id ] = $label;
+			$aggregate['since']             = \min( $aggregate['since'], $first );
+			$aggregate['days']              = \max( $aggregate['days'], $days );
+			if ( '' === $aggregate['reason'] ) {
+				$aggregate['reason'] = $reason;
+			}
+			$this->remote_delete_pass[ $kind ][ $destination ] = $aggregate;
+
+			if ( $give_up ) {
+				$job_message = RetentionDeleteFailureMessage::gave_up( $resolved['name'], [ $label ], $reason, $days );
+				$message     = RetentionDeleteFailureMessage::gave_up( $resolved['name'], \array_values( $aggregate['backups'] ), $aggregate['reason'], $aggregate['days'] );
+			} else {
+				$job_message = RetentionDeleteFailureMessage::deferred( $resolved['name'], [ $label ], $reason, $first + $window );
+				$message     = RetentionDeleteFailureMessage::deferred( $resolved['name'], \array_values( $aggregate['backups'] ), $aggregate['reason'], $aggregate['since'] + $window );
+			}
+
+			$this->log_job_retention_message( $job_id, LogManager::LEVEL_WARNING, $job_message );
+			\do_action(
+				'backupridge_retention_error',
+				$message,
+				$resolved['provider'],
+				[
+					'kind'        => $kind,
+					'destination' => $resolved['name'],
+				]
+			);
+		}
+
+		return ! $give_up;
+	}
+
+	/**
+	 * Short label for a job in a retention message: its backup name, else its stem, else its date.
+	 *
+	 * @param array<string, mixed> $job Job array.
+	 * @return string
+	 */
+	private function describe_job_for_retention_message( array $job ): string {
+		foreach ( [ 'backup_name', 'backup_name_stem' ] as $key ) {
+			if ( isset( $job[ $key ] ) && \is_string( $job[ $key ] ) && '' !== \trim( $job[ $key ] ) ) {
+				return \trim( $job[ $key ] );
+			}
+		}
+		$created = (int) ( $job['created_at'] ?? 0 );
+		if ( $created > 0 ) {
+			return \wp_date( (string) \get_option( 'date_format', 'F j, Y' ), $created );
+		}
+		return \__( 'unnamed backup', 'backupridge' );
+	}
+
+	/**
+	 * Display name and provider object for a destination ID, for naming it in a message and
+	 * passing it to `backupridge_retention_error`. Never throws; the name is never the raw ID.
+	 *
+	 * @param string $provider_id Provider ID.
+	 * @return array{name: string, provider: AbstractProvider|null}
+	 */
+	private function resolve_retention_destination( string $provider_id ): array {
+		$name     = '';
+		$provider = null;
+		try {
+			$storage_manager = $this->engine->get_storage_manager();
+			$name            = \trim( $storage_manager->get_destination_name( $provider_id ) );
+			$provider        = $storage_manager->get_provider_instance( $provider_id );
+		} catch ( \Throwable $e ) {
+			unset( $e ); // Fall through to the generic label.
+		}
+		if ( '' === $name || $name === $provider_id ) {
+			$name = \__( 'a storage destination', 'backupridge' );
+		}
+
+		return [
+			'name'     => $name,
+			'provider' => $provider,
+		];
 	}
 
 	/**
@@ -3077,9 +3164,10 @@ class Scheduler {
 	 *
 	 * @since 1.30.0
 	 * @since 1.45.3 Returns failed destination IDs (#1422).
+	 * @since 1.49.0 Returns provider ID => the provider's error, so the notice can show it (#1525).
 	 *
 	 * @param array<string, mixed> $job Job array (uses 'backup_name_stem'/'backup_name' and 'remote_destinations').
-	 * @return array<int, string> Provider IDs whose remote copies survive.
+	 * @return array<string, string> Provider ID => error message ('' when unknown) for each destination whose remote copies survive.
 	 */
 	private function delete_remote_archives_before_job_record_removed( array $job ): array {
 		$stem = (string) ( $job['backup_name_stem'] ?? $job['backup_name'] ?? '' );
@@ -3095,7 +3183,7 @@ class Scheduler {
 		$attempt    = [];
 		foreach ( $destinations as $destination ) {
 			if ( \is_string( $destination ) && isset( $this->remote_delete_failed_destinations[ $destination ] ) ) {
-				$known_dead[] = $destination;
+				$known_dead[ $destination ] = $this->remote_delete_failed_destinations[ $destination ];
 			} else {
 				$attempt[] = $destination;
 			}
@@ -3104,9 +3192,12 @@ class Scheduler {
 			return $known_dead;
 		}
 
+		$failed = [];
 		try {
 			$storage_manager = $this->engine->get_storage_manager();
-			$failed          = $storage_manager->delete_remote_archives_for_stem( $stem, $attempt );
+			foreach ( $storage_manager->delete_remote_archives_for_stem( $stem, $attempt ) as $provider_id => $error ) {
+				$failed[ (string) $provider_id ] = $error;
+			}
 		} catch ( \Throwable $e ) {
 			if ( \function_exists( 'backupridge_debug_log' ) ) {
 				\backupridge_debug_log(
@@ -3118,14 +3209,19 @@ class Scheduler {
 					)
 				);
 			}
-			$failed = \array_values( \array_filter( $attempt, 'is_string' ) );
+			$failed = [];
+			foreach ( $attempt as $destination ) {
+				if ( \is_string( $destination ) ) {
+					$failed[ $destination ] = $e->getMessage();
+				}
+			}
 		}
 
-		foreach ( $failed as $destination ) {
-			$this->remote_delete_failed_destinations[ $destination ] = true;
+		foreach ( $failed as $destination => $reason ) {
+			$this->remote_delete_failed_destinations[ $destination ] = $reason;
 		}
 
-		return \array_merge( $known_dead, $failed );
+		return $known_dead + $failed;
 	}
 
 	/**

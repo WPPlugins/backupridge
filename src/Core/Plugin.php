@@ -362,6 +362,21 @@ class Plugin {
 		// which the watchdog above cannot -- it only exists once that call has run.
 		\add_action( PostCompletionTailRunner::RESUME_HOOK, [ $this, 'run_post_completion_tail_resume' ] );
 
+		\add_action(
+			'backupridge_continue_database_restore',
+			static function ( string $job_id, string $token ) use ( $backupridge_dir ): void {
+				$engine = \BackupRidge\Restore\RestoreOrchestrator::build_restore_engine(
+					new TaskManager(),
+					new \BackupRidge\Utils\LockManager( $backupridge_dir . '/locks' ),
+					new \BackupRidge\Progress\LogManager( $backupridge_dir . '/logs' ),
+					new \BackupRidge\Admin\SettingsManager()
+				);
+				$engine->continue_database_restore( $job_id, $token );
+			},
+			10,
+			2
+		);
+
 		if ( wp_doing_ajax() ) {
 			// Initialize global dependencies for AjaxHandler.
 			$task_manager     = new \BackupRidge\Core\TaskManager();

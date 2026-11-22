@@ -31,6 +31,22 @@ class SqlStatementReader {
 	private int $bytes_read = 0;
 
 	/**
+	 * Byte offset after the latest statement and its delimiter.
+	 *
+	 * @var int
+	 */
+	private int $statement_end_offset = 0;
+
+	/**
+	 * Return the next byte to read after the latest yielded statement.
+	 *
+	 * @return int Absolute byte offset.
+	 */
+	public function get_statement_end_offset(): int {
+		return $this->statement_end_offset;
+	}
+
+	/**
 	 * Bytes read from the SQL file so far in this read_statement_chunks() run.
 	 *
 	 * @since 1.21.4
@@ -51,12 +67,13 @@ class SqlStatementReader {
 	 * @since 1.17.2
 	 *
 	 * @param string $path Absolute path to SQL file.
+	 * @param int    $offset Absolute offset at a statement boundary.
 	 *
 	 * @return \Generator<int, string> Generator yielding raw chunks.
 	 *
 	 * @throws \RuntimeException When the file is not readable.
 	 */
-	public function read_statement_chunks( string $path ): \Generator {
+	public function read_statement_chunks( string $path, int $offset = 0 ): \Generator {
 		if ( '' === $path || ! is_readable( $path ) ) {
 			throw new \RuntimeException(
 				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
@@ -73,7 +90,8 @@ class SqlStatementReader {
 			);
 		}
 
-		$this->bytes_read = 0;
+		$this->bytes_read           = $offset;
+		$this->statement_end_offset = $offset;
 
 		$delimiter_lf       = ";\n";
 		$delimiter_crlf     = ";\r\n";
@@ -85,11 +103,20 @@ class SqlStatementReader {
 
 		$buffer = '';
 		try {
+			if ( $offset < 0 || 0 !== \fseek( $handle, $offset ) ) {
+				throw new \RuntimeException(
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+					__( 'Could not seek to the database restore position.', 'backupridge' )
+				);
+			}
 			while ( ! \feof( $handle ) ) {
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Streaming SQL dump in fixed-size chunks.
 				$read = \fread( $handle, $chunk_size );
 				if ( false === $read ) {
-					break;
+					throw new \RuntimeException(
+						// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+						__( 'Could not read the database restore file.', 'backupridge' )
+					);
 				}
 				if ( '' === $read ) {
 					continue;
@@ -121,13 +148,15 @@ class SqlStatementReader {
 						$drop_len = $delimiter_lf_len;
 					}
 
-					$statement = \substr( $buffer, 0, $pos );
+					$statement                   = \substr( $buffer, 0, $pos );
+					$this->statement_end_offset += $pos + $drop_len;
 					yield $statement;
 					$buffer = \substr( $buffer, $pos + $drop_len );
 				}
 			}
 
 			if ( '' !== $buffer ) {
+				$this->statement_end_offset = $this->bytes_read;
 				yield $buffer;
 			}
 		} finally {

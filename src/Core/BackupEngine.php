@@ -2498,6 +2498,26 @@ class BackupEngine {
 			5
 		);
 
+		// A failed attempt that StorageManager has persisted is progress towards a terminal
+		// state, even though no part landed (#1523): the attempt/round budget is bounded, so
+		// each spent attempt brings the destination one step closer to failed_*. Without this,
+		// a destination failing every part made every slice read as "no forward progress", and
+		// the stall detector aborted the whole job (dropping the destinations that succeeded)
+		// before that destination's budget ran out.
+		// A round handed to the next slice is the same kind of step (a slice can begin by
+		// recording the round its previous slice ran out of time to record).
+		$resumption = $this->resumption;
+		foreach ( [ 'backupridge_upload_provider_attempt_spent', 'backupridge_upload_provider_deferred' ] as $towards_terminal ) {
+			\add_action(
+				$towards_terminal,
+				static function () use ( $resumption ): void {
+					$resumption->record_activity();
+				},
+				10,
+				0
+			);
+		}
+
 		// Hand a destination that has spent its in-slice attempts to the resumption machinery
 		// for another round, one slice later. schedule_resumption() throws
 		// ResumptionRequiredException to unwind, so upload_state keeps the parts that already
