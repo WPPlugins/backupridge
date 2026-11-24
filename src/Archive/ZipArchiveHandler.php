@@ -336,43 +336,16 @@ class ZipArchiveHandler implements ArchiveHandlerInterface {
 			);
 		}
 
-		// Part 2+ must exist from a previous run. If missing (e.g. host cleanup, disk issue),
-		// try resuming from the previous part so the backup can continue.
-		if ( $this->part_number > 1 && ! file_exists( $this->current_path ) ) {
-			$prev_path = $this->get_part_path( $this->part_number - 1 );
-			if ( file_exists( $prev_path ) ) {
-				$missing_part       = $this->part_number;
-				$this->part_number  = $this->part_number - 1;
-				$this->current_path = $prev_path;
-				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					\backupridge_debug_log(
-						sprintf(
-							'archive part fallback: requested part %d missing, resuming from part %d (path=%s)',
-							$missing_part,
-							$this->part_number,
-							$prev_path
-						)
-					);
-				}
-				if ( \function_exists( 'backupridge_debug_log' ) ) {
-					\backupridge_debug_log(
-						\sprintf(
-							'BackupRidge: resuming from part %d (part %d missing, possibly removed by host).',
-							$this->part_number,
-							$missing_part
-						)
-					);
-				}
-			} else {
-				throw new \RuntimeException(
-					sprintf(
-						/* translators: %s: Part file path */
-						__( 'Archive part file missing; cannot resume: %s', 'backupridge' ),
-						$this->current_path
-					)
-				);
-			}
-		}
+		// A missing part is opened as a new, empty one (CREATE below). The caller
+		// guarantees that is what it is: a part a split opened but nothing was written to
+		// (ZipArchive never writes an empty archive to disk). FileBackup never passes in a
+		// rolling (low-disk) part that has finished -- one recorded by the upload
+		// coordinator, or one renamed to its final name before a kill kept it from being
+		// recorded -- it resumes on a new part instead. Falling back to part N-1 re-split
+		// N-1 and reported it finished a second time, and in rolling mode N-1 has already
+		// been uploaded and deleted, so the resume failed outright (#1531). A part a host
+		// deleted after data was written to it is lost either way; the entry-count
+		// verification at finalize reports that.
 
 		$this->zip = new \ZipArchive();
 		$result    = $this->zip->open( $this->current_path, \ZipArchive::CREATE );

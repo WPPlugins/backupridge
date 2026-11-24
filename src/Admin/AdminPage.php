@@ -2710,6 +2710,8 @@ class AdminPage {
 			'pathLabel'         => \__( 'Path:', 'backupridge' ),
 			'connected'        => \__( 'Connected', 'backupridge' ),
 			'unavailable'      => \__( 'Unavailable', 'backupridge' ),
+			/* translators: %s: storage service name, e.g. OneDrive */
+			'needsReconnect'   => \__( '%s needs to be reconnected', 'backupridge' ),
 			'notTested'        => \__( 'Not tested', 'backupridge' ),
 			'noFiles'          => \__( 'No files', 'backupridge' ),
 			'noFilesFoundInComponents' => \__( 'No files found in selected components', 'backupridge' ),

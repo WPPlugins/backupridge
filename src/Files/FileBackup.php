@@ -22,6 +22,7 @@ use BackupRidge\Utils\ArchiveOperationEstimator;
 use BackupRidge\Utils\BackupThrottle;
 use BackupRidge\Utils\OptionPersistence;
 use BackupRidge\Utils\ResumptionManager;
+use BackupRidge\Utils\ResumptionRequiredException;
 use BackupRidge\Utils\MemoryManager;
 use BackupRidge\Utils\KillForensics;
 use BackupRidge\Progress\LogManager;
@@ -112,6 +113,18 @@ class FileBackup {
 	private const CHECKPOINT_ARCHIVE_PART = 'archive_part_zip';
 
 	/**
+	 * Checkpoint key set in rolling (low-disk) mode once the finalize close has run:
+	 * the last part's number and the metadata entry names the close added (#1533).
+	 *
+	 * The close fires the part-finished hook, whose upload can hand off or be killed.
+	 * The next slice must then finish that part and the final check, not open a new
+	 * part and add the manifest a second time.
+	 *
+	 * @var string
+	 */
+	private const CHECKPOINT_ROLLING_FINAL_CLOSE = 'rolling_final_close';
+
+	/**
 	 * Minimum fractional difference between the currently active archive part-size
 	 * cap and a mid-job recomputed one for the recompute to actually be applied
 	 * (#665). Damps a recompute that would land on essentially the same value as
@@ -190,6 +203,23 @@ class FileBackup {
 	private $part_size_pinned = false;
 
 	/**
+	 * A slice hand-off raised inside a part close, held until the caller has saved its
+	 * checkpoint (#1531).
+	 *
+	 * In rolling (low-disk) mode a close fires backupridge_archive_part_finished, and
+	 * RollingUploadCoordinator uploads the part from inside that hook. When the slice is
+	 * out of time, the upload yields by throwing ResumptionRequiredException (after
+	 * schedule_resumption() has already run). Unwinding straight out of the close skipped
+	 * the caller's checkpoint, so the next slice re-archived the batch into a new part,
+	 * and on every timed hand-off the remote gained a part. The closes catch it here
+	 * instead; callers persist, then rethrow it via rethrow_deferred_yield() or
+	 * hand_off(), and never schedule a second resumption for the same slice.
+	 *
+	 * @var ResumptionRequiredException|null
+	 */
+	private $deferred_yield = null;
+
+	/**
 	 * Component root directory mapping
 	 *
 	 * Maps component keys to WordPress functions/constants.
@@ -249,6 +279,7 @@ class FileBackup {
 	 * @throws \RuntimeException When backup stalls without checkpoint progress.
 	 */
 	public function backup( array $job, ?callable $abort_check = null ): array {
+		$this->deferred_yield  = null;
 		$settings              = $job['settings_snapshot'] ?? get_option( 'backupridge_settings', [] );
 		$batch_size            = (int) ( $settings['file_batch_size'] ?? 200 );
 		$configured_batch_size = $batch_size;
@@ -351,18 +382,33 @@ class FileBackup {
 			}
 		}
 
+		// Rolling mode: an earlier slice already ran the finalize close. Finish its last
+		// part and the final check; the archive must not be opened again (#1533).
+		$rolling_final_close = ! empty( $job['rolling_upload_active'] ) ? ( $checkpoints[ self::CHECKPOINT_ROLLING_FINAL_CLOSE ] ?? null ) : null;
+		if ( \is_array( $rolling_final_close ) ) {
+			return $this->finish_rolling_final_close( $job, $checkpoints, $components, $rolling_final_close, $files_added_total, $files_skipped_total, $db_entries_added_total );
+		}
+
 		// Open (or reopen) the archive handler when work remains. That means there are
 		// uncompleted file components; or the archive was opened on a prior segment but
 		// not yet finalized, so we must still embed the database and close it (finalize
 		// is resumable, #280); or this is a database-only backup whose SQL file still
 		// needs an archive container.
+		//
+		// Normal mode keeps part 1 under its .building name until finalize, so that file
+		// shows the archive is still open. Rolling mode uploads and deletes each part as
+		// it finishes, part 1 long before finalize, so there the job's own state decides:
+		// opened and not finalized (the early-out above) means finalize is pending (#1533).
 		$archive_open_key = self::CHECKPOINT_ARCHIVE_OPEN;
 		$finalize_pending = ! empty( $checkpoints[ $archive_open_key ] )
 			&& '' !== $archive_path
-			&& \file_exists( $archive_path . '.building' );
+			&& ( ! empty( $job['rolling_upload_active'] ) || \file_exists( $archive_path . '.building' ) );
 		$handler          = null;
 		$max_size_bytes   = 0;
 		$max_size_mb      = 0;
+		// Final path and number of a finished-but-unrecorded rolling part found on resume.
+		$orphaned_rolling_part        = '';
+		$orphaned_rolling_part_number = 0;
 		if ( $has_uncompleted_components || $finalize_pending || ( ! empty( $components['database'] ) && ! $this->has_file_components( $components ) ) ) {
 			$handler = $this->archive->get_handler();
 
@@ -515,10 +561,58 @@ class FileBackup {
 				// since (#735). Logging stays below, after the resumed-archive line.
 				$unfinished_close_uncounted = $this->consume_unfinished_close_marker( $job_id, $handler, $archive_path, $files_added_total, (int) ( $checkpoints['rearchive_allowance'] ?? 0 ) );
 
-				if ( $reopen_too_costly ) {
+				// Rolling (low-disk) mode: a hand-off that closed part N with data in it also
+				// finished it, so the coordinator has uploaded it (or will, from
+				// resume_pending_uploads()) and deleted it locally, while the checkpoint can
+				// still name N. Reopening N would start a second, empty part N whose upload
+				// replaces the first one on the remote (#1531). Only a part the coordinator
+				// has not recorded -- one a split opened and nothing was written to -- may be
+				// reopened.
+				$rolling_part_finished = $this->rolling_part_already_finished( $job_id, $part );
+
+				// A host kill between the coordinator renaming part N to its final name and
+				// recording it leaves N finished but unrecorded: no .building file, the
+				// final-named part on disk, rolling_part_count below N. Reopening N then
+				// started an empty part whose finish resolved to the old final file and
+				// uploaded it as if it held the new part's files. Hand the finished part
+				// to the coordinator instead, once the identity listener is registered
+				// below, and continue on N+1. The checkpoint keeps naming N until then, so
+				// a slice that ends first finds the same part again (#1531 review).
+				$orphaned_rolling_part = $rolling_part_finished ? '' : $this->rolling_part_renamed_but_unrecorded( $job_id, $archive_path, $building_path, $part );
+
+				if ( '' !== $orphaned_rolling_part ) {
+					$orphaned_rolling_part_number = $part;
+					$handler->resume_with_new_part( $building_path, $part );
+					$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $handler->get_part_count() ) );
+					$this->log_unfinished_close( $job_id, $unfinished_close_uncounted, $checkpoints );
+				} elseif ( $rolling_part_finished ) {
 					$handler->resume_with_new_part( $building_path, $part );
 					$checkpoints[ $archive_part_key ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
+					$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $handler->get_part_count() ) );
+					$this->log_unfinished_close( $job_id, $unfinished_close_uncounted, $checkpoints );
+					$this->status->log(
+						$job_id,
+						'info',
+						sprintf(
+							/* translators: %d: part number already uploaded */
+							__( 'Resuming on a new archive part: part %d was already uploaded and released in low-disk mode.', 'backupridge' ),
+							$part
+						)
+					);
+				} elseif ( $reopen_too_costly ) {
+					$handler->resume_with_new_part( $building_path, $part );
+					if ( ! empty( $job['rolling_upload_active'] ) ) {
+						// Rolling mode: part N stays on disk unrecorded (for example after the
+						// embed's hand-off) and nothing else would ever finish it. Hand it to the
+						// coordinator like a renamed-but-unrecorded part, below, once the identity
+						// listener is registered; only then does the checkpoint move on (#1534 review).
+						$orphaned_rolling_part        = $resume_part_path;
+						$orphaned_rolling_part_number = $part;
+					} else {
+						$checkpoints[ $archive_part_key ] = $handler->get_part_count();
+						$this->persist_checkpoints( $job_id, $checkpoints, true );
+					}
 					$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $handler->get_part_count() ) );
 					$this->log_unfinished_close( $job_id, $unfinished_close_uncounted, $checkpoints );
 					$this->status->log(
@@ -533,12 +627,8 @@ class FileBackup {
 					);
 				} else {
 					$handler->reopen_for_resumption( $building_path, $part );
-					$actual_part = $handler->get_part_count();
-					$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $actual_part ) );
+					$this->status->log_if_changed( $job_id, 'info', 'resumed_archive', sprintf( 'Resumed archive: %s (part %d)', basename( $archive_path ), $handler->get_part_count() ) );
 					$this->log_unfinished_close( $job_id, $unfinished_close_uncounted, $checkpoints );
-					if ( \function_exists( 'backupridge_debug_log' ) && $actual_part !== $part ) {
-						\backupridge_debug_log( sprintf( 'FileBackup resume: reopened part %d (checkpoint had %d)', $actual_part, $part ) );
-					}
 
 					// If the reopened part already exceeds the split threshold (e.g. duplicate writes
 					// from lost checkpoints), split immediately so ZipArchive::close() stays bounded.
@@ -572,10 +662,10 @@ class FileBackup {
 							// new part instead, capping that cost at one final close. Nothing is
 							// buffered at this point (the part was just reopened), so the
 							// rotation's close is not recorded as a throughput sample.
-							// Still reachable after the #724 pre-reopen check: that one reads the
-							// part's compressed size on disk, while this one reads the size the
-							// handler reports once open, which can differ (e.g. a handler that
-							// resolved a different part than the checkpoint named).
+							// The #724 pre-reopen check above applies the same test to the same
+							// part file (reopen_for_resumption() always opens the part the
+							// checkpoint names), so this only fires if that file changed size
+							// between the two reads. Kept as a guard.
 							$handler->rotate_part();
 							$checkpoints[ $archive_part_key ] = $handler->get_part_count();
 							$this->persist_checkpoints( $job_id, $checkpoints, true );
@@ -869,8 +959,32 @@ class FileBackup {
 		// first, and reads each part's actual entry names while the part still exists on
 		// disk -- RollingUploadCoordinator's priority-10 listener uploads and deletes it
 		// right after. See register_rolling_identity_verification()'s docblock.
-		if ( null !== $handler && ! empty( $job['rolling_upload_active'] ) && ! empty( $component_index ) ) {
-			$this->register_rolling_identity_verification( $job, array_keys( $component_index ), $handler );
+		// A slice that only resumes finalize has no unfinished component in the scan
+		// index, but the part still open can hold the last files: check those against
+		// every enabled component (#1533).
+		$rolling_identity_components = ! empty( $component_index )
+			? array_keys( $component_index )
+			: ( $finalize_pending ? $this->get_enabled_file_component_keys( $components ) : [] );
+		if ( null !== $handler && ! empty( $job['rolling_upload_active'] ) && ! empty( $rolling_identity_components ) ) {
+			$this->register_rolling_identity_verification( $job, $rolling_identity_components, $handler );
+		}
+
+		// Finish the part a killed slice left renamed but unrecorded (see the resume
+		// block): both listeners are registered now, so the part is verified, recorded,
+		// uploaded and released like any other. Only then does the checkpoint move on.
+		if ( null !== $handler && '' !== $orphaned_rolling_part ) {
+			$this->fire_part_finished_hook_for_current_part( $handler, $orphaned_rolling_part, $orphaned_rolling_part_number );
+			$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
+			$this->persist_checkpoints( $job_id, $checkpoints, true );
+			$this->status->log(
+				$job_id,
+				'info',
+				sprintf(
+					/* translators: %d: archive part number */
+					__( 'Resuming on a new archive part: part %d was closed but not yet uploaded when the previous run stopped, so it was uploaded first.', 'backupridge' ),
+					$orphaned_rolling_part_number
+				)
+			);
 		}
 
 		foreach ( $component_index as $component => $comp_summary ) {
@@ -975,7 +1089,7 @@ class FileBackup {
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
 					$this->status->log( $job_id, 'info', __( 'Approaching time limit; stopping and scheduling resumption.', 'backupridge' ) );
-					$this->resumption->schedule_resumption( $job_id );
+					$this->hand_off( $job_id );
 					return []; // Resuming: archive not complete, paths updated on final run.
 				}
 				// Stop and reschedule if memory is low to avoid OOM (next segment starts with fresh process).
@@ -1034,7 +1148,7 @@ class FileBackup {
 					} else {
 						$this->status->log( $job_id, 'info', __( 'Memory limit approaching; stopping and scheduling resumption.', 'backupridge' ) );
 					}
-					$this->resumption->schedule_resumption( $job_id );
+					$this->hand_off( $job_id );
 					return []; // Resuming: next segment runs in a new process with fresh memory.
 				}
 
@@ -1110,7 +1224,7 @@ class FileBackup {
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
 					$this->status->log( $job_id, 'info', __( 'Approaching time limit; stopping and scheduling resumption.', 'backupridge' ) );
-					$this->resumption->schedule_resumption( $job_id );
+					$this->hand_off( $job_id );
 					return []; // Resuming: archive not complete.
 				}
 
@@ -1166,7 +1280,7 @@ class FileBackup {
 					$this->status->update_phase_progress( $base_processed + $cumulative_processed, max( 1, $total_file_count ) );
 					$this->status->force_persist();
 					$this->status->log( $job_id, 'info', __( 'Approaching time limit; stopping and scheduling resumption.', 'backupridge' ) );
-					$this->resumption->schedule_resumption( $job_id );
+					$this->hand_off( $job_id );
 					return []; // Resuming: archive not complete, paths updated on final run.
 				}
 
@@ -1194,6 +1308,9 @@ class FileBackup {
 					$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 					$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
 					$last_checkpoint_time = $now;
+					// A rolling upload that yielded inside this flush's split ends the
+					// slice now that its cursor is saved (#1531).
+					$this->rethrow_deferred_yield();
 				}
 			}
 
@@ -1204,6 +1321,7 @@ class FileBackup {
 				$this->maybe_recompute_mid_job_cap( $handler, $max_size_bytes, $max_size_mb, $checkpoints, $job_id );
 				$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $handler->get_part_count();
 				$this->persist_checkpoints( $job_id, $checkpoints, true, $stall_fp_arg );
+				$this->rethrow_deferred_yield();
 			}
 
 			$cp_key                 = 'files_' . $component . '_complete';
@@ -1348,7 +1466,7 @@ class FileBackup {
 							)
 						);
 						$this->persist_checkpoints( $job_id, $checkpoints, true );
-						$this->resumption->schedule_resumption( $job_id );
+						$this->hand_off( $job_id );
 						return []; // Unreachable: schedule_resumption() throws.
 					}
 
@@ -1365,6 +1483,9 @@ class FileBackup {
 					$checkpoints['db_embed_part_index'] = $db_embed_part_index;
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
 					$this->resumption->record_activity();
+					// A rolling upload that yielded inside this chunk's split ends the slice
+					// now that the offset past the chunk is saved (#1531).
+					$this->rethrow_deferred_yield();
 
 					// Arm the committed-throughput guard (#549) for the embed tail (#579):
 					// record_activity() alone only proves the slice did *something*, which is
@@ -1393,7 +1514,7 @@ class FileBackup {
 					);
 
 					if ( $this->resumption->should_resume() ) {
-						$this->resumption->schedule_resumption( $job_id );
+						$this->hand_off( $job_id );
 						return []; // Unreachable: schedule_resumption() throws.
 					}
 				}
@@ -1412,6 +1533,10 @@ class FileBackup {
 				return []; // Unreachable: schedule_resumption() throws.
 			}
 		}
+
+		// Every close that can hold a rolling upload's hand-off is followed by a checkpoint
+		// and rethrow above; never finalize past one that slipped through (#1531).
+		$this->rethrow_deferred_yield();
 
 		// Log total size on disk (files + database) before closing the archive.
 		$status     = $this->status->get_status();
@@ -1517,23 +1642,26 @@ class FileBackup {
 			// re-fetching after firing the hook would see nothing where rolling mode has
 			// already deleted the part.
 			$building_paths = $handler->get_all_part_paths();
+
+			// Rolling mode: the hook below uploads the last part, and that upload can hand
+			// off or be killed. Record the close first, so the next slice finishes this
+			// part and the final check instead of adding the manifest to a new part (#1533).
+			if ( ! empty( $job['rolling_upload_active'] ) ) {
+				$checkpoints[ self::CHECKPOINT_ROLLING_FINAL_CLOSE ] = [
+					'part'           => $part_count,
+					'identity_names' => $identity_entry_names,
+					'embedded_names' => \is_array( $embedded_files ) ? array_map( 'strval', array_keys( $embedded_files ) ) : [],
+				];
+				$checkpoints[ self::CHECKPOINT_ARCHIVE_PART ] = $part_count;
+				$this->persist_checkpoints( $job_id, $checkpoints, true );
+			}
+
 			if ( ! empty( $building_paths ) ) {
 				$this->fire_part_finished_hook_for_current_part( $handler, (string) end( $building_paths ), $part_count );
 			}
 
 			// Clean up scan manifest files; no longer needed after successful archive.
-			if ( \file_exists( $manifest_path ) ) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
-				@\unlink( $manifest_path );
-			}
-			// Remove per-component manifest files (v2 split format).
-			foreach ( $this->get_file_component_keys() as $comp_key ) {
-				$comp_manifest = $manifest_dir . '/scan_manifest_' . $comp_key . '.dat';
-				if ( \file_exists( $comp_manifest ) ) {
-					// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
-					@\unlink( $comp_manifest );
-				}
-			}
+			$this->delete_scan_manifests( $job );
 
 			// Rename .building files to final paths so the zip is on disk atomically (avoids 0-byte file on some hosts).
 			$archive_dir  = \dirname( $archive_path );
@@ -1563,22 +1691,7 @@ class FileBackup {
 			// verification: that is where a reader chasing a shortfall needs it, since
 			// skipped files never enter expected_entries and so can be ruled out as the
 			// cause rather than guessed at.
-			if ( $files_skipped_total > 0 ) {
-				$this->status->log(
-					$job_id,
-					LogManager::LEVEL_WARNING,
-					sprintf(
-						/* translators: %d: number of files skipped across the whole job */
-						_n(
-							'%d file disappeared or became unreadable between scan and archive and was skipped (whole job). Skipped files are excluded from the archive-entry verification below.',
-							'%d files disappeared or became unreadable between scan and archive and were skipped (whole job). Skipped files are excluded from the archive-entry verification below.',
-							$files_skipped_total,
-							'backupridge'
-						),
-						$files_skipped_total
-					)
-				);
-			}
+			$this->log_job_skipped_total( $job_id, $files_skipped_total );
 
 			// All files have been attempted and the archive is closed: preserve the file
 			// count now, before verification can throw, so a failure summary built from
@@ -1845,6 +1958,214 @@ class FileBackup {
 	}
 
 	/**
+	 * Read the job as stored now, not the copy this slice started with.
+	 *
+	 * RollingUploadCoordinator records each finished part in the stored job, so state
+	 * about finished parts must be read from here (#1531).
+	 *
+	 * @param string $job_id Job ID.
+	 * @return array<string, mixed>|null The stored job, or null if it cannot be read.
+	 */
+	private function read_stored_job( string $job_id ): ?array {
+		return ( new \BackupRidge\Core\TaskManager() )->get_job( $job_id );
+	}
+
+	/**
+	 * Whether rolling (low-disk) mode has already finished the given part: closed it,
+	 * recorded it, and uploaded it or queued it for resume_pending_uploads() (#1531).
+	 *
+	 * Parts finish in order, so rolling_part_count is the highest finished part number.
+	 *
+	 * @param string $job_id Job ID.
+	 * @param int    $part   Part number (1-based).
+	 * @return bool True when this is a rolling job and $part has already finished.
+	 */
+	private function rolling_part_already_finished( string $job_id, int $part ): bool {
+		$stored_job = $this->read_stored_job( $job_id );
+		return null !== $stored_job
+			&& ! empty( $stored_job['rolling_upload_active'] )
+			&& (int) ( $stored_job['rolling_part_count'] ?? 0 ) >= $part;
+	}
+
+	/**
+	 * The final-named path of a rolling part that was finished but never recorded, or ''.
+	 *
+	 * RollingUploadCoordinator renames a finished part from its .building name to its
+	 * final name before recording it in the job (it hashes the whole part in between).
+	 * A slice killed in that window leaves no .building file for the part, the final
+	 * file on disk, and rolling_part_count below the part. Same final-name rule as
+	 * RollingUploadCoordinator::resolve_final_part_path() and the rename at finalize.
+	 *
+	 * @param string $job_id        Job ID.
+	 * @param string $archive_path  Part 1's final path.
+	 * @param string $building_path Part 1's .building path.
+	 * @param int    $part          Part number (1-based) the checkpoint names.
+	 * @return string Final path of the unrecorded part, or '' when it is not one.
+	 */
+	private function rolling_part_renamed_but_unrecorded( string $job_id, string $archive_path, string $building_path, int $part ): string {
+		$stored_job = $this->read_stored_job( $job_id );
+		if ( null === $stored_job || empty( $stored_job['rolling_upload_active'] ) || (int) ( $stored_job['rolling_part_count'] ?? 0 ) >= $part ) {
+			return '';
+		}
+		if ( \file_exists( PartPathNaming::for_part( $building_path, $part ) ) ) {
+			return '';
+		}
+		$final = ( $part <= 1 )
+			? $archive_path
+			: \dirname( $archive_path ) . '/' . \pathinfo( $archive_path, \PATHINFO_FILENAME ) . '.part' . $part . '.' . \pathinfo( $archive_path, \PATHINFO_EXTENSION );
+		\clearstatcache( true, $final );
+		return \file_exists( $final ) ? $final : '';
+	}
+
+	/**
+	 * Whether a job's checkpoints show an archive that was opened and never finalized.
+	 *
+	 * BackupEngine checks this after the files phase of a rolling (low-disk) job, so a
+	 * job that skipped part of finalize fails instead of ending complete (#1533).
+	 *
+	 * @param array<string, mixed> $checkpoints The job's backupridge_checkpoints_{id} option.
+	 * @return bool
+	 */
+	public static function is_archive_unfinished( array $checkpoints ): bool {
+		return ! empty( $checkpoints[ self::CHECKPOINT_ARCHIVE_OPEN ] ) && empty( $checkpoints['archive_finalized'] );
+	}
+
+	/**
+	 * Finish a rolling (low-disk) archive whose finalize close ran on an earlier slice
+	 * (#1533).
+	 *
+	 * That close added the database tail, the manifest and the entries lists to the last
+	 * part and fired the part-finished hook, whose upload then handed off or was killed.
+	 * The coordinator's resume_pending_uploads() has already finished a part it recorded.
+	 * A part it never recorded (a kill before that) is still on disk under its .building
+	 * or final name and is handed to the coordinator here. Then the final entry-count
+	 * check runs, with the metadata entries the close recorded, and the archive is
+	 * marked finalized.
+	 *
+	 * @param array<string, mixed> $job                    Job data, as the slice started.
+	 * @param array<string, mixed> $checkpoints            Checkpoints.
+	 * @param array<string, mixed> $components             Backup components.
+	 * @param array<string, mixed> $final_close            The CHECKPOINT_ROLLING_FINAL_CLOSE record.
+	 * @param int                  $files_added_total      Entries added across the job.
+	 * @param int                  $files_skipped_total    Files skipped across the job.
+	 * @param int                  $db_entries_added_total Database entries added.
+	 * @return string[] Always empty: rolling mode keeps no part locally.
+	 * @throws \RuntimeException When the last part is gone without having been recorded, or verification fails.
+	 */
+	private function finish_rolling_final_close( array $job, array $checkpoints, array $components, array $final_close, int $files_added_total, int $files_skipped_total, int $db_entries_added_total ): array {
+		$job_id       = (string) ( $job['id'] ?? '' );
+		$archive_path = (string) ( $job['archive_path'] ?? '' );
+		$part         = (int) ( $final_close['part'] ?? 0 );
+
+		if ( $part > 0 && ! $this->rolling_part_already_finished( $job_id, $part ) ) {
+			$building_path = $archive_path . '.building';
+			$part_path     = PartPathNaming::for_part( $building_path, $part );
+			\clearstatcache( true, $part_path );
+			if ( ! \file_exists( $part_path ) ) {
+				$part_path = $this->rolling_part_renamed_but_unrecorded( $job_id, $archive_path, $building_path, $part );
+			}
+			if ( '' === $part_path ) {
+				$message = sprintf(
+					/* translators: %d: archive part number */
+					__( 'Low-disk mode: the last archive part (part %d, with the database and the backup manifest) is no longer on disk and was never uploaded, so this backup is incomplete. Run the backup again.', 'backupridge' ),
+					$part
+				);
+				$this->status->log( $job_id, LogManager::LEVEL_ERROR, $message );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+				throw new \RuntimeException( $message );
+			}
+			$handler = $this->archive->get_handler();
+			$this->register_rolling_identity_verification( $job, $this->get_enabled_file_component_keys( $components ), $handler );
+			$this->status->log(
+				$job_id,
+				'info',
+				sprintf(
+					/* translators: %d: archive part number */
+					__( 'Finishing the archive: the last part (part %d) was closed but not yet uploaded when the previous run stopped.', 'backupridge' ),
+					$part
+				)
+			);
+			$this->fire_part_finished_hook_for_current_part( $handler, $part_path, $part );
+		}
+
+		$this->delete_scan_manifests( $job );
+		$this->log_job_skipped_total( $job_id, $files_skipped_total );
+		$this->status->preserve_file_phase_session_totals();
+
+		$embedded_names = array_map( 'strval', (array) ( $final_close['embedded_names'] ?? [] ) );
+		$this->verify_rolling_archive_entry_count(
+			$job_id,
+			$job,
+			$files_added_total,
+			array_fill_keys( $embedded_names, '' ),
+			$db_entries_added_total,
+			(int) ( $checkpoints['rearchive_allowance'] ?? 0 ),
+			array_map( 'strval', (array) ( $final_close['identity_names'] ?? [] ) )
+		);
+
+		foreach ( $this->get_enabled_file_component_keys( $components ) as $identity_component ) {
+			$this->delete_identity_manifest( $job, $identity_component );
+			$this->delete_identity_watermark( $job, $identity_component );
+		}
+
+		$checkpoints['archive_finalized']   = true;
+		$checkpoints['archive_final_paths'] = [];
+		$this->persist_checkpoints( $job_id, $checkpoints, true );
+		\delete_option( 'backupridge_finalizing_' . $job_id );
+		return [];
+	}
+
+	/**
+	 * Delete the scan manifest files once the archive is closed.
+	 *
+	 * @param array<string, mixed> $job Job data.
+	 * @return void
+	 */
+	private function delete_scan_manifests( array $job ): void {
+		$manifest_path = $this->get_manifest_path( $job );
+		if ( \file_exists( $manifest_path ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
+			@\unlink( $manifest_path );
+		}
+		// Remove per-component manifest files (v2 split format).
+		$manifest_dir = $this->get_manifest_dir( $job );
+		foreach ( $this->get_file_component_keys() as $comp_key ) {
+			$comp_manifest = $manifest_dir . '/scan_manifest_' . $comp_key . '.dat';
+			if ( \file_exists( $comp_manifest ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink, WordPress.PHP.NoSilencedErrors.Discouraged -- Internal temp file cleanup.
+				@\unlink( $comp_manifest );
+			}
+		}
+	}
+
+	/**
+	 * Log the job-level skipped-file total before the entry-count verification (#736).
+	 *
+	 * @param string $job_id        Job ID.
+	 * @param int    $files_skipped Files skipped across the whole job.
+	 * @return void
+	 */
+	private function log_job_skipped_total( string $job_id, int $files_skipped ): void {
+		if ( $files_skipped <= 0 ) {
+			return;
+		}
+		$this->status->log(
+			$job_id,
+			LogManager::LEVEL_WARNING,
+			sprintf(
+				/* translators: %d: number of files skipped across the whole job */
+				_n(
+					'%d file disappeared or became unreadable between scan and archive and was skipped (whole job). Skipped files are excluded from the archive-entry verification below.',
+					'%d files disappeared or became unreadable between scan and archive and were skipped (whole job). Skipped files are excluded from the archive-entry verification below.',
+					$files_skipped,
+					'backupridge'
+				),
+				$files_skipped
+			)
+		);
+	}
+
+	/**
 	 * Count-only entry verification for a rolling-upload backup (#1095).
 	 *
 	 * This is the total-count half only -- the identity (by-name) half runs separately,
@@ -1871,6 +2192,16 @@ class FileBackup {
 	 * @throws \RuntimeException When the shortfall exceeds the rearchive allowance.
 	 */
 	private function verify_rolling_archive_entry_count( string $job_id, array $job, int $files_added_total, $embedded_files, int $db_entries_added, int $rearchive_allowance, array $identity_entry_names ): void {
+		// RollingUploadCoordinator records each part in the stored job as it finishes,
+		// including parts finished during this slice and the last part, finished just
+		// before this check. $job is the copy this slice started with, so read the
+		// stored job: the stale copy skipped verification when every part finished in
+		// one slice and failed a complete backup when they spanned slices (#1531).
+		$stored_job = $this->read_stored_job( $job_id );
+		if ( null !== $stored_job ) {
+			$job = $stored_job;
+		}
+
 		if ( ! empty( $job['rolling_verification_inconclusive'] ) ) {
 			$this->status->log( $job_id, LogManager::LEVEL_INFO, 'Archive verification: skipped for this rolling-upload backup -- entry count could not be verified for at least one part on this host.' );
 			return;
@@ -2642,6 +2973,11 @@ class FileBackup {
 					if ( null !== $persist_mid_batch_checkpoint ) {
 						$persist_mid_batch_checkpoint( $idx );
 					}
+					if ( null !== $this->deferred_yield ) {
+						// A rolling upload yielded inside that split: the cursor is saved, so
+						// stop here and let the caller end the slice (#1531).
+						return [ $count, true, 0, false, $written, $skipped ];
+					}
 					$bytes_since_flush      = 0;
 					$current_part_disk_size = $handler->get_current_part_disk_size();
 					$this->resumption->record_activity();
@@ -2755,6 +3091,10 @@ class FileBackup {
 					if ( null !== $persist_mid_batch_checkpoint ) {
 						$persist_mid_batch_checkpoint( $idx + 1 );
 					}
+					if ( null !== $this->deferred_yield ) {
+						// Same as the pre-add split above (#1531).
+						return [ $count, true, 0, false, $written, $skipped ];
+					}
 					$bytes_since_flush = 0;
 					// The close above just rewrote the part on disk -- refresh the cached
 					// size so the next iteration's budget check is not comparing against a
@@ -2790,9 +3130,64 @@ class FileBackup {
 		$basis_bytes = $handler->get_current_part_disk_size() + $bytes;
 		$started     = \microtime( true );
 		$this->mark_close_started( $job_id );
-		$handler->end_batch();
+		// A split fires the part-finished hook after the part is closed, so a rolling
+		// upload that yields there leaves the committed data on disk: hold the yield for
+		// the caller's checkpoint (see $deferred_yield).
+		$this->defer_upload_yield(
+			static function () use ( $handler ): void {
+				$handler->end_batch();
+			}
+		);
 		$this->mark_close_finished( $job_id );
 		$this->record_close_sample( $basis_bytes, \microtime( true ) - $started, $job_id, $bytes );
+	}
+
+	/**
+	 * Run a part close, holding a rolling upload's slice hand-off for the caller (#1531).
+	 *
+	 * @param callable $commit The close; may fire backupridge_archive_part_finished.
+	 * @return void
+	 */
+	private function defer_upload_yield( callable $commit ): void {
+		try {
+			$commit();
+		} catch ( ResumptionRequiredException $e ) {
+			if ( null === $this->deferred_yield ) {
+				$this->deferred_yield = $e;
+			}
+		}
+	}
+
+	/**
+	 * Rethrow a held slice hand-off, once the caller has saved its checkpoint (#1531).
+	 *
+	 * The coordinator already scheduled the resumption before throwing, so this ends
+	 * the slice without scheduling (and stall-counting) it a second time.
+	 *
+	 * @return void
+	 * @throws ResumptionRequiredException When a close held one.
+	 */
+	private function rethrow_deferred_yield(): void {
+		if ( null === $this->deferred_yield ) {
+			return;
+		}
+		$yield                = $this->deferred_yield;
+		$this->deferred_yield = null;
+		$this->status->force_persist();
+		throw $yield;
+	}
+
+	/**
+	 * End the slice after its hand-off checkpoint is saved: rethrow a held hand-off if a
+	 * close raised one, otherwise schedule the resumption (#1531).
+	 *
+	 * @param string $job_id Job ID.
+	 * @return void
+	 * @throws ResumptionRequiredException Always.
+	 */
+	private function hand_off( string $job_id ): void {
+		$this->rethrow_deferred_yield();
+		$this->resumption->schedule_resumption( $job_id );
 	}
 
 	/**
@@ -2817,11 +3212,16 @@ class FileBackup {
 	 * @return void
 	 */
 	private function close_and_record( ArchiveHandlerInterface $handler, int $bytes, string $job_id = '' ): void {
+		// Every caller is a hand-off that saves its checkpoint next: a rolling upload that
+		// yields inside the part-finished hook is held for it (see $deferred_yield).
+		$fire_part_finished = function () use ( $handler ): void {
+			$this->fire_part_finished_hook_for_last_closed_part( $handler );
+		};
 		if ( $bytes <= 0 ) {
 			$this->mark_close_started( $job_id );
 			$handler->close();
 			$this->mark_close_finished( $job_id );
-			$this->fire_part_finished_hook_for_last_closed_part( $handler );
+			$this->defer_upload_yield( $fire_part_finished );
 			return;
 		}
 		$basis_bytes = $handler->get_current_part_disk_size() + $bytes;
@@ -2830,7 +3230,7 @@ class FileBackup {
 		$handler->close();
 		$this->mark_close_finished( $job_id );
 		$this->record_close_sample( $basis_bytes, \microtime( true ) - $started, $job_id, $bytes );
-		$this->fire_part_finished_hook_for_last_closed_part( $handler );
+		$this->defer_upload_yield( $fire_part_finished );
 	}
 
 	/**
@@ -3408,7 +3808,14 @@ class FileBackup {
 			// interrupted slice already wrote instead of creating a new one (#735).
 			$this->note_add_replaced_existing_entry( $handler, $entries_before, $part_name );
 		}
-		$handler->end_batch();
+		// The chunk is committed before a split fires the part-finished hook, so a rolling
+		// upload that yields there is held until the embed loop has saved the advanced
+		// offset (#1531); otherwise the chunk was embedded again into the next part.
+		$this->defer_upload_yield(
+			static function () use ( $handler ): void {
+				$handler->end_batch();
+			}
+		);
 		ArchiveOperationEstimator::record_embed_duration( $basis_bytes, \microtime( true ) - $embed_started );
 
 		if ( \file_exists( $part_temp_path ) ) {

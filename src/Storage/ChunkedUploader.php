@@ -734,7 +734,9 @@ class ChunkedUploader {
 				$parts[] = [ 'PartNumber' => $part_number, 'ETag' => $etag ];
 				return; // Success.
 			} catch ( \Throwable $e ) {
-				if ( $attempt >= $max_retries ) {
+				// A refused OAuth grant fails every retry the same way (#1524): stop now.
+				$reconnect = $provider instanceof \BackupRidge\Contracts\OAuthTokenRefreshingInterface && $provider->needs_reconnect();
+				if ( $reconnect || $attempt >= $max_retries ) {
 					// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message.
 					throw new \RuntimeException(
 						sprintf(
@@ -778,7 +780,9 @@ class ChunkedUploader {
 				}
 				throw new \RuntimeException( 'upload_file returned false' );
 			} catch ( \Throwable $e ) {
-				if ( $attempt >= $max_retries ) {
+				// A refused OAuth grant fails every retry the same way (#1524): stop now.
+				$reconnect = $provider instanceof \BackupRidge\Contracts\OAuthTokenRefreshingInterface && $provider->needs_reconnect();
+				if ( $reconnect || $attempt >= $max_retries ) {
 					// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message.
 					throw new \RuntimeException(
 						sprintf(

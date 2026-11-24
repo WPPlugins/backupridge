@@ -609,6 +609,8 @@ class OAuthController {
 			$providers[ $provider_id ]['config'] = $encrypted;
 			$providers[ $provider_id ]['status'] = 'available';
 			$providers[ $provider_id ]['name']   = $existing['name'] ?? $this->default_provider_name( $provider_type );
+			// Reconnected: the refused grant is gone (#1524).
+			unset( $providers[ $provider_id ]['needs_reconnect'] );
 			$settings['storage_providers']       = $providers;
 			$this->settings_manager->save( $settings );
 			return [

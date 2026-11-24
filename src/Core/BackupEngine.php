@@ -1954,6 +1954,8 @@ class BackupEngine {
 	 *
 	 * @param array<string, mixed> $job Job data.
 	 * @return void
+	 *
+	 * @throws \RuntimeException When a rolling job's archive was opened but never finalized (#1533).
 	 */
 	private function phase_files( array $job ): void {
 		$abort_check = function () use ( $job ): bool {
@@ -1980,6 +1982,19 @@ class BackupEngine {
 		// throw away every part rolling mode already released.
 		if ( ! empty( $paths ) && empty( $job['rolling_upload_active'] ) ) {
 			$this->task_manager->update_job( $job['id'], [ 'archives' => $paths ] );
+		}
+
+		// Rolling mode has no local archive for the archive phase to find missing, so a
+		// files phase that returns with the archive still open would end complete without
+		// the database, the manifest or the last part. Fail it instead (#1533).
+		if ( ! empty( $job['rolling_upload_active'] ) ) {
+			$checkpoints = \get_option( 'backupridge_checkpoints_' . $job['id'], [] );
+			if ( \is_array( $checkpoints ) && FileBackup::is_archive_unfinished( $checkpoints ) ) {
+				$message = __( 'Low-disk mode: the backup archive was started but never finished, so the database, the backup manifest or the last part may be missing. This backup has been marked failed instead of complete. Run the backup again.', 'backupridge' );
+				$this->status->log( $job['id'], 'error', $message );
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message is not HTML output.
+				throw new \RuntimeException( $message );
+			}
 		}
 	}
 

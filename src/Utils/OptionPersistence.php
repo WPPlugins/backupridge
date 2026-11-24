@@ -51,6 +51,66 @@ class OptionPersistence {
 	}
 
 	/**
+	 * Read an option straight from its database row, past every request-local cache, and prime
+	 * the cache get_option() reads for it with that row.
+	 *
+	 * {@see read_fresh()} drops only the option's own cache key, but get_option() serves an
+	 * autoloaded option from the `alloptions` cache first, so for an autoloaded row it still
+	 * returns the copy this process loaded at request start (#1524 review). This reads the row
+	 * itself. Priming the cache afterwards makes a following update_option() compare against
+	 * the value that is really stored, whichever cache (alloptions or the option's own key)
+	 * this process holds the option in, and whatever the row's autoload flag is now.
+	 *
+	 * One query per call: meant for read-modify-write under a lock, not for poll loops (those
+	 * keep using read_fresh()). Falls back to read_fresh() without a usable $wpdb.
+	 *
+	 * @since 1.49.1
+	 *
+	 * @param string $option        Option name.
+	 * @param mixed  $default_value Optional. Value returned when the row does not exist. Default false.
+	 * @return mixed Option value, or `$default_value` when the row does not exist.
+	 */
+	public static function read_row_fresh( string $option, $default_value = false ) {
+		global $wpdb;
+		if ( ! ( $wpdb instanceof \wpdb ) || ! \method_exists( $wpdb, 'get_row' ) || empty( $wpdb->options ) || ! \function_exists( 'wp_cache_set' ) ) {
+			return self::read_fresh( $option, $default_value );
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- The point is to bypass the object cache; it is re-primed from this row below.
+		$row = $wpdb->get_row( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $wpdb->options, $option ) );
+
+		// Forced, as core does before each of its own alloptions write-backs: with a persistent
+		// object cache the unforced call returns this process's local copy, and writing that back
+		// would roll every autoloaded option (cron, active_plugins, ...) back to what this process
+		// last saw, for all processes (#1528 review).
+		$alloptions = \function_exists( 'wp_load_alloptions' ) ? \wp_load_alloptions( true ) : [];
+		$in_all     = \is_array( $alloptions ) && \array_key_exists( $option, $alloptions );
+
+		if ( ! \is_object( $row ) || ! isset( $row->option_value ) ) {
+			if ( $in_all ) {
+				unset( $alloptions[ $option ] );
+				\wp_cache_set( 'alloptions', $alloptions, 'options' );
+			}
+			\wp_cache_delete( $option, 'options' );
+			return $default_value;
+		}
+
+		$raw = (string) $row->option_value;
+		if ( $in_all ) {
+			// Usually the cached entry already matches the row; then nothing is written.
+			if ( $alloptions[ $option ] !== $raw ) {
+				$alloptions[ $option ] = $raw;
+				\wp_cache_set( 'alloptions', $alloptions, 'options' );
+			}
+		} else {
+			\wp_cache_set( $option, $raw, 'options' );
+		}
+		\wp_cache_delete( 'notoptions', 'options' );
+
+		return \maybe_unserialize( $raw );
+	}
+
+	/**
 	 * Persist an option with retry on failure
 	 *
 	 * Calls update_option (or the provided writer); on true, returns. On false, verifies

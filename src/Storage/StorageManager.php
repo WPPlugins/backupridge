@@ -11,6 +11,7 @@
 
 namespace BackupRidge\Storage;
 
+use BackupRidge\Contracts\OAuthTokenRefreshingInterface;
 use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Retention\RetentionPolicy;
 use BackupRidge\Utils\ArchiveOperationEstimator;
@@ -497,7 +498,7 @@ class StorageManager {
 				// Instantiate once outside the retry loop. Provider-config errors (unknown type,
 				// decryption failure) are not transient — retrying with sleep would waste the
 				try {
-					$last_provider = $this->instantiate_provider( $config );
+					$last_provider = $this->instantiate_provider( $config, (string) $provider_id );
 				} catch ( \Throwable $e ) {
 					if ( \function_exists( 'backupridge_debug_log' ) ) {
 						\backupridge_debug_log(
@@ -563,6 +564,12 @@ class StorageManager {
 					}
 				}
 
+				// The token endpoint refused this destination's sign-in for good (invalid_grant and
+				// the like, #1524). No retry can fix that, so the destination fails for this job at
+				// once instead of redeeming the dead token again for every part, attempt and round.
+				// The quota pre-flight above already made the one token call that finds out.
+				$needs_reconnect = $last_provider instanceof OAuthTokenRefreshingInterface && $last_provider->needs_reconnect();
+
 				// Attempts this round already spent in earlier slices (#1523). The slice check
 				// before each retry yields *between* attempts, before the round logic below is
 				// reached, so without this a host whose slice fits two failing passes but not
@@ -621,6 +628,10 @@ class StorageManager {
 						if ( null !== $last_provider ) {
 							$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job, $retry_pending, $state_option );
 						}
+					}
+
+					if ( $needs_reconnect ) {
+						break;
 					}
 
 					try {
@@ -808,6 +819,11 @@ class StorageManager {
 										)
 									);
 								}
+								if ( $provider instanceof OAuthTokenRefreshingInterface && $provider->needs_reconnect() ) {
+									// Every remaining part would fail the same way (#1524).
+									$needs_reconnect = true;
+									break;
+								}
 								continue;
 							}
 
@@ -853,6 +869,11 @@ class StorageManager {
 									)
 								);
 							}
+						}
+
+						if ( $needs_reconnect ) {
+							// Terminal, handled after the attempt loop (#1524).
+							break;
 						}
 
 						if ( $cut_for_slice ) {
@@ -945,7 +966,7 @@ class StorageManager {
 					throw new ResumptionRequiredException( 'Yielding slice before next part.' );
 				}
 
-				if ( ! $succeeded && $last_attempt_deferred_only ) {
+				if ( ! $succeeded && $last_attempt_deferred_only && ! $needs_reconnect ) {
 					// Every outstanding part this attempt was backing off a multipart completion
 					// retry, not genuinely failing (#1041) -- ChunkedUploader is already tracking
 					// its own backoff/attempt budget per part (see MAX_COMPLETION_ATTEMPTS), so
@@ -965,6 +986,51 @@ class StorageManager {
 						);
 					}
 					throw new ResumptionRequiredException( 'Yielding slice for multipart completion backoff.' );
+				}
+
+				if ( ! $succeeded && $needs_reconnect && $last_provider instanceof OAuthTokenRefreshingInterface ) {
+					// Terminal for this job without spending rounds (#1524): failed_* makes later
+					// slices skip the destination.
+					$failure_message = $last_provider->get_reconnect_message();
+					$fail_state      = \get_option( $state_option, [] );
+					$still_pending   = \array_values(
+						\array_filter(
+							(array) ( $job['archives'] ?? [] ),
+							static function ( $path ) use ( $fail_state, $completed_key ): bool {
+								return ! \in_array( $path, (array) ( $fail_state[ $completed_key ] ?? [] ), true );
+							}
+						)
+					);
+					$this->abort_provider_upload_checkpoints( $job['id'], $provider_id, $last_provider, $job, $still_pending, $state_option );
+					$fail_state                = \get_option( $state_option, [] );
+					$fail_state[ $failed_key ] = $failure_message;
+					// A terminal failure needs no round counter (#1523).
+					unset( $fail_state[ $attempts_key ], $fail_state[ $error_key ] );
+					OptionPersistence::persist_with_retry( $state_option, $fail_state, false );
+
+					$results[ $provider_id ] = [
+						'success'        => false,
+						'message'        => $failure_message,
+						'remote_paths'   => [],
+						'parts_uploaded' => count( (array) ( $fail_state[ $completed_key ] ?? [] ) ),
+						'parts_total'    => count( (array) ( $job['archives'] ?? [] ) ),
+					];
+					// No mark_provider_status() here: the token store already marked the destination,
+					// and only if its saved token was still the refused one. An unconditional mark
+					// would mark a grant the user reconnected meanwhile as unavailable.
+					\do_action(
+						'backupridge_upload_provider_failed',
+						$provider_id,
+						new \RuntimeException( $failure_message ),
+						$job,
+						$this->committed_upload_progress( $archive_paths, $attemptable_destinations, $fail_state, $providers )['by_provider']
+					);
+					if ( \function_exists( 'backupridge_debug_log' ) ) {
+						\backupridge_debug_log(
+							\sprintf( 'StorageManager upload_all: provider %s FAILED, needs to be reconnected: %s', $provider_id, $failure_message )
+						);
+					}
+					continue;
 				}
 
 				if ( ! $succeeded ) {
@@ -1423,13 +1489,21 @@ class StorageManager {
 	 *
 	 * Decrypts sensitive credential fields before instantiation.
 	 *
-	 * @since 1.0.0
+	 * An OAuth provider built for a saved destination gets that destination's token store
+	 * (#1524), so it saves rotated refresh tokens and shares its access token between requests.
+	 * The destination is `$provider_id`, else the entry's own `id`, else the saved entry equal
+	 * to `$config`. A config that is not a saved entry (a connection test of credentials being
+	 * entered) gets no store and keeps its tokens in memory.
 	 *
-	 * @param array<string, mixed> $config Provider configuration.
+	 * @since 1.0.0
+	 * @since 1.49.1 Added `$provider_id`; attaches the OAuth token store.
+	 *
+	 * @param array<string, mixed> $config      Provider configuration.
+	 * @param string               $provider_id Optional. ID of the saved destination `$config` belongs to.
 	 * @return AbstractProvider Provider instance.
 	 *
 	 */
-	public function instantiate_provider( array $config ): AbstractProvider {
+	public function instantiate_provider( array $config, string $provider_id = '' ): AbstractProvider {
 		$type = $config['type'] ?? '';
 
 		$map   = self::get_provider_map();
@@ -1476,7 +1550,45 @@ class StorageManager {
 			$merged['backup_dir'] = \backupridge_get_default_local_backup_path();
 		}
 
-		return new $class( $merged );
+		$provider = new $class( $merged );
+
+		if ( $provider instanceof OAuthTokenRefreshingInterface ) {
+			$destination_id = $this->resolve_saved_destination_id( $config, $provider_id );
+			if ( '' !== $destination_id ) {
+				$provider->set_token_store( new DestinationTokenStore( $destination_id, $this->security, $this ) );
+			}
+		}
+
+		return $provider;
+	}
+
+	/**
+	 * ID of the saved destination a config belongs to, or '' when it is not a saved entry.
+	 *
+	 * @since 1.49.1
+	 *
+	 * @param array<string, mixed> $config      Provider configuration as passed to instantiate_provider().
+	 * @param string               $provider_id Caller-supplied ID, trusted when it is configured.
+	 * @return string
+	 */
+	private function resolve_saved_destination_id( array $config, string $provider_id ): string {
+		$configured = $this->get_configured_providers();
+		if ( '' !== $provider_id ) {
+			return isset( $configured[ $provider_id ] ) ? $provider_id : '';
+		}
+		// The entry's own id counts only when the config is that entry's saved credentials: a
+		// connection test of edited or freshly authorized credentials must not be pointed at
+		// the saved refresh token instead of the one being tested.
+		$own_id = isset( $config['id'] ) && \is_string( $config['id'] ) ? $config['id'] : '';
+		if ( '' !== $own_id && isset( $configured[ $own_id ] ) && ( $configured[ $own_id ]['config'] ?? null ) === ( $config['config'] ?? null ) ) {
+			return $own_id;
+		}
+		foreach ( $configured as $id => $entry ) {
+			if ( $entry === $config ) {
+				return (string) $id;
+			}
+		}
+		return '';
 	}
 
 	/**
@@ -1998,7 +2110,7 @@ class StorageManager {
 			}
 
 			try {
-				$provider = $this->instantiate_provider( $config );
+				$provider = $this->instantiate_provider( $config, (string) $provider_id );
 			} catch ( \Throwable $e ) {
 				$this->report_retention_provider_unavailable( $provider_id, $config, $e );
 				return; // Provider unavailable; best-effort.
@@ -2086,7 +2198,7 @@ class StorageManager {
 					continue;
 				}
 				try {
-					$provider = $this->instantiate_provider( $config );
+					$provider = $this->instantiate_provider( $config, (string) $provider_id );
 				} catch ( \Throwable $e ) {
 					$this->report_retention_provider_unavailable( (string) $provider_id, $config, $e );
 					continue;
@@ -2139,7 +2251,7 @@ class StorageManager {
 		}
 
 		try {
-			$provider = $this->instantiate_provider( $config );
+			$provider = $this->instantiate_provider( $config, (string) $provider_id );
 		} catch ( \Throwable $e ) {
 			return;
 		}
@@ -2191,7 +2303,7 @@ class StorageManager {
 			}
 
 			try {
-				$provider = $this->instantiate_provider( $config );
+				$provider = $this->instantiate_provider( $config, (string) $provider_id );
 				$files    = $provider->list_files();
 			} catch ( \Throwable $e ) {
 				if ( \function_exists( 'backupridge_debug_log' ) ) {
@@ -2293,7 +2405,7 @@ class StorageManager {
 			}
 
 			try {
-				$provider = $this->instantiate_provider( $config );
+				$provider = $this->instantiate_provider( $config, (string) $provider_id );
 				$files    = $provider->list_files();
 			} catch ( \Throwable $e ) {
 				if ( \function_exists( 'backupridge_debug_log' ) ) {
@@ -4117,7 +4229,7 @@ class StorageManager {
 			}
 
 			try {
-				$provider = $this->instantiate_provider( $config );
+				$provider = $this->instantiate_provider( $config, (string) $provider_key );
 				if ( $provider instanceof \BackupRidge\Contracts\MultipartUploadInterface ) {
 					$provider->abort_multipart_upload( $remote_path, $upload_id );
 				}
@@ -4372,30 +4484,83 @@ class StorageManager {
 	 * @return void
 	 */
 	public function mark_provider_status( string $provider_id, string $status ): void {
+		$this->update_configured_provider(
+			$provider_id,
+			static function ( array $entry ) use ( $status ): array {
+				$entry['status'] = $status;
+				// A destination that works again no longer needs reconnecting (#1524).
+				if ( 'available' === $status ) {
+					unset( $entry['needs_reconnect'] );
+				}
+				return $entry;
+			}
+		);
+	}
+
+	/**
+	 * Read-modify-write one configured destination under the storage-settings lock.
+	 *
+	 * Every write that changes a single destination's entry in place (status marks, a rotated
+	 * OAuth refresh token, #1524) goes through here, so they cannot lose one another's edit.
+	 * The settings are read fresh from the database inside the lock: a long-running upload
+	 * worker's request-local copy can be minutes old, and writing it back would undo a
+	 * refresh token another process saved in the meantime.
+	 *
+	 * @since 1.49.1
+	 *
+	 * @param string   $provider_id  Provider ID.
+	 * @param callable $mutate       Receives the stored entry (array), returns the new entry, or
+	 *                               null to leave it unchanged.
+	 * @param int      $wait_seconds How long to wait for the lock; 0 skips the write when another
+	 *                               process holds it.
+	 * @return bool True when the entry was written.
+	 */
+	public function update_configured_provider( string $provider_id, callable $mutate, int $wait_seconds = 0 ): bool {
 		$lock_dir = \function_exists( 'backupridge_get_default_local_backup_path' ) ? \backupridge_get_default_local_backup_path() : '';
 		if ( '' === $lock_dir ) {
-			return;
+			return false;
 		}
 		$lock_dir .= '/locks';
 		if ( \function_exists( 'wp_mkdir_p' ) ) {
 			\wp_mkdir_p( $lock_dir );
 		}
 
-		$lock = new \BackupRidge\Utils\LockManager( $lock_dir );
-		if ( ! $lock->acquire( self::PROVIDER_STATUS_LOCK_ID, 5 ) ) {
-			return;
+		$lock     = new \BackupRidge\Utils\LockManager( $lock_dir );
+		$deadline = \microtime( true ) + \max( 0, $wait_seconds );
+		while ( ! $lock->acquire( self::PROVIDER_STATUS_LOCK_ID, 5 ) ) {
+			if ( \microtime( true ) >= $deadline ) {
+				return false;
+			}
+			\usleep( 100000 );
 		}
 		try {
-			$settings  = \get_option( 'backupridge_settings', [] );
-			$providers = $settings['storage_providers'] ?? [];
-			if ( ! isset( $providers[ $provider_id ] ) ) {
-				return;
+			// The row itself, not get_option(): an autoloaded row is served from the alloptions
+			// cache this process loaded at request start (#1524 review).
+			$settings = OptionPersistence::read_row_fresh( 'backupridge_settings', [] );
+			if ( ! \is_array( $settings ) || ! isset( $settings['storage_providers'][ $provider_id ] ) || ! \is_array( $settings['storage_providers'][ $provider_id ] ) ) {
+				return false;
 			}
-			$providers[ $provider_id ]['status'] = $status;
-			$settings['storage_providers']       = $providers;
-			\BackupRidge\Utils\OptionPersistence::persist_with_retry( 'backupridge_settings', $settings, true );
+			$updated = $mutate( $settings['storage_providers'][ $provider_id ] );
+			if ( ! \is_array( $updated ) ) {
+				return false;
+			}
+			$settings['storage_providers'][ $provider_id ] = $updated;
+			// update_option() without an autoload argument leaves the row's flag as it is
+			OptionPersistence::persist_with_retry(
+				'backupridge_settings',
+				$settings,
+				false,
+				6,
+				150,
+				static function ( string $option, $value ): bool {
+					return \update_option( $option, $value );
+				}
+			);
+			return true;
 		} finally {
-			$lock->release( self::PROVIDER_STATUS_LOCK_ID );
+			// Keep the lock file: unlinking it lets a process that opened the old inode and a
+			// process that creates a new one both hold "the" lock at once.
+			$lock->release( self::PROVIDER_STATUS_LOCK_ID, true );
 		}
 	}
 

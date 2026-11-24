@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.49.0
+Stable tag: 1.49.1
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -295,6 +295,13 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.49.1 =
+**Cloud destinations that stay signed in, and Low-disk backups that finish.**
+
+* Fix: OneDrive, Google Drive and Dropbox no longer start failing every upload with "failed to obtain access token". The renewed sign-in is saved, and a destination that needs to sign in again says so on its Remote Storage card.
+* Fix: With Low-disk mode on, a backup that continues in a new request uploads each archive part once and no longer fails with "Archive part file missing" or "Archive verification failed".
+* Fix: With Low-disk mode on, a backup is no longer marked complete without its database. An unfinished one is marked failed.
+
 = 1.49.0 =
 **Large restores that finish on strict hosts, and a restore screen that tells you what is happening.**
 
@@ -329,13 +336,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Fix: On the free version, a leftover Pro-only destination is reported as needing Pro, not as an unknown storage type.
 * Fix: After the founder offer closes on 2 November 2026, Go Pro links go to the regular pricing page, even on sites that cannot reach backupridge.com.
 * Changed: The review link no longer pre-selects a star rating.
-
-= 1.47.0 =
-**Pro can no longer be swapped for the free version by an auto-update, plus schedule and Backup Now fixes.**
-
-* Fix: BackupRidge Pro now tells WordPress its updates come from backupridge.com, so the free WordPress.org version is never offered in its place, even when a host tool runs the update. An expired license still moves to Free.
-* Fix: The Pro schedule editor saves again and keeps your remote destinations. An unavailable destination can be removed from a schedule directly.
-* Fix: Backup Now explains why a backup did not start, and a stuck backup record no longer blocks new backups.
-* Fix: Moving a Pro license to a new site works in one step.
-* Fix: After switching back to Pro, destinations the free version marked unavailable are re-tested automatically.
-* Changed: New sites no longer get a success email for every scheduled backup. Existing sites keep their current behaviour.

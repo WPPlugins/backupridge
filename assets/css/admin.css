@@ -3718,6 +3718,17 @@ input[type="range"].backupridge-input::-moz-range-thumb {
   min-width: 0;
 }
 
+/* A long status such as "Google Drive needs to be reconnected" (#1524) wraps inside a narrow
+   card instead of running past its edge. */
+.backupridge-storage-card__title-group .backupridge-badge {
+  white-space: normal;
+  max-width: 100%;
+  /* A fixed radius: the full pill radius cuts into the text once it wraps. */
+  border-radius: 10px;
+  /* Break inside a word only when one word alone is wider than the card leaves room for. */
+  overflow-wrap: anywhere;
+}
+
 .backupridge-storage-card__title {
   font-size: var(--backupridge-font-section-title);
   font-weight: 600;

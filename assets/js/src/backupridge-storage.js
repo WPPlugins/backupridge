@@ -518,9 +518,14 @@
       var providerType = (p && p.type) ? String(p.type).toLowerCase() : 's3';
       var icon = getProviderIconFromModal( providerType );
       var status = (p && p.status) ? String(p.status) : 'not_tested';
-      var isError = status === 'unavailable' || status === 'key_mismatch';
+      // The token endpoint refused this destination's OAuth sign-in for good (#1524): say what
+      // fixes it rather than a bare "Unavailable".
+      var needsReconnect = !!(p && p.needs_reconnect) && status !== 'available';
+      var isError = needsReconnect || status === 'unavailable' || status === 'key_mismatch';
       var statusClass = status === 'available' ? 'backupridge-badge--success' : (isError ? 'backupridge-badge--error' : 'backupridge-badge--secondary');
-      var statusText = status === 'available' ? t('connected', 'Connected') : (status === 'unavailable' ? t('unavailable', 'Unavailable') : (status === 'key_mismatch' ? t('keyMismatch', 'Key mismatch — re-enter credentials') : t('notTested', 'Not tested')));
+      var statusText = needsReconnect
+        ? escapeHtmlBr(t('needsReconnect', '%s needs to be reconnected').replace('%s', type || name))
+        : (status === 'available' ? t('connected', 'Connected') : (status === 'unavailable' ? t('unavailable', 'Unavailable') : (status === 'key_mismatch' ? t('keyMismatch', 'Key mismatch — re-enter credentials') : t('notTested', 'Not tested'))));
       var quota = p && p.quota && typeof p.quota.used === 'number' && typeof p.quota.total === 'number' && p.quota.total > 0 ? p.quota : null;
       var quotaHtml = '';
       if (quota) {
@@ -676,6 +681,9 @@
       var locked = !res.success && res.data && res.data.code === 409;
       if (!locked && window.backupridgeAdmin && window.backupridgeAdmin.settings && window.backupridgeAdmin.settings.storage_providers && window.backupridgeAdmin.settings.storage_providers[id]) {
         window.backupridgeAdmin.settings.storage_providers[id].status = res.success ? 'available' : 'unavailable';
+        if (res.success) {
+          delete window.backupridgeAdmin.settings.storage_providers[id].needs_reconnect;
+        }
         // Surface get_quota() (#1098) if the test returned it -- most providers
         // return null (no quota concept), in which case the card shows nothing extra.
         window.backupridgeAdmin.settings.storage_providers[id].quota = (res.success && res.data && res.data.quota) ? res.data.quota : null;
