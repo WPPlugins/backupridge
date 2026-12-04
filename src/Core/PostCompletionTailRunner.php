@@ -10,6 +10,7 @@ namespace BackupRidge\Core;
 defined( 'ABSPATH' ) || exit;
 
 use BackupRidge\Progress\StatusManager;
+use BackupRidge\Storage\LegacyStorageDetector;
 use BackupRidge\Storage\RetentionPassRunner;
 use BackupRidge\Storage\StorageManager;
 
@@ -261,6 +262,13 @@ class PostCompletionTailRunner {
 	private function process( array $job ): void {
 		$job_id = (string) ( $job['id'] ?? '' );
 
+		// Record retention reports one summary per pool; write it to this job's log (#1558).
+		// Attached for this step only, so the daily cron's passes never land in a job's log.
+		$summary_listener = function ( string $scope, array $summary ) use ( $job_id ): void {
+			$this->log_records_pass_summary( $job_id, $scope, $summary );
+		};
+		\add_action( 'backupridge_retention_records_pass_summary', $summary_listener, 10, 2 );
+
 		try {
 			$this->scheduler->cleanup_old_backups(
 				function () use ( $job_id ): void {
@@ -269,6 +277,15 @@ class PostCompletionTailRunner {
 			);
 		} catch ( \Throwable $e ) {
 			$this->log_tail_error( $job_id, 'cleanup_old_backups', $e );
+		} finally {
+			\remove_action( 'backupridge_retention_records_pass_summary', $summary_listener, 10 );
+		}
+
+		// Old pre-1.23.13 backups the daily scan found: retention cannot see them, so say so
+		// where the user reads about retention (#1558). Reads the stored scan; never scans here.
+		$legacy_line = LegacyStorageDetector::describe_for_log();
+		if ( null !== $legacy_line ) {
+			$this->status->log( $job_id, 'info', $legacy_line );
 		}
 
 		$this->heartbeat( $job_id );
@@ -289,6 +306,45 @@ class PostCompletionTailRunner {
 
 		\delete_option( self::OPTION_PREFIX . $job_id );
 		\wp_clear_scheduled_hook( self::RESUME_HOOK, [ $job_id ] );
+	}
+
+	/**
+	 * Write one record-retention pool's summary to the job log.
+	 *
+	 * and stays quiet for an empty pool. A pass that deleted fewer than it planned (a remote
+	 * delete was deferred, or a record would not go) is a warning.
+	 *
+	 * @param string               $job_id  Job ID.
+	 * @param string               $scope   '' for backups without a schedule, else the schedule id.
+	 * @param array<string, mixed> $summary Counts from Scheduler (runs, due, protected, planned, deleted, deferred, dry_run).
+	 * @return void
+	 */
+	private function log_records_pass_summary( string $job_id, string $scope, array $summary ): void {
+		$runs = (int) ( $summary['runs'] ?? 0 );
+		if ( $runs <= 0 ) {
+			return;
+		}
+		$planned = (int) ( $summary['planned'] ?? 0 );
+		$deleted = (int) ( $summary['deleted'] ?? 0 );
+		$dry_run = ! empty( $summary['dry_run'] );
+
+		$outcome = $dry_run
+			? \sprintf( 'dry run, deleted nothing (%d planned)', $planned )
+			: \sprintf( 'deleted %d of %d planned', $deleted, $planned );
+
+		$this->status->log(
+			$job_id,
+			! $dry_run && $deleted < $planned ? 'warning' : 'info',
+			\sprintf(
+				'Retention (%s): %d backup(s), %d past the retention policy; %s, %d kept as protected, %d deferred to the next pass',
+				'' === $scope ? 'backups without a schedule' : 'schedule ' . $scope,
+				$runs,
+				(int) ( $summary['due'] ?? 0 ),
+				$outcome,
+				(int) ( $summary['protected'] ?? 0 ),
+				(int) ( $summary['deferred'] ?? 0 )
+			)
+		);
 	}
 
 	/**

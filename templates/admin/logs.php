@@ -45,6 +45,21 @@ defined( 'ABSPATH' ) || exit;
 							<?php esc_html_e( 'Download', 'backupridge' ); ?>
 						</button>
 					</div>
+					<details class="backupridge-support-note">
+						<summary class="backupridge-support-note__title"><?php esc_html_e( 'Before you contact support', 'backupridge' ); ?></summary>
+						<p class="backupridge-support-note__lead"><?php esc_html_e( 'Send these, so the first reply can solve it:', 'backupridge' ); ?></p>
+						<ul class="backupridge-support-note__list">
+							<li><?php esc_html_e( 'What you were doing when it went wrong.', 'backupridge' ); ?></li>
+							<li><?php esc_html_e( 'What you expected to happen.', 'backupridge' ); ?></li>
+							<li><?php esc_html_e( 'The exact error text, copied as it appears.', 'backupridge' ); ?></li>
+							<li><?php esc_html_e( 'When it happened (date and time).', 'backupridge' ); ?></li>
+							<li><?php esc_html_e( 'The support bundle: download it above.', 'backupridge' ); ?></li>
+						</ul>
+						<p class="backupridge-support-note__privacy"><?php esc_html_e( 'The bundle has no passwords or keys. It does show your site address, folder paths, database name and host, and active plugins. On a public forum, share only what you are happy to make public.', 'backupridge' ); ?></p>
+						<p class="backupridge-support-note__link">
+							<a href="<?php echo esc_url( backupridge_get_support_url() ); ?>" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Contact support', 'backupridge' ); ?><span class="backupridge-sr-only"> <?php esc_html_e( '(opens in a new tab)', 'backupridge' ); ?></span></a>
+						</p>
+					</details>
 				</div>
 				<div class="backupridge-card backupridge-card--scrollable">
 					<h2 class="backupridge-card__title"><?php esc_html_e( 'Log Files', 'backupridge' ); ?></h2>

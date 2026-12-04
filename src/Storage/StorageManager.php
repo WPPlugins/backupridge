@@ -1751,15 +1751,28 @@ class StorageManager {
 			// PinManager option, not only via caller-supplied $protected_stems, so remote
 			// retention still honors the pin even when the local job record backing
 			// $trusted_stems/$protected_stems is already gone.
+			$pinned_lookup = [];
 			foreach ( \BackupRidge\Core\PinManager::get_pinned_stems() as $pinned_stem ) {
 				$protected_lookup[ $pinned_stem ] = true;
+				$pinned_lookup[ $pinned_stem ]    = true;
 			}
 
 			// Subtract protected baselines from the evaluator's delete list; never add to it.
+			// The event names why each group was kept (#1558): 'pinned', 'newest_full' or
+			// 'baseline'. The newest full stem is looked up only when a non-pinned group is kept.
 			$candidate_delete = [];
+			$newest_full_stem = false;
 			foreach ( $evaluated['delete'] as $key ) {
 				if ( isset( $protected_lookup[ $key ] ) ) {
-					\do_action( 'backupridge_retention_baseline_protected', $groups_by_key[ $key ], $provider );
+					if ( isset( $pinned_lookup[ $key ] ) ) {
+						$reason = 'pinned';
+					} else {
+						if ( false === $newest_full_stem ) {
+							$newest_full_stem = $this->get_protected_full_backup_stem();
+						}
+						$reason = $newest_full_stem === $key ? 'newest_full' : 'baseline';
+					}
+					\do_action( 'backupridge_retention_baseline_protected', $groups_by_key[ $key ], $provider, $reason );
 					continue;
 				}
 				$candidate_delete[] = $key;

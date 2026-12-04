@@ -146,7 +146,7 @@ defined( 'ABSPATH' ) || exit;
 			<div id="backupridge-license-transfer-prompt" class="backupridge-info-box backupridge-mt-md" hidden style="display: none;">
 				<p>
 					<strong><?php esc_html_e( 'License is at site limit', 'backupridge' ); ?></strong><br>
-					<?php esc_html_e( 'This license is already active on the maximum number of sites. Select a site to move it from — Pro features stop working on that site and start on this one:', 'backupridge' ); ?>
+					<?php esc_html_e( 'This license is already active on the maximum number of sites. Select a site to move it from. Pro features stop on that site and start on this one; free features and existing backups stay on both:', 'backupridge' ); ?>
 				</p>
 				<div class="backupridge-form-group">
 					<label for="backupridge_transfer_from_select" class="backupridge-form-group__label">
@@ -194,7 +194,7 @@ defined( 'ABSPATH' ) || exit;
 				</button>
 			</div>
 			<div class="backupridge-modal__body">
-				<p><?php esc_html_e( 'Deactivate your license on this site? You can reactivate it later.', 'backupridge' ); ?></p>
+				<p><?php esc_html_e( 'Deactivate your license on this site? Pro features stop here; free features and your existing backups stay. You can reactivate later.', 'backupridge' ); ?></p>
 			</div>
 			<div class="backupridge-modal__footer">
 				<button type="button" class="backupridge-btn backupridge-btn--secondary" id="backupridge-modal-cancel-btn"><?php esc_html_e( 'Cancel', 'backupridge' ); ?></button>

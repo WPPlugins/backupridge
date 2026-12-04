@@ -898,6 +898,19 @@ function backupridge_get_docs_url(): string {
 }
 
 /**
+ * Get the documentation URL for the Migrate section of the restore docs.
+ *
+ * @since 1.49.2
+ *
+ * @return string URL to the migration section of the restore docs.
+ */
+function backupridge_get_migration_docs_url(): string {
+	$base = \rtrim( \backupridge_get_docs_url(), '/' );
+	$url  = $base . '/restore#migration';
+	return (string) apply_filters( 'backupridge_migration_docs_url', $url );
+}
+
+/**
  * Get the Google Drive setup documentation URL (website).
  *
  * @since 1.23.31

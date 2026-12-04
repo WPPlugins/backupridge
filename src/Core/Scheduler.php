@@ -74,6 +74,17 @@ class Scheduler {
 	];
 
 	/**
+	 * Record pools ('' or a schedule id) whose pass hit the deletion cap during this Scheduler
+	 * instance's lifetime (one request). They are not evaluated again until the next request,
+	 * so one backup or one daily cron deletes at most half of a pool, and the job log's
+	 * "deferred to the next pass" is true (#1558): the post-completion tail and the daily cron
+	 * both fire `backupridge_retention_enforced`, which runs cleanup_old_backups() again.
+	 *
+	 * @var array<string, true>
+	 */
+	private array $capped_record_scopes = [];
+
+	/**
 	 * How long a pruned job is kept while its remote copies cannot be deleted before the prune
 	 * proceeds anyway (#1422). Filterable via `backupridge_remote_delete_give_up_seconds`.
 	 *
@@ -373,6 +384,8 @@ class Scheduler {
 		\add_action( 'backupridge_cleanup', [ $this, 'cleanup_pre_migration_snapshots' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_old_failed_jobs' ] );
 		\add_action( 'backupridge_cleanup', [ $this, 'purge_orphaned_temp_dirs' ] );
+		// Measure (never delete) backups left in the pre-1.23.13 wp-content/backupridge (#1558).
+		\add_action( 'backupridge_cleanup', [ \BackupRidge\Storage\LegacyStorageDetector::class, 'run_daily_scan' ], 20, 0 );
 		// Trimming the pre-update snapshot bucket right after one finalizes is NOT wired via
 		// the backupridge_backup_finalized hook: that fires from inside
 		// BackupEngine::phase_finalize(), before the job's own status is persisted as
@@ -1581,8 +1594,17 @@ class Scheduler {
 	/**
 	 * Enforce retention policy (backupridge_cleanup fires).
 	 *
-	 * {@see SettingsManager::get_effective_retention_spec()}) only to jobs without a
-	 * (cleanup_schedule_retention).
+	 * {@see SettingsManager::get_effective_retention_spec()}) to jobs without a schedule_id,
+	 * then enforces per-schedule retention for every schedule that has completed jobs
+	 * ({@see cleanup_schedule_retention()}). Each schedule's spec comes from the
+	 * (the schedule's own policy, or the global one for a schedule that no longer exists).
+	 * left alone, as before.
+	 *
+	 * This is the one place per-schedule retention runs from (#1558): the post-completion tail,
+	 * the daily `backupridge_cleanup` cron and `backupridge_retention_enforced` all call it. It
+	 * used to run only from a status-change hook that skipped `complete_with_warnings` runs
+	 * and schedules that had been deleted, so on those sites scheduled backups were never
+	 * pruned.
 	 *
 	 * `type => 'import'` jobs (adopted via "scan for unregistered backups" or the restore
 	 * upload UI, #429) are excluded from the pool entirely: adopting a pre-existing archive
@@ -1599,75 +1621,284 @@ class Scheduler {
 	 * @since 1.43.0 Accepts an optional per-job callback so a caller wrapping this in a
 	 *               kill-survival watchdog (#1241) can refresh its heartbeat between
 	 *               deletions instead of only before/after the whole call.
+	 * @since 1.49.2 Also enforces per-schedule retention, and fires
+	 *               `backupridge_retention_records_pass_summary` once per pool (#1558).
 	 *
 	 * @param callable|null $on_job_deleted Optional callback invoked after each pruned job's
 	 *                                      files (local + remote) and record are deleted.
 	 * @return void
 	 */
 	public function cleanup_old_backups( ?callable $on_job_deleted = null ): void {
-		[
-			'candidate_delete' => $candidate_delete,
-			'jobs_by_id'       => $jobs_by_id,
-			'runs'             => $runs,
-			'evaluated'        => $evaluated,
-		] = $this->compute_retention_delete_candidates();
+		$dry_run = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
+		$jobs    = $this->list_jobs_for_retention();
 
-		$dry_run       = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
-		$delete_lookup = array_fill_keys( $candidate_delete, true );
+		if ( ! $this->record_scope_capped_this_request( '' ) ) {
+			$this->run_records_pass( '', $this->compute_retention_delete_candidates( $jobs ), $dry_run, $on_job_deleted );
+		}
 
-		if ( \function_exists( 'backupridge_debug_log' ) ) {
-			foreach ( $runs as $run ) {
-				$key = $run['key'];
-				if ( isset( $evaluated['keep'][ $key ] ) ) {
-					\backupridge_debug_log( \sprintf( 'retention: keep %s (%s)', $key, $evaluated['keep'][ $key ] ) );
-				} elseif ( isset( $delete_lookup[ $key ] ) ) {
-					\backupridge_debug_log( \sprintf( 'retention: %sdelete %s', $dry_run ? 'dry-run ' : '', $key ) );
-				} else {
-					\backupridge_debug_log( \sprintf( 'retention: keep %s (protected)', $key ) );
-				}
+		foreach ( $this->list_schedule_ids_with_completed_jobs( $jobs ) as $schedule_id ) {
+			if ( $this->record_scope_capped_this_request( $schedule_id ) ) {
+				continue;
 			}
-		}
 
-		if ( $dry_run ) {
-			return;
-		}
-
-		foreach ( $candidate_delete as $job_id ) {
-			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
-			if ( null !== $on_job_deleted ) {
-				$on_job_deleted();
+			// One schedule's failure (its spec lookup included) must not stop the others from
+			// being pruned.
+			try {
+				/**
+				 * Filters the retention spec for one schedule's job pool.
+				 *
+				 * global effective policy when the schedule no longer exists. Return null to
+				 * leave the pool alone this pass.
+				 *
+				 * @since 1.49.2
+				 *
+				 * @param array<string, int>|null $spec        Retention spec (see RetentionPolicy), or null.
+				 * @param string                  $schedule_id Schedule ID found on completed jobs.
+				 */
+				$spec = \apply_filters( 'backupridge_schedule_retention_spec', null, $schedule_id );
+				if ( \is_array( $spec ) ) {
+					$this->enforce_schedule_pool( $schedule_id, self::normalize_retention_spec( $spec ), $jobs, $dry_run, $on_job_deleted );
+				}
+			} catch ( \Throwable $e ) {
+				\do_action(
+					'backupridge_retention_error',
+					\sprintf( 'retention for schedule "%s" failed: %s', $schedule_id, $e->getMessage() )
+				);
 			}
 		}
 	}
 
 	/**
-	 * Compute which completed jobs currently sit outside the effective retention policy,
-	 * without deleting anything.
+	 * Whether a pool's pass already hit the deletion cap in this request (#1558).
+	 *
+	 * @since 1.49.2
+	 *
+	 * @param string $scope '' or schedule id.
+	 * @return bool
+	 */
+	private function record_scope_capped_this_request( string $scope ): bool {
+		if ( ! isset( $this->capped_record_scopes[ $scope ] ) ) {
+			return false;
+		}
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf( 'retention%s: skipped, this pool was capped earlier in this request; the rest waits for the next pass', '' === $scope ? '' : \sprintf( ' [schedule %s]', $scope ) )
+			);
+		}
+		return true;
+	}
+
+	/**
+	 * Every job record retention looks at, read once per pass.
+	 *
+	 * @since 1.49.2
+	 *
+	 * @return array<int, array<string, mixed>>
+	 */
+	private function list_jobs_for_retention(): array {
+		$result = $this->task_manager->list_jobs( 1, 1000 );
+		$jobs   = \is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [];
+		return \array_values( \array_filter( $jobs, 'is_array' ) );
+	}
+
+	/**
+	 * Whether a job finished in a state retention counts (complete, or complete with warnings).
+	 *
+	 * A run that ended `complete_with_warnings` (for example one destination on the schedule
+	 * failed) still holds a good local backup and counts toward retention exactly like a
+	 * `complete` one (#1558).
+	 *
+	 * @param array<string, mixed> $job Job row.
+	 * @return bool
+	 */
+	private static function is_retention_countable( array $job ): bool {
+		$status = $job['status'] ?? '';
+		return 'complete' === $status || 'complete_with_warnings' === $status;
+	}
+
+	/**
+	 * Distinct schedule ids found on completed jobs, in first-seen order.
+	 *
+	 * Read from the job records rather than the schedule list, so the runs of a schedule
+	 * that has since been deleted are still found (#1558).
+	 *
+	 * @param array<int, array<string, mixed>> $jobs Job rows.
+	 * @return array<int, string>
+	 */
+	private function list_schedule_ids_with_completed_jobs( array $jobs ): array {
+		$ids = [];
+		foreach ( $jobs as $job ) {
+			$schedule_id = $job['schedule_id'] ?? '';
+			if ( ! \is_string( $schedule_id ) || '' === $schedule_id || ! self::is_retention_countable( $job ) ) {
+				continue;
+			}
+			$ids[ $schedule_id ] = true;
+		}
+		return \array_keys( $ids );
+	}
+
+	/**
+	 * Coerce a filtered spec into the RetentionPolicy shape (missing tiers are 0).
+	 *
+	 * @param array<string, mixed> $spec Raw spec.
+	 * @return array{last:int,daily:int,weekly:int,monthly:int,yearly:int}
+	 */
+	private static function normalize_retention_spec( array $spec ): array {
+		return [
+			'last'    => \max( 0, (int) ( $spec['last'] ?? 0 ) ),
+			'daily'   => \max( 0, (int) ( $spec['daily'] ?? 0 ) ),
+			'weekly'  => \max( 0, (int) ( $spec['weekly'] ?? 0 ) ),
+			'monthly' => \max( 0, (int) ( $spec['monthly'] ?? 0 ) ),
+			'yearly'  => \max( 0, (int) ( $spec['yearly'] ?? 0 ) ),
+		];
+	}
+
+	/**
+	 * Evaluate and prune one schedule's job pool.
+	 *
+	 * @param string                                                      $schedule_id    Schedule ID.
+	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int} $policy         Retention spec.
+	 * @param array<int, array<string, mixed>>                            $jobs           Job rows.
+	 * @param bool                                                        $dry_run        Report only, delete nothing.
+	 * @param callable|null                                               $on_job_deleted Optional callback after each pruned job.
+	 * @return void
+	 */
+	private function enforce_schedule_pool( string $schedule_id, array $policy, array $jobs, bool $dry_run, ?callable $on_job_deleted ): void {
+		$total = $policy['last'] + $policy['daily'] + $policy['weekly'] + $policy['monthly'] + $policy['yearly'];
+		if ( $total <= 0 ) {
+			// An all-zero spec would keep nothing; RetentionPolicy fails closed, and so do we.
+			return;
+		}
+
+		$pool = \array_filter(
+			$jobs,
+			static function ( array $j ) use ( $schedule_id ): bool {
+				return self::is_retention_countable( $j ) && ( $j['schedule_id'] ?? '' ) === $schedule_id;
+			}
+		);
+
+		$this->run_records_pass(
+			$schedule_id,
+			$this->evaluate_retention_pool( $pool, $policy, \sprintf( 'deletion cap for schedule "%s"', $schedule_id ) ),
+			$dry_run,
+			$on_job_deleted
+		);
+	}
+
+	/**
+	 * Log, delete and report one evaluated pool.
+	 *
+	 * Fires `backupridge_retention_records_pass_summary` with the pool's scope ('' for backups
+	 * with no schedule, otherwise the schedule id) and its counts, so the post-completion tail
+	 * can write one line per pool to the job log (#1558).
+	 *
+	 * @param string        $scope          '' or schedule id.
+	 * @param array         $evaluation     Output of evaluate_retention_pool().
+	 * @param bool          $dry_run        Report only, delete nothing.
+	 * @param callable|null $on_job_deleted Optional callback after each pruned job.
+	 * @phpstan-param array{candidate_delete: array<int, string>, jobs_by_id: array<string, array<string, mixed>>, runs: array<int, array{key: string, ts: int, is_full: bool}>, evaluated: array{keep: array<string, string>, delete: array<int, string>}, protected: array<string, string>, deferred: int} $evaluation
+	 * @return void
+	 */
+	private function run_records_pass( string $scope, array $evaluation, bool $dry_run, ?callable $on_job_deleted ): void {
+		$candidate_delete = $evaluation['candidate_delete'];
+		$jobs_by_id       = $evaluation['jobs_by_id'];
+		$evaluated        = $evaluation['evaluated'];
+		$delete_lookup    = array_fill_keys( $candidate_delete, true );
+		$prefix           = '' === $scope ? 'retention' : \sprintf( 'retention [schedule %s]', $scope );
+
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			foreach ( $evaluation['runs'] as $run ) {
+				$key = $run['key'];
+				if ( isset( $evaluated['keep'][ $key ] ) ) {
+					\backupridge_debug_log( \sprintf( '%s: keep %s (%s)', $prefix, $key, $evaluated['keep'][ $key ] ) );
+				} elseif ( isset( $delete_lookup[ $key ] ) ) {
+					\backupridge_debug_log( \sprintf( '%s: %sdelete %s', $prefix, $dry_run ? 'dry-run ' : '', $key ) );
+				} elseif ( isset( $evaluation['protected'][ $key ] ) ) {
+					\backupridge_debug_log( \sprintf( '%s: keep %s (protected: %s)', $prefix, $key, $evaluation['protected'][ $key ] ) );
+				} else {
+					\backupridge_debug_log( \sprintf( '%s: keep %s (deferred by the deletion cap)', $prefix, $key ) );
+				}
+			}
+		}
+
+		if ( $evaluation['deferred'] > 0 ) {
+			$this->capped_record_scopes[ $scope ] = true;
+		}
+
+		$deleted = 0;
+		if ( ! $dry_run ) {
+			foreach ( $candidate_delete as $job_id ) {
+				if ( $this->delete_job_with_files( $jobs_by_id[ $job_id ] ) ) {
+					++$deleted;
+				}
+				if ( null !== $on_job_deleted ) {
+					$on_job_deleted();
+				}
+			}
+		}
+
+		/**
+		 * Fires after a retention pass over one pool of backup records.
+		 *
+		 * @since 1.49.2
+		 *
+		 * @param string $scope   '' for backups with no schedule, otherwise the schedule id.
+		 * @param array  $summary {
+		 *     @type int  $runs      Completed backups in the pool.
+		 *     @type int  $due       Backups the policy would remove.
+		 *     @type int  $protected Of those, kept because they are pinned, the newest full-site
+		 *                           backup, or a baseline a kept differential needs.
+		 *     @type int  $planned   Backups this pass set out to delete (after the deletion cap).
+		 *     @type int  $deleted   Backups actually deleted (0 on a dry run).
+		 *     @type int  $deferred  Backups the deletion cap held back for a later pass.
+		 *     @type bool $dry_run   Whether the dry-run filter was on.
+		 * }
+		 */
+		\do_action(
+			'backupridge_retention_records_pass_summary',
+			$scope,
+			[
+				'runs'      => \count( $evaluation['runs'] ),
+				'due'       => \count( $evaluated['delete'] ),
+				'protected' => \count( $evaluation['protected'] ),
+				'planned'   => \count( $candidate_delete ),
+				'deleted'   => $deleted,
+				'deferred'  => $evaluation['deferred'],
+				'dry_run'   => $dry_run,
+			]
+		);
+	}
+
+	/**
+	 * Compute which completed unscheduled jobs currently sit outside the effective retention
+	 * policy, without deleting anything.
 	 *
 	 * Shared by {@see cleanup_old_backups()} (full deletion: job record + local + remote,
 	 * driven by the daily `backupridge_cleanup` cron) and
 	 * {@see prune_surplus_local_files_at_job_start()} (#1101: local-files-only backstop run
 	 * at the start of every job). Both must agree on exactly which jobs are outside the
-	 * current policy — the pool filter (excluding in-flight/import/pre_update/scheduled
-	 * jobs), the protected-stem set (pinned/newest-full/protected-baseline), and the 50%
-	 * deletion cap (#1055) all live here exactly once so the two call sites cannot diverge.
+	 * current policy, so the pool filter (excluding in-flight/import/pre_update/scheduled
+	 * jobs) lives here, and the protections and the 50% deletion cap (#1055) live in
+	 * {@see evaluate_retention_pool()}, which the per-schedule passes share too.
 	 *
 	 * @since 1.39.0
+	 * @since 1.49.2 Accepts the job rows already read for this pass.
 	 *
+	 * @param array<int, array<string, mixed>>|null $jobs Job rows, or null to read them.
 	 * @return array{
 	 *     candidate_delete: array<int, string>,
 	 *     jobs_by_id: array<string, array<string, mixed>>,
 	 *     runs: array<int, array{key: string, ts: int, is_full: bool}>,
-	 *     evaluated: array{keep: array<string, string>, delete: array<int, string>}
+	 *     evaluated: array{keep: array<string, string>, delete: array<int, string>},
+	 *     protected: array<string, string>,
+	 *     deferred: int
 	 * }
 	 */
-	private function compute_retention_delete_candidates(): array {
-		$result    = $this->task_manager->list_jobs( 1, 1000 );
+	private function compute_retention_delete_candidates( ?array $jobs = null ): array {
 		$completed = \array_filter(
-			$result['jobs'],
-			function ( $j ) {
-				$s = $j['status'] ?? '';
-				if ( 'complete' !== $s && 'complete_with_warnings' !== $s ) {
+			$jobs ?? $this->list_jobs_for_retention(),
+			static function ( array $j ): bool {
+				if ( ! self::is_retention_countable( $j ) ) {
 					return false;
 				}
 				// Adopted/imported backups never count toward or against retention (#429).
@@ -1690,22 +1921,51 @@ class Scheduler {
 			}
 		);
 
-		// Baseline jobs a surviving incremental still depends on must never be pruned here,
-		// even when they're among the oldest — pruning them makes the dependent unrestorable (#328).
-		$protected_stems = array_fill_keys( $this->task_manager->get_protected_baseline_stems(), true );
+		return $this->evaluate_retention_pool( $completed, SettingsManager::get_effective_retention_spec(), 'deletion cap' );
+	}
 
-		// Nor may the newest backup that actually has files in it — a db-only schedule must
-		// never evict the only full-site backup able to restore the site (#419).
-		$newest_full_stem = TaskManager::find_newest_full_backup_stem( $completed );
-		if ( null !== $newest_full_stem ) {
-			$protected_stems[ $newest_full_stem ] = true;
-		}
-
-		// Nor may a backup the user has explicitly pinned as "keep forever" (#421). Same
-		// semantics as the baseline/full-backup protections above: pinned stems may cause the
-		// policy to retain more than the configured policy would otherwise, never less.
+	/**
+	 * Decide which jobs in one retention pool to delete, oldest first, without deleting.
+	 *
+	 * The one copy of the record-retention safety rails, shared by the unscheduled pool and
+	 * every schedule's pool (#1558):
+	 * - a baseline a surviving differential still needs is kept (#328);
+	 * - the newest backup in the pool with files in it is kept (#419);
+	 * - a backup the user pinned "keep forever" is kept (#421);
+	 * - at most half the pool is deleted per pass, oldest first, unless the
+	 *   `backupridge_retention_allow_bulk_delete` filter allows more (#413, #1055).
+	 *
+	 * Protections only ever remove runs from the evaluator's delete list, never add to it.
+	 *
+	 * @since 1.49.2
+	 *
+	 * @param array<int|string, array<string, mixed>>                     $pool      Completed jobs in this pool.
+	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int} $spec      Retention spec.
+	 * @param string                                                      $cap_label Prefix for the deletion-cap message.
+	 * @return array{
+	 *     candidate_delete: array<int, string>,
+	 *     jobs_by_id: array<string, array<string, mixed>>,
+	 *     runs: array<int, array{key: string, ts: int, is_full: bool}>,
+	 *     evaluated: array{keep: array<string, string>, delete: array<int, string>},
+	 *     protected: array<string, string>,
+	 *     deferred: int
+	 * }
+	 */
+	private function evaluate_retention_pool( array $pool, array $spec, string $cap_label ): array {
+		// Stem => why it is protected. Order matters only for the label: a stem with several
+		// reasons is named by the first one that applies.
+		$protected_reasons = [];
 		foreach ( PinManager::get_pinned_stems() as $pinned_stem ) {
-			$protected_stems[ $pinned_stem ] = true;
+			$protected_reasons[ $pinned_stem ] = 'pinned';
+		}
+		$newest_full_stem = TaskManager::find_newest_full_backup_stem( $pool );
+		if ( null !== $newest_full_stem && ! isset( $protected_reasons[ $newest_full_stem ] ) ) {
+			$protected_reasons[ $newest_full_stem ] = 'newest full-site backup';
+		}
+		foreach ( $this->task_manager->get_protected_baseline_stems() as $baseline_stem ) {
+			if ( ! isset( $protected_reasons[ $baseline_stem ] ) ) {
+				$protected_reasons[ $baseline_stem ] = 'baseline a kept differential needs';
+			}
 		}
 
 		// Build the run set for this partition, keyed by job id (unique and always present,
@@ -1713,7 +1973,7 @@ class Scheduler {
 		// when a stem is missing. Canonical timestamp mirrors get_complete_job_run_map() (#411).
 		$runs       = [];
 		$jobs_by_id = [];
-		foreach ( $completed as $job_row ) {
+		foreach ( $pool as $job_row ) {
 			$job_id = (string) ( $job_row['id'] ?? '' );
 			if ( '' === $job_id ) {
 				continue;
@@ -1726,19 +1986,20 @@ class Scheduler {
 			];
 		}
 
-		$spec      = SettingsManager::get_effective_retention_spec();
 		$policy    = new RetentionPolicy( $spec, \wp_timezone() );
 		$evaluated = $policy->evaluate( $runs );
 
-		// Subtract protected baselines from the evaluator's delete list; never add to it.
+		// Subtract protected stems from the evaluator's delete list; never add to it.
 		$candidate_delete = [];
+		$protected        = [];
 		foreach ( $evaluated['delete'] as $job_id ) {
 			$job_row = $jobs_by_id[ $job_id ] ?? null;
 			if ( null === $job_row ) {
 				continue;
 			}
 			$stem = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
-			if ( '' !== $stem && isset( $protected_stems[ $stem ] ) ) {
+			if ( '' !== $stem && isset( $protected_reasons[ $stem ] ) ) {
+				$protected[ $job_id ] = $protected_reasons[ $stem ];
 				continue;
 			}
 			$candidate_delete[] = $job_id;
@@ -1759,21 +2020,40 @@ class Scheduler {
 		// never to a surprise bulk purge. Capping to the oldest half instead of skipping the
 		// whole pass lets a legitimate backlog drain over a few passes instead of wedging
 		// forever once it first crosses 50% (#1055).
+		$deferred       = 0;
 		$partition_size = \count( $runs );
 		if ( $partition_size > 0 && \count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
 			$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
 			if ( ! $allow_bulk ) {
 				$planned          = \count( $candidate_delete );
 				$candidate_delete = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
-				\do_action(
-					'backupridge_retention_error',
-					\sprintf(
-						'deletion cap: %d of %d runs were due for deletion; capping this pass to the oldest %d (half the partition), remainder deferred to the next run',
-						$planned,
-						$partition_size,
-						\count( $candidate_delete )
-					)
+				$deferred         = $planned - \count( $candidate_delete );
+				$cap_message      = \sprintf(
+					'%s: %d of %d runs were due for deletion; capping this pass to the oldest %d (half the partition), remainder deferred to the next run',
+					$cap_label,
+					$planned,
+					$partition_size,
+					\count( $candidate_delete )
 				);
+				// A capped pass is a backlog draining by design, not a failure, so it is not a
+				// backupridge_retention_error ("retention cleanup failed" notice) any more; the
+				// remote passes made the same change in #1270. An updated install with a backlog
+				// hits this on its first passes (#1558). The job log gets the deferred count
+				// through backupridge_retention_records_pass_summary.
+				if ( \function_exists( 'backupridge_debug_log' ) ) {
+					\backupridge_debug_log( 'retention: ' . $cap_message );
+				}
+				/**
+				 * Fires when a record-retention pass is capped to the oldest half of its pool.
+				 *
+				 * @since 1.49.2
+				 *
+				 * @param string $cap_message    Log-ready description of the cap.
+				 * @param int    $planned        Runs that were due for deletion before capping.
+				 * @param int    $partition_size Runs evaluated in the pool.
+				 * @param int    $capped_count   Runs this pass will delete.
+				 */
+				\do_action( 'backupridge_retention_records_capped', $cap_message, $planned, $partition_size, \count( $candidate_delete ) );
 			}
 		}
 
@@ -1782,6 +2062,8 @@ class Scheduler {
 			'jobs_by_id'       => $jobs_by_id,
 			'runs'             => $runs,
 			'evaluated'        => $evaluated,
+			'protected'        => $protected,
+			'deferred'         => $deferred,
 		];
 	}
 
@@ -2035,107 +2317,23 @@ class Scheduler {
 	 *               int, so a schedule can carry its own GFS tiers or inherit the global
 	 *               effective policy (#415).
 	 *
-	 * @param string                                                      $schedule_id Schedule ID.
-	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int} $policy      Retention spec (see {@see RetentionPolicy}).
+	 * @since 1.49.2 Honours the `backupridge_retention_dry_run` filter, fires
+	 *               `backupridge_retention_records_pass_summary`, and is also run for every
+	 *               schedule by {@see cleanup_old_backups()} (#1558).
+	 *
+	 * @param string                                                      $schedule_id    Schedule ID.
+	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int} $policy         Retention spec (see {@see RetentionPolicy}).
+	 * @param callable|null                                               $on_job_deleted Optional callback after each pruned job.
 	 * @return void
 	 */
-	public function cleanup_schedule_retention( string $schedule_id, array $policy ): void {
-		$total = $policy['last'] + $policy['daily'] + $policy['weekly'] + $policy['monthly'] + $policy['yearly'];
-		if ( $total <= 0 ) {
-			return;
-		}
-
-		$result    = $this->task_manager->list_jobs( 1, 1000 );
-		$completed = \array_filter(
-			$result['jobs'],
-			function ( $j ) use ( $schedule_id ) {
-				$s = $j['status'] ?? '';
-				return ( 'complete' === $s || 'complete_with_warnings' === $s ) && ( $j['schedule_id'] ?? '' ) === $schedule_id;
-			}
+	public function cleanup_schedule_retention( string $schedule_id, array $policy, ?callable $on_job_deleted = null ): void {
+		$this->enforce_schedule_pool(
+			$schedule_id,
+			$policy,
+			$this->list_jobs_for_retention(),
+			(bool) \apply_filters( 'backupridge_retention_dry_run', false ),
+			$on_job_deleted
 		);
-
-		// See cleanup_old_backups() — never prune a baseline a surviving incremental needs (#328),
-		// nor the newest full-site backup in this schedule's own pool (#419), nor a backup the
-		// user has explicitly pinned as "keep forever" (#421).
-		$protected_stems = array_fill_keys( $this->task_manager->get_protected_baseline_stems(), true );
-
-		$newest_full_stem = TaskManager::find_newest_full_backup_stem( $completed );
-		if ( null !== $newest_full_stem ) {
-			$protected_stems[ $newest_full_stem ] = true;
-		}
-
-		foreach ( PinManager::get_pinned_stems() as $pinned_stem ) {
-			$protected_stems[ $pinned_stem ] = true;
-		}
-
-		$runs       = [];
-		$jobs_by_id = [];
-		foreach ( $completed as $job_row ) {
-			$job_id = (string) ( $job_row['id'] ?? '' );
-			if ( '' === $job_id ) {
-				continue;
-			}
-			$jobs_by_id[ $job_id ] = $job_row;
-			$runs[]                = [
-				'key'     => $job_id,
-				'ts'      => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
-				'is_full' => ! TaskManager::is_differential_job( $job_row ),
-			];
-		}
-
-		$retention_policy = new RetentionPolicy( $policy, \wp_timezone() );
-		$evaluated        = $retention_policy->evaluate( $runs );
-
-		$candidate_delete = [];
-		foreach ( $evaluated['delete'] as $job_id ) {
-			$job_row = $jobs_by_id[ $job_id ] ?? null;
-			if ( null === $job_row ) {
-				continue;
-			}
-			$stem = (string) ( $job_row['backup_name_stem'] ?? $job_row['backup_name'] ?? '' );
-			if ( '' !== $stem && isset( $protected_stems[ $stem ] ) ) {
-				continue;
-			}
-			$candidate_delete[] = $job_id;
-		}
-
-		// Delete oldest-first, matching the pre-GFS behavior.
-		\usort(
-			$candidate_delete,
-			static function ( string $a, string $b ) use ( $jobs_by_id ): int {
-				$ts_a = (int) ( $jobs_by_id[ $a ]['backup_start_time'] ?? $jobs_by_id[ $a ]['created_at'] ?? 0 );
-				$ts_b = (int) ( $jobs_by_id[ $b ]['backup_start_time'] ?? $jobs_by_id[ $b ]['created_at'] ?? 0 );
-				return $ts_a <=> $ts_b;
-			}
-		);
-
-		// Deletion cap: mirrors cleanup_old_backups() (#413) — a misconfigured per-schedule
-		// policy must degrade to "deleted less than intended", never a surprise bulk purge.
-		// Capping to the oldest half instead of skipping the whole pass lets a legitimate
-		// backlog drain over a few passes instead of wedging forever once it first crosses 50%
-		// (#1055).
-		$partition_size = \count( $runs );
-		if ( $partition_size > 0 && \count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
-			$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
-			if ( ! $allow_bulk ) {
-				$planned          = \count( $candidate_delete );
-				$candidate_delete = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
-				\do_action(
-					'backupridge_retention_error',
-					\sprintf(
-						'deletion cap for schedule "%s": %d of %d runs were due for deletion; capping this pass to the oldest %d (half the partition), remainder deferred to the next run',
-						$schedule_id,
-						$planned,
-						$partition_size,
-						\count( $candidate_delete )
-					)
-				);
-			}
-		}
-
-		foreach ( $candidate_delete as $job_id ) {
-			$this->delete_job_with_files( $jobs_by_id[ $job_id ] );
-		}
 	}
 
 	/**
@@ -2962,18 +3160,22 @@ class Scheduler {
 	 * the next pass, up to {@see REMOTE_DELETE_GIVE_UP_SECONDS}, after which the prune proceeds
 	 * with a loud job-log warning rather than pinning the record forever.
 	 *
+	 * @since 1.49.2 Returns whether the job record was actually removed (#1558), so the
+	 *               retention passes can report deleted versus planned.
+	 *
 	 * @param array<string, mixed> $job Job array.
-	 * @return void
+	 * @return bool True when the job record is gone; false when it was kept (no id, a deferred
+	 *              remote delete, or a database failure).
 	 */
-	private function delete_job_with_files( array $job ): void {
+	private function delete_job_with_files( array $job ): bool {
 		$job_id = $job['id'] ?? '';
 		if ( empty( $job_id ) ) {
-			return;
+			return false;
 		}
 
 		$failed_destinations = $this->delete_remote_archives_before_job_record_removed( $job );
 		if ( ! empty( $failed_destinations ) && $this->defer_job_removal_for_failed_remote_delete( $job, $failed_destinations ) ) {
-			return;
+			return false;
 		}
 
 		// Remove the job record first. If the database layer fails, do not delete archive files
@@ -2988,7 +3190,7 @@ class Scheduler {
 					)
 				);
 			}
-			return;
+			return false;
 		}
 
 		// Delete archive files only after the job record is gone.
@@ -3012,6 +3214,8 @@ class Scheduler {
 		$this->delete_job_log( $job );
 
 		$this->delete_job_temp_dir( $job );
+
+		return true;
 	}
 
 	/**

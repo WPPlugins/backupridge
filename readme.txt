@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.49.1
+Stable tag: 1.50.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -172,6 +172,10 @@ By default, retention just keeps the most recent N backups and deletes the rest.
 
 Worked example: with daily scheduled backups and no tiered retention, a year of backups means 365 archives to store. With the default tiered policy (keep the last 1, 7 daily, 4 weekly, and 6 monthly), you instead keep about 18 archives at any one time — the last week in full daily detail, the last month or so in weekly snapshots, and roughly six months of history in monthly snapshots — with older backups outside those tiers pruned automatically as new ones arrive. Settings → Retention has a Preview button that shows exactly which existing backups a policy would keep and delete before you save it, and changes nothing until you do.
 
+= When does retention delete old backups, and what does it never delete? =
+
+Retention runs after every backup and once a day. It deletes the backups your policy (Settings → Retention, or a schedule's own policy) no longer keeps, the oldest first, and never more than half of a schedule's backups in one pass: a large backlog, for example after an update, clears over a few days. It never deletes a pinned backup ("Pin (keep forever)" in Backup History), your newest full backup, or a full backup that a kept incremental backup still needs. Each backup's log says what retention deleted and kept, and why. Backups from before version 1.23.13 left in `wp-content/backupridge` are not managed by retention; BackupRidge shows how much space they use and never deletes them for you.
+
 = What is the difference between this plugin and BackupRidge Pro? =
 
 This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Pro](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, advanced webhooks, concurrent backups, and push migration/staging.
@@ -295,6 +299,15 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.50.0 =
+**Retention that keeps only what you asked for, and clearer warnings before you replace a site.**
+
+* Fix: Retention now deletes scheduled backups that finished with a warning or whose schedule was deleted. After you update, old backups clear over a few days, at most half of a schedule's backups per pass. Pin any backup you want to keep first.
+* New: BackupRidge tells you when backups from before 1.23.13 still use disk space in wp-content/backupridge. It never deletes them for you.
+* New (Pro): The last step of a push migration says the destination's content is replaced, and moving a license says what stops on the site it leaves.
+* New: The Logs tab says what to send when you contact support.
+* Fix: The "Last Backup" bar always shows your newest finished backup and its real status.
+
 = 1.49.1 =
 **Cloud destinations that stay signed in, and Low-disk backups that finish.**
 
@@ -327,12 +340,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 **Fixes a false "verification failed" error on hosts that cut long backups short.**
 
 * Fix: On hosts that stop long-running requests, a complete backup could fail at the end with "Archive verification failed: … not present in the finished archive by name". Files re-added after the host stopped the backup were counted twice. Each file is now counted once, so these backups finish normally.
-
-= 1.47.1 =
-**Small fixes: warnings that clear themselves, clearer messages, and the founder offer closing on time.**
-
-* Fix: The "retention cleanup failed" warning now clears by itself once that destination prunes successfully again.
-* Fix: Backup History shows the size of backups kept only at a remote destination, instead of "No files".
-* Fix: On the free version, a leftover Pro-only destination is reported as needing Pro, not as an unknown storage type.
-* Fix: After the founder offer closes on 2 November 2026, Go Pro links go to the regular pricing page, even on sites that cannot reach backupridge.com.
-* Changed: The review link no longer pre-selects a star rating.

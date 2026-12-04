@@ -146,7 +146,7 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 			<!-- State C: Last backup info (populated by JS) -->
 			<div class="backupridge-status-bar" id="backupridge-status-bar" style="display: none;">
 				<div class="backupridge-status-bar__left">
-					<span class="backupridge-status-bar__icon dashicons dashicons-yes-alt" aria-hidden="true"></span>
+					<span class="backupridge-status-bar__icon dashicons dashicons-yes-alt" id="backupridge-status-last-icon" aria-hidden="true"></span>
 					<span class="backupridge-status-bar__label"><?php esc_html_e( 'Last Backup:', 'backupridge' ); ?></span>
 					<span class="backupridge-status-bar__value" id="backupridge-status-last-date"></span>
 					<span class="backupridge-status-bar__meta" id="backupridge-status-last-ago"><?php esc_html_e( '(relative time updates with JavaScript)', 'backupridge' ); ?></span>

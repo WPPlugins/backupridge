@@ -308,6 +308,19 @@ if ( ! defined( 'ABSPATH' ) ) {
 				</div>
 			</div><!-- /.backupridge-migration-push-wizard__production-warning -->
 
+			<div class="backupridge-notice backupridge-notice--warning backupridge-migration-push-wizard__replace-warning">
+				<span class="dashicons dashicons-warning backupridge-notice__icon" aria-hidden="true"></span>
+				<p class="backupridge-notice__message">
+					<?php
+					printf(
+						/* translators: %s: link to the Migrate help section (link text "Read how pushing works") */
+						esc_html__( 'The destination site\'s content is replaced by this site. Back it up first. %s', 'backupridge' ),
+						'<a href="' . esc_url( backupridge_get_migration_docs_url() ) . '" target="_blank" rel="noopener noreferrer">' . esc_html__( 'Read how pushing works', 'backupridge' ) . '</a>'
+					);
+					?>
+				</p>
+			</div>
+
 			<div class="backupridge-migration-push-wizard__actions">
 				<button
 					type="button"

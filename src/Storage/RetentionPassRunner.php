@@ -329,14 +329,21 @@ class RetentionPassRunner {
 					)
 				);
 			},
-			'backupridge_retention_baseline_protected' => static function ( array $group, AbstractProvider $provider ) use ( $status, $job_id ): void {
+			'backupridge_retention_baseline_protected' => static function ( array $group, AbstractProvider $provider, string $reason = '' ) use ( $status, $job_id ): void {
+				// Name the real reason (#1558); this line used to blame a differential for every kept group.
+				$why = [
+					'pinned'      => 'it is pinned',
+					'newest_full' => 'it is the newest full-site backup',
+					'baseline'    => 'a differential backup that is kept still depends on it',
+				];
 				$status->log(
 					$job_id,
 					'info',
 					\sprintf(
-						'Retention (%s): kept protected baseline %s -- a differential backup still depends on it',
+						'Retention (%s): kept %s -- %s',
 						$provider->get_display_name(),
-						(string) ( $group['key'] ?? '' )
+						(string) ( $group['key'] ?? '' ),
+						$why[ $reason ] ?? 'it is protected'
 					)
 				);
 			},

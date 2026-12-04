@@ -31,6 +31,14 @@ defined( 'ABSPATH' ) || exit;
 class BackupListAjaxHandler extends AjaxHandler {
 
 	/**
+	 * Raw jobs (stale ones already reconciled) of the current list load, kept so the
+	 * Last Backup selector (#1349) does not read every job a second time.
+	 *
+	 * @var array<int, array<string, mixed>>
+	 */
+	private array $loaded_raw_jobs = [];
+
+	/**
 	 * Job id => tier ('daily'|'weekly'|'monthly'|'yearly'|'protected_baseline') for the current
 	 * request's job list, populated once per list load by build_retention_tier_map() and read by
 	 * format_job_for_display() (#414). Empty outside GFS mode -- count mode has no tiers to badge.
@@ -133,6 +141,9 @@ class BackupListAjaxHandler extends AjaxHandler {
 			'per_page'        => $per_page,
 			'total_pages'     => $total_pages,
 			'has_differential' => $this->list_has_differential( $all_jobs ),
+			// The dashboard status bar's job: independent of this response's sort, filter and
+			// page, and chosen by the same selector as the first render (#1349).
+			'last_backup'     => LastBackupSelector::select( $this->loaded_raw_jobs ),
 		];
 
 		$this->send_success( $result );
@@ -377,6 +388,7 @@ class BackupListAjaxHandler extends AjaxHandler {
 		}
 		unset( $job );
 
+		$this->loaded_raw_jobs    = $all_jobs_result['jobs'];
 		$this->retention_tier_map = $this->build_retention_tier_map();
 
 		$all_jobs = \array_map( [ $this, 'format_job_for_display' ], $all_jobs_result['jobs'] );

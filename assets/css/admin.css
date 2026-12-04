@@ -138,6 +138,46 @@
   gap: var(--backupridge-space-sm);
 }
 
+.backupridge-support-note {
+  margin-top: var(--backupridge-space-md);
+  padding-top: var(--backupridge-space-md);
+  border-top: 1px solid var(--backupridge-border);
+  font-size: var(--backupridge-font-small);
+  color: var(--backupridge-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.backupridge-support-note__title {
+  cursor: pointer;
+  font-size: var(--backupridge-font-small);
+  font-weight: 600;
+  color: var(--backupridge-text-primary);
+}
+
+.backupridge-support-note[open] > .backupridge-support-note__title {
+  margin-bottom: var(--backupridge-space-sm);
+}
+
+.backupridge-support-note__lead,
+.backupridge-support-note__privacy,
+.backupridge-support-note__link,
+.backupridge-support-note__list {
+  font-size: var(--backupridge-font-small);
+  line-height: 1.5;
+}
+
+.backupridge-support-note__lead,
+.backupridge-support-note__privacy,
+.backupridge-support-note__link {
+  margin: 0 0 var(--backupridge-space-sm) 0;
+}
+
+.backupridge-support-note__list {
+  margin: 0 0 var(--backupridge-space-sm) 0;
+  padding-inline-start: 20px;
+  list-style: disc;
+}
+
 /* ── Form Overlay (shown when backup is running) ── */
 .backupridge-card--backup-now {
   position: relative;
@@ -2794,6 +2834,11 @@ body[class*="wbp"] #wpfooter {
   height: 16px;
 }
 
+/* Last backup finished with warnings (#1349): the tick would overstate it. */
+.backupridge-status-bar__icon.dashicons-warning {
+  color: var(--backupridge-warning);
+}
+
 .backupridge-status-bar__label {
   font-weight: 600;
   color: var(--backupridge-text-primary);
@@ -4450,14 +4495,22 @@ a.backupridge-provider-type-card--external-offer .backupridge-pill--tier {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  /* The sidebar scrolls when the Support Bundle card plus the file list
+     are taller than the layout, so the note can never squeeze the list. */
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.backupridge-logs-sidebar > .backupridge-card {
+  flex-shrink: 0;
 }
 
 .backupridge-logs-sidebar .backupridge-card--scrollable {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  flex: 1;
+  /* Floor: header + about 4 rows, so the list stays usable at any height. */
+  min-height: 240px;
+  flex: 1 1 240px;
   overflow: hidden;
 }
 
@@ -5509,17 +5562,19 @@ html[dir="rtl"] .backupridge-toast.is-dismissing {
     grid-template-columns: repeat(3, 1fr);
   }
 
-  /* ── Logs Layout (stacked: viewer first, then sidebar; each section scrolls) ── */
+  /* ── Logs Layout (stacked: viewer first, then sidebar; the page scrolls, the file list scrolls inside its card) ── */
   .backupridge-logs-layout {
     grid-template-columns: 1fr;
-    grid-template-rows: 1fr 1fr;
-    height: calc(100vh - 200px);
-    min-height: 500px;
+    grid-template-rows: auto auto;
+    height: auto;
+    min-height: 0;
   }
 
+  /* Sized by its content: a half-height box cannot hold both cards, and the page scrolls instead. */
   .backupridge-logs-sidebar {
     order: 2;
-    min-height: 200px;
+    min-height: 0;
+    overflow: visible;
   }
 
   .backupridge-logs-viewer {

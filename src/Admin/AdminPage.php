@@ -40,6 +40,7 @@ class AdminPage {
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_error_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_approve_capped_retention_pass' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_capped_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_legacy_storage_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_performance_suggestions_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_disable_performance_suggestions_notice' ], 1 );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
@@ -54,6 +55,7 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_site_rescued_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_capped_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_legacy_storage_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_gfs_retention_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_schedules_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_free_build_license_notice' ] );
@@ -810,6 +812,97 @@ class AdminPage {
 		$capped       = \BackupRidge\Storage\RetentionCappedNotifier::get_last_capped();
 		$dismiss_time = null !== $capped ? $capped['time'] : \time();
 		\update_user_meta( \get_current_user_id(), 'backupridge_retention_capped_notice_dismissed_time', $dismiss_time );
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
+		exit;
+	}
+
+	/**
+	 * Show where old pre-1.23.13 backups use disk space BackupRidge cannot manage (#1558).
+	 *
+	 * The 1.23.13 move left wp-content/backupridge in place on some sites; those archives
+	 * have no job record, so they are missing from the backup list and retention never prunes
+	 * them. {@see \BackupRidge\Storage\LegacyStorageDetector} measures the folder on the
+	 * daily cron; this notice only reports it and links to the help page on checking and
+	 * removing it. It offers no delete: BackupRidge never removes files it has no record of.
+	 *
+	 * Dismissal stores the size seen, per user: the notice stays away for that size and comes
+	 * back only if the folder grows. It goes away by itself once the folder is removed.
+	 *
+	 * @since 1.49.2
+	 *
+	 * @return void
+	 */
+	public function maybe_show_legacy_storage_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+
+		$scan = \BackupRidge\Storage\LegacyStorageDetector::get_last_scan();
+		if ( null === $scan ) {
+			return;
+		}
+		$dismissed_bytes = (int) \get_user_meta( \get_current_user_id(), 'backupridge_legacy_storage_notice_dismissed_bytes', true );
+		if ( $dismissed_bytes > 0 && $scan['bytes'] <= $dismissed_bytes ) {
+			return;
+		}
+
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_legacy_storage', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_dismiss_legacy_storage'
+		);
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'       => \sprintf(
+					/* translators: %s: disk space, e.g. "13 GB" or "at least 13 GB". */
+					\__( 'Old BackupRidge backups from before 1.23.13 use %s in wp-content/backupridge', 'backupridge' ),
+					\BackupRidge\Storage\LegacyStorageDetector::format_size( $scan )
+				),
+				'severity'    => 'info',
+				'class'       => 'backupridge-legacy-storage-notice',
+				'details'     => [
+					\__( 'BackupRidge moved its backups to wp-content/uploads/backupridge in version 1.23.13. These older files stayed behind: they are not in your backup list, and retention does not delete them. BackupRidge never removes them for you.', 'backupridge' ),
+				],
+				'recorded_at' => $scan['scanned_at'],
+				'actions'     => [
+					[
+						'label'   => \__( 'How to check and remove them', 'backupridge' ),
+						'url'     => \BackupRidge\Storage\LegacyStorageDetector::help_url(),
+						'primary' => true,
+					],
+					[
+						'label' => \__( 'Dismiss', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
+	}
+
+	/**
+	 * Persist dismissal of the old-backups notice, keyed to the size it showed.
+	 *
+	 * @since 1.49.2
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_legacy_storage_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_legacy_storage'] ) || '1' !== $_GET['backupridge_dismiss_legacy_storage'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_legacy_storage' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$scan = \BackupRidge\Storage\LegacyStorageDetector::get_last_scan();
+		\update_user_meta( \get_current_user_id(), 'backupridge_legacy_storage_notice_dismissed_bytes', null !== $scan ? \max( 1, $scan['bytes'] ) : 1 );
 		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
 		exit;
 	}
@@ -2144,19 +2237,14 @@ class AdminPage {
 	 */
 	private function get_dashboard_data(): array {
 		$task_manager   = new \BackupRidge\Core\TaskManager();
-		$result         = $task_manager->list_jobs( 1, 10 );
+		$result         = $task_manager->list_jobs( 1, 9999 );
 		$jobs           = $result['jobs'];
 		$running_job_id = null;
-		$last_job       = null;
-		foreach ( $jobs as $job ) {
+		// The running-job scan stays on the newest 10 jobs: an old orphaned 'running' record must
+		// not open the active-backup panel. Only the last-backup selector looks at all jobs.
+		foreach ( \array_slice( $jobs, 0, 10 ) as $job ) {
 			if ( 'running' === ( $job['status'] ?? '' ) ) {
 				$running_job_id = $job['id'] ?? null;
-				break;
-			}
-		}
-		foreach ( $jobs as $job ) {
-			if ( \in_array( $job['status'] ?? '', [ 'complete', 'complete_with_warnings' ], true ) ) {
-				$last_job = $job;
 				break;
 			}
 		}
@@ -2169,38 +2257,10 @@ class AdminPage {
 			'next_run'  => $next_run,
 		];
 
-		$last_backup = null;
-		if ( $last_job && \in_array( $last_job['status'] ?? '', [ 'complete', 'complete_with_warnings' ], true ) ) {
-			$created = (int) ( $last_job['created_at'] ?? 0 );
-			// See BackupListAjaxHandler::format_job_for_display() (#800): completed_at is
-			// immune to metadata-only updates (e.g. pin/unpin) that also bump updated_at.
-			$completed = (int) ( $last_job['completed_at'] ?? ( $last_job['updated_at'] ?? $created ) );
-			$size      = 0;
-			$count     = 0;
-			$archives  = $last_job['archives'] ?? [];
-			if ( empty( $archives ) && ! empty( $last_job['archive_path'] ) && \is_string( $last_job['archive_path'] ) ) {
-				$archives = [ $last_job['archive_path'] ];
-			}
-			foreach ( $archives as $path ) {
-				if ( \is_string( $path ) && \file_exists( $path ) ) {
-					$size += (int) \filesize( $path );
-					++$count;
-				}
-			}
-			$last_backup = [
-				'id'             => $last_job['id'],
-				'date'           => $created,
-				'status'         => $last_job['status'],
-				'size_bytes'     => $size,
-				'archive_count'  => $count,
-				'duration_sec'   => $completed - $created,
-			];
-		}
-
 		$cron_trigger_url = \function_exists( 'backupridge_get_cron_trigger_url' ) ? \backupridge_get_cron_trigger_url() : '';
 
 		return [
-			'last_backup'         => $last_backup,
+			'last_backup'         => LastBackupSelector::select( $jobs ),
 			'schedule'            => $schedule,
 			'running_job_id'      => $running_job_id,
 			'cron_trigger_url'    => $cron_trigger_url,

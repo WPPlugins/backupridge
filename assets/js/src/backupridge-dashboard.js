@@ -1322,6 +1322,12 @@
         ? t('archive_count_one', '1 archive')
         : formatWithInt(t('archive_count_many', '%d archives'), lastBackup.archive_count);
     }
+    var iconEl = document.getElementById('backupridge-status-last-icon');
+    if (iconEl) {
+      var hasWarnings = lastBackup.status === 'complete_with_warnings';
+      iconEl.classList.toggle('dashicons-warning', hasWarnings);
+      iconEl.classList.toggle('dashicons-yes-alt', !hasWarnings);
+    }
     var statusEl = document.getElementById('backupridge-status-last-status');
     if (statusEl) {
       statusEl.textContent = lastBackup.status === 'complete'
@@ -2291,16 +2297,14 @@
         backupridgeAdmin.Dashboard.updatePagination();
         backupridgeAdmin.Dashboard.updateSortIndicators();
 
-        // Always refresh status bar from backup list (authoritative: has size_bytes, archive_count)
-        const lastComplete = jobs.find(function(j) { return j.status === 'complete' || j.status === 'complete_with_warnings'; });
-        if (lastComplete) {
-          backupridgeAdmin = backupridgeAdmin || {};
+        // Refresh the status bar from the server's newest-complete-job value (same selector as the
+        // first render). Never derive it from `jobs`: those rows follow the History table's current
+        // sort, filter and page (#1349).
+        // A null value means the server has no finished backup (e.g. the last one was deleted),
+        // so it replaces the bar too; only an absent key leaves the bar alone.
+        if ('last_backup' in response.data) {
           backupridgeAdmin.dashboard = backupridgeAdmin.dashboard || {};
-          backupridgeAdmin.dashboard.last_backup = {
-            date: lastComplete.updated_at || lastComplete.created_at,
-            size_bytes: lastComplete.size_bytes || 0,
-            archive_count: lastComplete.archive_count || 0
-          };
+          backupridgeAdmin.dashboard.last_backup = response.data.last_backup;
           backupridgeAdmin.Dashboard.updateStatusBar();
         }
 
