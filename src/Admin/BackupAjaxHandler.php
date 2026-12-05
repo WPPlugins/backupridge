@@ -272,6 +272,7 @@ class BackupAjaxHandler extends AjaxHandler {
 			'completed_phases'        => $job['completed_phases'] ?? $status['completed_phases'] ?? [],
 			'overall_progress'        => $status['progress'] ?? 0,
 			'phase_progress'          => $status['phase_progress'] ?? 0,
+			'database_embed'          => 'files' === $current_phase && 'running' === $job['status'] ? ( $status['database_embed'] ?? null ) : null,
 			'current_item'            => $status['current_item'] ?? '',
 			'current_component'       => $status['current_component'] ?? '',
 			'last_updated'            => isset( $status['last_updated'] ) ? (int) $status['last_updated'] : null,

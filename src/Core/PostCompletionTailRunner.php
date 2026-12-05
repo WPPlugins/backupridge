@@ -316,7 +316,7 @@ class PostCompletionTailRunner {
 	 *
 	 * @param string               $job_id  Job ID.
 	 * @param string               $scope   '' for backups without a schedule, else the schedule id.
-	 * @param array<string, mixed> $summary Counts from Scheduler (runs, due, protected, planned, deleted, deferred, dry_run).
+	 * @param array<string, mixed> $summary Counts from Scheduler (runs, due, protected, planned, deleted, deferred, dry_run; fallback and spec for a pool on the global policy).
 	 * @return void
 	 */
 	private function log_records_pass_summary( string $job_id, string $scope, array $summary ): void {
@@ -332,12 +332,34 @@ class PostCompletionTailRunner {
 			? \sprintf( 'dry run, deleted nothing (%d planned)', $planned )
 			: \sprintf( 'deleted %d of %d planned', $deleted, $planned );
 
+		// Scheduled backups pruned with the unscheduled ones on the global policy because
+		// advanced scheduling is off (since 1.50.1): the line says so, with the policy.
+		$fallback = '';
+		if ( ! empty( $summary['fallback'] ) && \is_array( $summary['spec'] ?? null ) ) {
+			$spec     = $summary['spec'];
+			$count    = ScheduleRetentionFallback::plain_count( $spec );
+			$fallback = \sprintf(
+				'advanced scheduling is not active, so the general retention setting applied (%s): ',
+				null !== $count
+					? \sprintf( 'keep %d', $count )
+					: \sprintf(
+						'last %d, daily %d, weekly %d, monthly %d, yearly %d',
+						(int) ( $spec['last'] ?? 0 ),
+						(int) ( $spec['daily'] ?? 0 ),
+						(int) ( $spec['weekly'] ?? 0 ),
+						(int) ( $spec['monthly'] ?? 0 ),
+						(int) ( $spec['yearly'] ?? 0 )
+					)
+			);
+		}
+
 		$this->status->log(
 			$job_id,
 			! $dry_run && $deleted < $planned ? 'warning' : 'info',
 			\sprintf(
-				'Retention (%s): %d backup(s), %d past the retention policy; %s, %d kept as protected, %d deferred to the next pass',
-				'' === $scope ? 'backups without a schedule' : 'schedule ' . $scope,
+				'Retention (%s): %s%d backup(s), %d past the retention policy; %s, %d kept as protected, %d deferred to the next pass',
+				'' === $scope ? ( '' !== $fallback ? 'all backups' : 'backups without a schedule' ) : 'schedule ' . $scope,
+				$fallback,
 				$runs,
 				(int) ( $summary['due'] ?? 0 ),
 				$outcome,

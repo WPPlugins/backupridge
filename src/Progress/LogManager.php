@@ -81,9 +81,10 @@ class LogManager {
 	 * @param string $job_id  Job ID.
 	 * @param string $level   Log level (info, warning, error, critical, debug).
 	 * @param string $message Log message.
+	 * @param bool   $nonblocking Skip the entry if the log is locked.
 	 * @return void
 	 */
-	public function log( string $job_id, string $level, string $message ): void {
+	public function log( string $job_id, string $level, string $message, bool $nonblocking = false ): void {
 		if ( ! $this->validate_job_id( $job_id ) ) {
 			return;
 		}
@@ -94,7 +95,24 @@ class LogManager {
 			\strtoupper( self::normalize_level( $level ) ),
 			$message
 		);
-		\file_put_contents( $path, $entry, FILE_APPEND | LOCK_EX );
+		if ( ! $nonblocking ) {
+			\file_put_contents( $path, $entry, FILE_APPEND | LOCK_EX );
+			return;
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Nonblocking append requires access to the log handle.
+		$stream = \fopen( $path, 'ab' );
+		if ( false === $stream ) {
+			return;
+		}
+		try {
+			if ( \flock( $stream, LOCK_EX | LOCK_NB ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Append under the already-acquired nonblocking lock.
+				\fwrite( $stream, $entry );
+			}
+		} finally {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Releases the advisory lock with the handle.
+			\fclose( $stream );
+		}
 	}
 
 	/**

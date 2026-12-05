@@ -174,6 +174,33 @@
   }
 
   /**
+   * Render the active backup bar from one percentage and optional embed snapshot.
+   */
+  backupridgeAdmin.Progress.renderBar = function(percentage, embed) {
+    var progressFill = document.querySelector('.backupridge-progress__fill');
+    var progressLabel = document.querySelector('.backupridge-progress__label');
+    var heading = document.getElementById('backupridge-progress-heading');
+    if (!progressFill) {
+      return;
+    }
+    if (heading) {
+      heading.textContent = embed ? embed.message : heading.dataset.overallLabel;
+      heading.title = embed ? '' : heading.dataset.overallTooltip;
+    }
+
+    progressFill.style.width = percentage + '%';
+    var bar = progressFill.parentElement;
+    if (bar) {
+      bar.classList.toggle('backupridge-progress--low', percentage < 50);
+      bar.setAttribute('aria-valuenow', percentage);
+    }
+    if (progressLabel) {
+      progressLabel.textContent = percentage + '%';
+    }
+    return progressFill;
+  };
+
+  /**
    * Update progress bar from status object
    */
   backupridgeAdmin.Progress.update = function(status) {
@@ -183,24 +210,14 @@
 
     var effectiveIndex = resolvePhaseIndex(status);
 
-    // Update overall progress (monotonic: never decrease)
-    var progressFill = document.querySelector('.backupridge-progress__fill');
-    var progressLabel = document.querySelector('.backupridge-progress__label');
-
-    if (progressFill && status.overall_progress !== undefined) {
-      var percentage = Math.round(status.overall_progress);
-      percentage = clampRunningPercentage(status, percentage);
-      percentage = Math.max(percentage, _maxOverallProgress);
-      _maxOverallProgress = percentage;
-
-      progressFill.style.width = percentage + '%';
-      var bar = progressFill.parentElement;
-      if (bar) {
-        bar.classList.toggle('backupridge-progress--low', percentage < 50);
-      }
-      if (progressLabel) {
-        progressLabel.textContent = percentage + '%';
-      }
+    if (status.overall_progress !== undefined) {
+      var percentage = clampRunningPercentage(status, Math.round(status.overall_progress));
+      _maxOverallProgress = Math.max(percentage, _maxOverallProgress);
+      var embed = status.database_embed;
+      var displayed = embed && embed.total > 0
+        ? Math.min(100, Math.floor(100 * embed.done / embed.total))
+        : _maxOverallProgress;
+      this.renderBar(displayed, embed);
     }
 
     // Update phase timeline segments
@@ -706,16 +723,10 @@
     // Reset monotonic guards
     this.resetPhaseIndex();
 
-    // Reset progress bar
-    const progressFill = document.querySelector('.backupridge-progress__fill');
-    const progressLabel = document.querySelector('.backupridge-progress__label');
+    const progressFill = this.renderBar(0);
     if (progressFill) {
-      progressFill.style.width = '0%';
-      progressFill.parentElement.classList.remove('backupridge-progress--complete', 'backupridge-progress--error', 'backupridge-progress--low');
-      progressFill.style.setProperty('--backupridge-progress-stripe', ''); // Restore animation
-    }
-    if (progressLabel) {
-      progressLabel.textContent = '0%';
+      progressFill.parentElement.classList.remove('backupridge-progress--complete', 'backupridge-progress--error');
+      progressFill.style.removeProperty('--backupridge-progress-stripe');
     }
 
     // Reset phase timeline - clear all completed/current states

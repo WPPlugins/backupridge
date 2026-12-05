@@ -14,6 +14,7 @@ namespace BackupRidge\Storage;
 use BackupRidge\Contracts\OAuthTokenRefreshingInterface;
 use BackupRidge\Admin\SettingsManager;
 use BackupRidge\Retention\RetentionPolicy;
+use BackupRidge\Retention\RetentionPools;
 use BackupRidge\Utils\ArchiveOperationEstimator;
 use BackupRidge\Utils\BackupAbortedException;
 use BackupRidge\Utils\LockManager;
@@ -1656,8 +1657,18 @@ class StorageManager {
 	 * @param string|null                                                      $provider_id     Optional. The configured-provider key (e.g. 's3',
 	 *                                                                                           'gdrive') this $provider instance was built from,
 	 *                                                                                           used only for the $job_id_map bookkeeping above.
+	 * @param array<string, mixed>|null                                        $pools           Optional. The record pools from {@see get_retention_pools()}
+	 *                                                                                           (#1567): scope => the pool's spec, its stems with
+	 *                                                                                           their component sets, and its newest full-site stem.
+	 *                                                                                           When given, each pool is evaluated on its own spec,
+	 *                                                                                           with its own deletion cap, exactly as the record
+	 *                                                                                           pass prunes it, and $spec/$retention_count are
+	 *                                                                                           unused. A trusted group in no pool is left alone.
+	 *                                                                                           An empty array evaluates nothing (the pools could not
+	 *                                                                                           be read). Null keeps one pool of every trusted group.
+	 * @phpstan-param array<string, array{spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, stems: array<string, array<int, string>>, newest_full: string|null, with_merged: bool}>|null $pools
 	 */
-	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null, ?array $spec = null, ?array $is_full_map = null, ?array $job_id_map = null, ?string $provider_id = null ): void {
+	public function enforce_retention( AbstractProvider $provider, int $retention_count, ?array $trusted_stems = null, ?array $protected_stems = null, ?array $run_map = null, ?array $spec = null, ?array $is_full_map = null, ?array $job_id_map = null, ?string $provider_id = null, ?array $pools = null ): void {
 		if ( null === $spec && $retention_count <= 0 ) {
 			return;
 		}
@@ -1698,24 +1709,16 @@ class StorageManager {
 				}
 			}
 
-			// Build the run set for this partition — key is the group's stem (already unique),
-			// ts is the canonical run timestamp (job record, not provider mtime, #411).
 			$groups_by_key = [];
-			$runs          = [];
 			foreach ( $trusted_groups as $group ) {
 				$key = (string) $group['key'];
-				if ( '' === $key ) {
-					continue;
+				if ( '' !== $key ) {
+					$groups_by_key[ $key ] = $group;
 				}
-				$groups_by_key[ $key ] = $group;
-				$runs[]                = [
-					'key'     => $key,
-					'ts'      => self::resolve_group_decision_ts( $group, $run_map ),
-					'is_full' => $is_full_map[ $key ] ?? true,
-				];
 			}
+			$partitions = $this->build_retention_partitions( $groups_by_key, $run_map, $is_full_map, $effective_spec, $pools, $provider );
 
-			if ( [] === $runs ) {
+			if ( [] === $partitions ) {
 				// Silent on purpose in the past -- indistinguishable in the field logs from
 				// the pass never having dispatched at all (#1061). A destination legitimately
 				// has nothing to evaluate whenever it lists zero files (no complete job has
@@ -1740,9 +1743,6 @@ class StorageManager {
 				return;
 			}
 
-			$policy    = new RetentionPolicy( $effective_spec, \wp_timezone() );
-			$evaluated = $policy->evaluate( $runs );
-
 			$protected_lookup = null !== $protected_stems
 				? array_fill_keys( array_map( 'strval', $protected_stems ), true )
 				: [];
@@ -1757,79 +1757,125 @@ class StorageManager {
 				$pinned_lookup[ $pinned_stem ]    = true;
 			}
 
-			// Subtract protected baselines from the evaluator's delete list; never add to it.
-			// The event names why each group was kept (#1558): 'pinned', 'newest_full' or
-			// 'baseline'. The newest full stem is looked up only when a non-pinned group is kept.
-			$candidate_delete = [];
+			// Each pool is evaluated, protected and capped on its own (#1567), exactly like the
+			// record pass, before anything is deleted from any of them.
+			$plans            = [];
+			$capped           = [
+				'deferred'       => [],
+				'planned'        => 0,
+				'partition_size' => 0,
+				'capped_count'   => 0,
+			];
 			$newest_full_stem = false;
-			foreach ( $evaluated['delete'] as $key ) {
-				if ( isset( $protected_lookup[ $key ] ) ) {
-					if ( isset( $pinned_lookup[ $key ] ) ) {
-						$reason = 'pinned';
-					} else {
-						if ( false === $newest_full_stem ) {
-							$newest_full_stem = $this->get_protected_full_backup_stem();
-						}
-						$reason = $newest_full_stem === $key ? 'newest_full' : 'baseline';
+			foreach ( $partitions as $partition ) {
+				$runs      = $partition['runs'];
+				$policy    = new RetentionPolicy( $partition['spec'], \wp_timezone() );
+				$evaluated = $policy->evaluate( $runs );
+
+				// Subtract protected stems from the evaluator's delete list; never add to it.
+				// The event names why each group was kept (#1558): 'pinned', 'newest_full' or
+				// 'baseline'. The site-wide newest full stem is looked up only when a
+				// non-pinned group is kept; the pool's own newest full is kept as well, as the
+				// record pass keeps it.
+				$candidate_delete = [];
+				foreach ( $evaluated['delete'] as $key ) {
+					if ( null !== $partition['newest_full'] && $partition['newest_full'] === $key && ! isset( $pinned_lookup[ $key ] ) ) {
+						\do_action( 'backupridge_retention_baseline_protected', $groups_by_key[ $key ], $provider, 'newest_full' );
+						continue;
 					}
-					\do_action( 'backupridge_retention_baseline_protected', $groups_by_key[ $key ], $provider, $reason );
-					continue;
+					if ( isset( $protected_lookup[ $key ] ) ) {
+						if ( isset( $pinned_lookup[ $key ] ) ) {
+							$reason = 'pinned';
+						} else {
+							if ( false === $newest_full_stem ) {
+								$newest_full_stem = $this->get_protected_full_backup_stem();
+							}
+							$reason = $newest_full_stem === $key ? 'newest_full' : 'baseline';
+						}
+						\do_action( 'backupridge_retention_baseline_protected', $groups_by_key[ $key ], $provider, $reason );
+						continue;
+					}
+					$candidate_delete[] = $key;
 				}
-				$candidate_delete[] = $key;
+
+				// Delete oldest-first, matching the pre-GFS behavior.
+				$ts_by_key = array_column( $runs, 'ts', 'key' );
+				\usort(
+					$candidate_delete,
+					static fn( string $a, string $b ): int => ( $ts_by_key[ $a ] ?? 0 ) <=> ( $ts_by_key[ $b ] ?? 0 )
+				);
+
+				// Deletion cap: a misconfigured policy must degrade to "deleted less than intended",
+				// never to a surprise bulk purge. Capping to the oldest half instead of skipping the
+				// whole pass lets a legitimate backlog (a newly added destination, an outage that
+				// paused retention) drain over a few passes instead of wedging forever once it first
+				// crosses 50% -- the fraction over the cap only grows if nothing is ever deleted (#1055).
+				// The cap applies per pool, so a backlog in one pool never holds back another.
+				// A partition is never empty, so $partition_size is always > 0.
+				$partition_size = count( $runs );
+				if ( count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
+					$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
+					if ( ! $allow_bulk ) {
+						$planned          = count( $candidate_delete );
+						$capped_delete    = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
+						$capped           = [
+							'deferred'       => \array_merge( $capped['deferred'], \array_slice( $candidate_delete, count( $capped_delete ) ) ),
+							'planned'        => $capped['planned'] + $planned,
+							'partition_size' => $capped['partition_size'] + $partition_size,
+							'capped_count'   => $capped['capped_count'] + count( $capped_delete ),
+						];
+						$candidate_delete = $capped_delete;
+					}
+				}
+
+				$plans[] = [
+					'partition' => $partition,
+					'evaluated' => $evaluated,
+					'delete'    => $candidate_delete,
+				];
 			}
 
-			// Delete oldest-first, matching the pre-GFS behavior.
-			$ts_by_key = array_column( $runs, 'ts', 'key' );
-			\usort(
-				$candidate_delete,
-				static fn( string $a, string $b ): int => ( $ts_by_key[ $a ] ?? 0 ) <=> ( $ts_by_key[ $b ] ?? 0 )
-			);
-
-			// Deletion cap: a misconfigured policy must degrade to "deleted less than intended",
-			// never to a surprise bulk purge. Capping to the oldest half instead of skipping the
-			// whole pass lets a legitimate backlog (a newly added destination, an outage that
-			// paused retention) drain over a few passes instead of wedging forever once it first
-			// crosses 50% -- the fraction over the cap only grows if nothing is ever deleted (#1055).
-			// $runs is never empty here (checked above), so $partition_size is always > 0.
-			$partition_size = count( $runs );
-			if ( count( $candidate_delete ) > ( $partition_size * 0.5 ) ) {
-				$allow_bulk = (bool) \apply_filters( 'backupridge_retention_allow_bulk_delete', false, $candidate_delete, $runs );
-				if ( ! $allow_bulk ) {
-					$planned          = count( $candidate_delete );
-					$capped_delete    = \array_slice( $candidate_delete, 0, (int) floor( $partition_size * 0.5 ) );
-					$deferred_keys    = \array_slice( $candidate_delete, count( $capped_delete ) );
-					$candidate_delete = $capped_delete;
-					// Deliberately not also raised as backupridge_retention_error (#1270): a
-					// capped-but-converging pass is not a failure needing investigation, it's a
-					// backlog draining as designed, and raising both put a "failed, resolve this"
-					// and an "expected, no action" notice on the dashboard for one occurrence.
-					// AdminPage renders this as an actionable notice (list the deferred runs, offer
-					// a one-click "prune them now" override); the job log line comes from
-					// RetentionPassRunner's own listener for this event.
-					\do_action(
-						'backupridge_retention_capped',
-						$provider_id,
-						$provider,
-						$deferred_keys,
-						$planned,
-						$partition_size,
-						count( $candidate_delete )
-					);
-				}
+			if ( 0 < $capped['planned'] ) {
+				// Deliberately not also raised as backupridge_retention_error (#1270): a
+				// capped-but-converging pass is not a failure needing investigation, it's a
+				// backlog draining as designed, and raising both put a "failed, resolve this"
+				// and an "expected, no action" notice on the dashboard for one occurrence.
+				// AdminPage renders this as an actionable notice (list the deferred runs, offer
+				// a one-click "prune them now" override); the job log line comes from
+				// RetentionPassRunner's own listener for this event. Fired once per destination
+				// with the capped pools added up, so the notice lists every deferred run.
+				\do_action(
+					'backupridge_retention_capped',
+					$provider_id,
+					$provider,
+					$capped['deferred'],
+					$capped['planned'],
+					$capped['partition_size'],
+					$capped['capped_count']
+				);
 			}
 
-			$dry_run       = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
-			$delete_lookup = array_fill_keys( $candidate_delete, true );
+			$dry_run = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
 
 			if ( \function_exists( 'backupridge_debug_log' ) ) {
-				foreach ( $runs as $run ) {
-					$key = $run['key'];
-					if ( isset( $evaluated['keep'][ $key ] ) ) {
-						\backupridge_debug_log( \sprintf( 'retention: keep %s (%s)', $key, $evaluated['keep'][ $key ] ) );
-					} elseif ( isset( $delete_lookup[ $key ] ) ) {
-						\backupridge_debug_log( \sprintf( 'retention: %sdelete %s', $dry_run ? 'dry-run ' : '', $key ) );
-					} else {
-						\backupridge_debug_log( \sprintf( 'retention: keep %s (protected)', $key ) );
+				foreach ( $plans as $plan ) {
+					$prefix        = null === $plan['partition']['scope']
+						? 'retention: '
+						: \sprintf(
+							'retention (%s, %s): ',
+							$provider->get_display_name(),
+							RetentionPools::describe( $plan['partition']['scope'], $plan['partition']['with_merged'] )
+						);
+					$delete_lookup = array_fill_keys( $plan['delete'], true );
+					foreach ( $plan['partition']['runs'] as $run ) {
+						$key = $run['key'];
+						if ( isset( $plan['evaluated']['keep'][ $key ] ) ) {
+							\backupridge_debug_log( \sprintf( '%skeep %s (%s)', $prefix, $key, $plan['evaluated']['keep'][ $key ] ) );
+						} elseif ( isset( $delete_lookup[ $key ] ) ) {
+							\backupridge_debug_log( \sprintf( '%s%sdelete %s', $prefix, $dry_run ? 'dry-run ' : '', $key ) );
+						} else {
+							\backupridge_debug_log( \sprintf( '%skeep %s (protected)', $prefix, $key ) );
+						}
 					}
 				}
 			}
@@ -1846,62 +1892,73 @@ class StorageManager {
 			// providers report that as success so a group interrupted mid-delete on a prior
 			// pass drains the rest of the way instead of wedging at its first now-absent part
 			// forever (#1150).
-			$deleted_count = 0;
-			$pass_errored  = false;
-			foreach ( $candidate_delete as $key ) {
-				foreach ( $groups_by_key[ $key ]['ids'] as $id ) {
-					if ( ! is_string( $id ) || '' === $id ) {
-						continue;
-					}
-					if ( $provider->delete_file( $id ) ) {
-						continue;
-					}
-					// Surface the provider's own diagnosis when it captured one (#1150) --
-					// without this, a 429 throttle, a 404 the provider still reported as a
-					// failure, and a genuine auth error are all indistinguishable in the log.
-					$error_detail = $provider->get_last_delete_error();
-					$error_suffix = '' !== $error_detail ? \sprintf( ' (%s)', $error_detail ) : '';
-					if ( \function_exists( 'backupridge_debug_log' ) ) {
-						\backupridge_debug_log(
-							\sprintf( 'retention: delete_file failed for %s (group %s)%s, aborting group', $id, $key, $error_suffix )
+			$pass_errored = false;
+			foreach ( $plans as $plan ) {
+				$deleted_count = 0;
+				foreach ( $plan['delete'] as $key ) {
+					foreach ( $groups_by_key[ $key ]['ids'] as $id ) {
+						if ( ! is_string( $id ) || '' === $id ) {
+							continue;
+						}
+						if ( $provider->delete_file( $id ) ) {
+							continue;
+						}
+						// Surface the provider's own diagnosis when it captured one (#1150) --
+						// without this, a 429 throttle, a 404 the provider still reported as a
+						// failure, and a genuine auth error are all indistinguishable in the log.
+						$error_detail = $provider->get_last_delete_error();
+						$error_suffix = '' !== $error_detail ? \sprintf( ' (%s)', $error_detail ) : '';
+						if ( \function_exists( 'backupridge_debug_log' ) ) {
+							\backupridge_debug_log(
+								\sprintf( 'retention: delete_file failed for %s (group %s)%s, aborting group', $id, $key, $error_suffix )
+							);
+						}
+						\do_action(
+							'backupridge_retention_error',
+							\sprintf(
+								'Retention: failed to delete %s (group %s)%s; remaining parts of this group left in place',
+								$id,
+								$key,
+								$error_suffix
+							),
+							$provider
 						);
+						$pass_errored = true;
+						continue 2;
 					}
+
+					// Group fully deleted from this provider (#1105): if the job record behind
+					// this stem is known, drop this provider from its `remote_archives` so the
+					// record stops claiming a remote copy that no longer exists. Without this,
+					// enforce_retention() deletes provider-side files but the job record never
+					// learns about it, so a backup whose last surviving copy was just deleted
+					// here still reads as `storage_status: remote_only` with a stale size
+					// forever instead of correctly falling to "no files anywhere".
+					if ( null !== $job_id_map && null !== $provider_id && isset( $job_id_map[ $key ] ) ) {
+						$this->clear_remote_archive_entry( $job_id_map[ $key ], $provider_id );
+					}
+
+					++$deleted_count;
+				}
+
+				// Job-log-visible pass result (#1146): success today was debug-log-only
+				// (backupridge_debug_log(), gated behind BACKUPRIDGE_DEBUG), so a pass that planned
+				// deletions and silently died before executing any of them was indistinguishable
+				// from a healthy one without cross-run partition arithmetic against the field logs.
+				// Fired per pool, and only when something was actually planned in it -- a pool
+				// already within its policy has nothing to report. The 4th and 5th arguments name
+				// the pool (#1567): its scope (null without pools) and whether scheduled backups
+				// joined the pool without a schedule.
+				if ( [] !== $plan['delete'] ) {
 					\do_action(
-						'backupridge_retention_error',
-						\sprintf(
-							'Retention: failed to delete %s (group %s)%s; remaining parts of this group left in place',
-							$id,
-							$key,
-							$error_suffix
-						),
-						$provider
+						'backupridge_retention_pass_summary',
+						$deleted_count,
+						count( $plan['delete'] ),
+						$provider,
+						$plan['partition']['scope'],
+						$plan['partition']['with_merged']
 					);
-					$pass_errored = true;
-					continue 2;
 				}
-
-				// Group fully deleted from this provider (#1105): if the job record behind
-				// this stem is known, drop this provider from its `remote_archives` so the
-				// record stops claiming a remote copy that no longer exists. Without this,
-				// enforce_retention() deletes provider-side files but the job record never
-				// learns about it, so a backup whose last surviving copy was just deleted
-				// here still reads as `storage_status: remote_only` with a stale size
-				// forever instead of correctly falling to "no files anywhere".
-				if ( null !== $job_id_map && null !== $provider_id && isset( $job_id_map[ $key ] ) ) {
-					$this->clear_remote_archive_entry( $job_id_map[ $key ], $provider_id );
-				}
-
-				++$deleted_count;
-			}
-
-			// Job-log-visible pass result (#1146): success today was debug-log-only
-			// (backupridge_debug_log(), gated behind BACKUPRIDGE_DEBUG), so a pass that planned
-			// deletions and silently died before executing any of them was indistinguishable
-			// from a healthy one without cross-run partition arithmetic against the field logs.
-			// Fired only when something was actually planned this pass -- a partition already
-			// within the retention count has nothing to report.
-			if ( [] !== $candidate_delete ) {
-				\do_action( 'backupridge_retention_pass_summary', $deleted_count, count( $candidate_delete ), $provider );
 			}
 
 			// Clear this destination's stored retention error once a pass on it has run clean,
@@ -1965,7 +2022,7 @@ class StorageManager {
 	 *
 	 * @since 1.30.0
 	 *
-	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>, is_full_map: array<string, bool>, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, job_id_map: array<string, string>}
+	 * @return array{retention_count: int, trusted_stems: array<int, string>, protected_stems: array<int, string>, run_map: array<string, int>, is_full_map: array<string, bool>, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, job_id_map: array<string, string>, pools: array<string, array{spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, stems: array<string, array<int, string>>, newest_full: string|null, with_merged: bool}>}
 	 */
 	private function get_retention_context(): array {
 		$settings        = \get_option( 'backupridge_settings', [] );
@@ -1986,7 +2043,167 @@ class StorageManager {
 			'is_full_map'     => $this->get_complete_job_is_full_map(),
 			'spec'            => SettingsManager::get_effective_retention_spec(),
 			'job_id_map'      => $this->get_complete_job_id_map(),
+			'pools'           => $this->get_retention_pools(),
 		];
+	}
+
+	/**
+	 * The record pools the file pass prunes in (#1567, #1568).
+	 *
+	 * The same pools {@see \BackupRidge\Core\Scheduler::cleanup_old_backups()} prunes the job
+	 * records in, from {@see RetentionPools}: the backups without a schedule on the effective
+	 * retention spec, and each advanced schedule on its own spec. A pool whose spec keeps
+	 * nothing is left out (left alone), and so are the jobs retention never touches (imports,
+	 * pre-update and pre-migration snapshots) and the jobs of a schedule nobody answered for or
+	 * whose spec lookup failed, which the record pass leaves alone too. The record pass reports
+	 * a failed lookup; this pass only notes it in the debug log.
+	 *
+	 * Fails closed: when the jobs cannot be read, there are no pools, so this pass deletes
+	 * nothing. It never falls back to one pool of every trusted group on the global spec, the
+	 * pass that deleted the field site's nightlies (#1567).
+	 *
+	 * @since 1.50.1
+	 *
+	 * @return array<string, array{spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, stems: array<string, array<int, string>>, newest_full: string|null, with_merged: bool}>
+	 *         Scope => pool; empty when the jobs cannot be read.
+	 */
+	private function get_retention_pools(): array {
+		if ( ! \class_exists( \BackupRidge\Core\TaskManager::class ) ) {
+			return [];
+		}
+
+		try {
+			$task_manager = new \BackupRidge\Core\TaskManager();
+			$result       = $task_manager->list_jobs( 1, 1000 );
+		} catch ( \Throwable $e ) {
+			if ( \function_exists( 'backupridge_debug_log' ) ) {
+				\backupridge_debug_log( 'Retention: backup list unavailable (' . \get_class( $e ) . '), remote files left alone this pass' );
+			}
+			return [];
+		}
+
+		$jobs     = \array_values( \array_filter( is_array( $result['jobs'] ?? null ) ? $result['jobs'] : [], 'is_array' ) );
+		$resolved = RetentionPools::resolve( $jobs );
+		if ( \function_exists( 'backupridge_debug_log' ) ) {
+			foreach ( $resolved['errors'] as $schedule_id => $message ) {
+				\backupridge_debug_log( \sprintf( 'Retention: files of schedule "%s" left alone this pass: %s', $schedule_id, $message ) );
+			}
+		}
+
+		$specs  = [ RetentionPools::UNSCHEDULED => $resolved['unscheduled'] ] + $resolved['schedules'];
+		$merged = \array_fill_keys( $resolved['merged'], true );
+		$pooled = [];
+		foreach ( $jobs as $job ) {
+			$scope = RetentionPools::scope_of( $job, $merged );
+			if ( null === $scope || ! isset( $specs[ $scope ] ) || ! RetentionPools::has_policy( $specs[ $scope ] ) ) {
+				continue;
+			}
+			$stem = '';
+			if ( ! empty( $job['backup_name_stem'] ) && is_string( $job['backup_name_stem'] ) ) {
+				$stem = $job['backup_name_stem'];
+			} elseif ( ! empty( $job['backup_name'] ) && is_string( $job['backup_name'] ) ) {
+				$stem = $job['backup_name'];
+			}
+			if ( '' === $stem ) {
+				continue;
+			}
+			$pooled[ $scope ][ $stem ] = $job;
+		}
+
+		$pools = [];
+		foreach ( $pooled as $scope => $pool_jobs ) {
+			$scope           = (string) $scope;
+			$pools[ $scope ] = [
+				'spec'        => $specs[ $scope ],
+				'stems'       => \array_map(
+					static fn( array $job ): array => RetentionPolicy::component_set( $job['backup_components'] ?? [] ),
+					$pool_jobs
+				),
+				'newest_full' => \BackupRidge\Core\TaskManager::find_newest_full_backup_stem( \array_values( $pool_jobs ) ),
+				'with_merged' => RetentionPools::UNSCHEDULED === $scope && [] !== $merged,
+			];
+		}
+
+		return $pools;
+	}
+
+	/**
+	 * Split a destination's trusted groups into the partitions {@see enforce_retention()}
+	 * evaluates, each with its spec and its runs.
+	 *
+	 * @param array<string, array<string, mixed>>                         $groups_by_key Trusted groups keyed by stem.
+	 * @param array<string, int>|null                                     $run_map       Stem => canonical run timestamp.
+	 * @param array<string, bool>|null                                    $is_full_map   Stem => is-full-backup.
+	 * @param array{last:int,daily:int,weekly:int,monthly:int,yearly:int} $spec          Spec of the single partition without pools.
+	 * @param array<string, mixed>|null                                   $pools         Record pools, or null.
+	 * @param AbstractProvider                                            $provider      Destination, for the debug log.
+	 * @return array<int, array{scope: string|null, with_merged: bool, spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, newest_full: string|null, runs: array<int, array{key: string, ts: int, is_full: bool, components: array<int, string>}>}>
+	 *         Non-empty partitions only.
+	 * @phpstan-param array<string, array{spec: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}, stems: array<string, array<int, string>>, newest_full: string|null, with_merged: bool}>|null $pools
+	 */
+	private function build_retention_partitions( array $groups_by_key, ?array $run_map, ?array $is_full_map, array $spec, ?array $pools, AbstractProvider $provider ): array {
+		// The run set is keyed by the group's stem (already unique); ts is the canonical run
+		// timestamp (job record, not provider mtime, #411).
+		$run_of = static function ( string $key, array $components ) use ( $groups_by_key, $run_map, $is_full_map ): array {
+			return [
+				'key'        => $key,
+				'ts'         => self::resolve_group_decision_ts( $groups_by_key[ $key ], $run_map ),
+				'is_full'    => $is_full_map[ $key ] ?? true,
+				'components' => $components,
+			];
+		};
+
+		if ( null === $pools ) {
+			$runs = [];
+			foreach ( \array_keys( $groups_by_key ) as $key ) {
+				$runs[] = $run_of( (string) $key, [] );
+			}
+			return [] === $runs ? [] : [
+				[
+					'scope'       => null,
+					'with_merged' => false,
+					'spec'        => $spec,
+					'newest_full' => null,
+					'runs'        => $runs,
+				],
+			];
+		}
+
+		$partitions = [];
+		$pooled     = [];
+		foreach ( $pools as $scope => $pool ) {
+			$runs = [];
+			foreach ( $pool['stems'] as $stem => $components ) {
+				$stem = (string) $stem;
+				if ( isset( $groups_by_key[ $stem ] ) ) {
+					$runs[]          = $run_of( $stem, $components );
+					$pooled[ $stem ] = true;
+				}
+			}
+			if ( [] !== $runs ) {
+				$partitions[] = [
+					'scope'       => (string) $scope,
+					'with_merged' => $pool['with_merged'],
+					'spec'        => $pool['spec'],
+					'newest_full' => $pool['newest_full'],
+					'runs'        => $runs,
+				];
+			}
+		}
+
+		$unpooled = \array_diff_key( $groups_by_key, $pooled );
+		if ( [] !== $unpooled && \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log(
+				\sprintf(
+					'Retention (%s): %d backup group(s) outside every retention pool left alone: %s',
+					$provider->get_display_name(),
+					count( $unpooled ),
+					\implode( ', ', \array_map( 'strval', \array_keys( $unpooled ) ) )
+				)
+			);
+		}
+
+		return $partitions;
 	}
 
 	/**
@@ -2138,7 +2355,8 @@ class StorageManager {
 				$context['spec'],
 				$context['is_full_map'],
 				$context['job_id_map'],
-				$provider_id
+				$provider_id,
+				$context['pools']
 			);
 		} catch ( \Throwable $e ) {
 			\do_action( 'backupridge_retention_error', $e->getMessage() );
@@ -2225,7 +2443,8 @@ class StorageManager {
 					$context['spec'],
 					$context['is_full_map'],
 					$context['job_id_map'],
-					$provider_id
+					$provider_id,
+					$context['pools']
 				);
 			}
 
@@ -2282,7 +2501,8 @@ class StorageManager {
 				$context['spec'],
 				$context['is_full_map'],
 				$context['job_id_map'],
-				$provider_id
+				$provider_id,
+				$context['pools']
 			);
 		} finally {
 			\remove_filter( 'backupridge_retention_allow_bulk_delete', $allow_bulk );

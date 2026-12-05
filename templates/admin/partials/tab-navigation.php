@@ -25,7 +25,9 @@ $backupridge_tabs = array(
 
 $backupridge_pro_tab = 'backupridge-gopro';
 $backupridge_tabs[ $backupridge_pro_tab ] = __( 'Pro', 'backupridge' );
+$backupridge_help_url = backupridge_get_page_docs_url( $backupridge_current_page );
 ?>
+<div class="backupridge-tab-bar">
 <nav class="backupridge-tab-nav" aria-label="<?php esc_attr_e( 'BackupRidge pages', 'backupridge' ); ?>">
 	<?php foreach ( $backupridge_tabs as $backupridge_slug => $backupridge_label ) : ?>
 		<a
@@ -37,6 +39,17 @@ $backupridge_tabs[ $backupridge_pro_tab ] = __( 'Pro', 'backupridge' );
 		</a>
 	<?php endforeach; ?>
 </nav>
+<a
+	href="<?php echo esc_url( $backupridge_help_url ); ?>"
+	class="backupridge-tab-bar__help"
+	target="_blank"
+	rel="noopener noreferrer"
+>
+	<span class="dashicons dashicons-editor-help" aria-hidden="true"></span>
+	<?php esc_html_e( 'Help', 'backupridge' ); ?>
+	<span class="screen-reader-text"><?php esc_html_e( '(opens the help page for this screen in a new tab)', 'backupridge' ); ?></span>
+</a>
+</div>
 
 <dialog id="backupridge-command-palette" class="backupridge-command-palette" aria-labelledby="backupridge-command-palette-title">
 	<div class="backupridge-command-palette__panel">

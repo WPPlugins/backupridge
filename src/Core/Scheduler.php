@@ -18,6 +18,7 @@ use BackupRidge\Core\TaskManager;
 use BackupRidge\Progress\LogManager;
 use BackupRidge\Progress\StatusManager;
 use BackupRidge\Retention\RetentionPolicy;
+use BackupRidge\Retention\RetentionPools;
 use BackupRidge\Storage\AbstractProvider;
 use BackupRidge\Storage\ParallelUploadCoordinator;
 use BackupRidge\Storage\RetentionDeleteFailureMessage;
@@ -813,8 +814,7 @@ class Scheduler {
 				'backupridge_backup_resume',
 				[ $job_id, $next ]
 			);
-			$job['resumption_count'] = $next;
-			$this->task_manager->update_job( $job_id, $job );
+			$this->task_manager->update_job( $job_id, [ 'resumption_count' => $next ] );
 			\set_transient( $recovery_transient, '1', 86400 );
 			\set_transient( $fingerprint_transient, ProgressFingerprint::get( $job_id ), 86400 );
 
@@ -1598,7 +1598,11 @@ class Scheduler {
 	 * then enforces per-schedule retention for every schedule that has completed jobs
 	 * ({@see cleanup_schedule_retention()}). Each schedule's spec comes from the
 	 * (the schedule's own policy, or the global one for a schedule that no longer exists).
-	 * left alone, as before.
+	 * With no answer, and advanced scheduling affirmatively off (not licensed, or license
+	 * lapsed), the schedule's jobs join the unscheduled pool on the global effective spec
+	 * ({@see ScheduleRetentionFallback}). With no answer and the gate on, or unknown, the
+	 * schedule's jobs are left alone for this pass. {@see RetentionPools} resolves the pools,
+	 * and the per-destination file pass uses the same ones (#1567).
 	 *
 	 * This is the one place per-schedule retention runs from (#1558): the post-completion tail,
 	 * the daily `backupridge_cleanup` cron and `backupridge_retention_enforced` all call it. It
@@ -1623,6 +1627,8 @@ class Scheduler {
 	 *               deletions instead of only before/after the whole call.
 	 * @since 1.49.2 Also enforces per-schedule retention, and fires
 	 *               `backupridge_retention_records_pass_summary` once per pool (#1558).
+	 * @since 1.50.1 Prunes scheduled backups with the unscheduled ones on the global spec once
+	 *               advanced scheduling is no longer licensed, instead of keeping them forever.
 	 *
 	 * @param callable|null $on_job_deleted Optional callback invoked after each pruned job's
 	 *                                      files (local + remote) and record are deleted.
@@ -1632,33 +1638,37 @@ class Scheduler {
 		$dry_run = (bool) \apply_filters( 'backupridge_retention_dry_run', false );
 		$jobs    = $this->list_jobs_for_retention();
 
-		if ( ! $this->record_scope_capped_this_request( '' ) ) {
-			$this->run_records_pass( '', $this->compute_retention_delete_candidates( $jobs ), $dry_run, $on_job_deleted );
+		// An answered schedule keeps its own pool; an unanswered one may join the global pool
+		// when advanced scheduling is off (#1569). The file pass on every destination resolves
+		// the same pools (StorageManager::enforce_retention(), #1567), so records and files
+		// keep the same backups.
+		$pools = RetentionPools::resolve( $jobs );
+		foreach ( $pools['errors'] as $schedule_id => $message ) {
+			\do_action(
+				'backupridge_retention_error',
+				\sprintf( 'retention for schedule "%s" failed: %s', $schedule_id, $message )
+			);
+		}
+		$schedule_specs = $pools['schedules'];
+		$merged         = $pools['merged'];
+		$summary_extra  = [];
+		if ( null !== $pools['fallback_spec'] ) {
+			$summary_extra = [
+				'fallback' => true,
+				'spec'     => $pools['fallback_spec'],
+			];
 		}
 
-		foreach ( $this->list_schedule_ids_with_completed_jobs( $jobs ) as $schedule_id ) {
-			if ( $this->record_scope_capped_this_request( $schedule_id ) ) {
+		if ( ! $this->record_scope_capped_this_request( '' ) ) {
+			$this->run_records_pass( '', $this->compute_retention_delete_candidates( $jobs, $merged ), $dry_run, $on_job_deleted, $summary_extra );
+		}
+
+		foreach ( $schedule_specs as $schedule_id => $spec ) {
+			if ( $this->record_scope_capped_this_request( (string) $schedule_id ) ) {
 				continue;
 			}
-
-			// One schedule's failure (its spec lookup included) must not stop the others from
-			// being pruned.
 			try {
-				/**
-				 * Filters the retention spec for one schedule's job pool.
-				 *
-				 * global effective policy when the schedule no longer exists. Return null to
-				 * leave the pool alone this pass.
-				 *
-				 * @since 1.49.2
-				 *
-				 * @param array<string, int>|null $spec        Retention spec (see RetentionPolicy), or null.
-				 * @param string                  $schedule_id Schedule ID found on completed jobs.
-				 */
-				$spec = \apply_filters( 'backupridge_schedule_retention_spec', null, $schedule_id );
-				if ( \is_array( $spec ) ) {
-					$this->enforce_schedule_pool( $schedule_id, self::normalize_retention_spec( $spec ), $jobs, $dry_run, $on_job_deleted );
-				}
+				$this->enforce_schedule_pool( (string) $schedule_id, $spec, $jobs, $dry_run, $on_job_deleted );
 			} catch ( \Throwable $e ) {
 				\do_action(
 					'backupridge_retention_error',
@@ -1702,58 +1712,6 @@ class Scheduler {
 	}
 
 	/**
-	 * Whether a job finished in a state retention counts (complete, or complete with warnings).
-	 *
-	 * A run that ended `complete_with_warnings` (for example one destination on the schedule
-	 * failed) still holds a good local backup and counts toward retention exactly like a
-	 * `complete` one (#1558).
-	 *
-	 * @param array<string, mixed> $job Job row.
-	 * @return bool
-	 */
-	private static function is_retention_countable( array $job ): bool {
-		$status = $job['status'] ?? '';
-		return 'complete' === $status || 'complete_with_warnings' === $status;
-	}
-
-	/**
-	 * Distinct schedule ids found on completed jobs, in first-seen order.
-	 *
-	 * Read from the job records rather than the schedule list, so the runs of a schedule
-	 * that has since been deleted are still found (#1558).
-	 *
-	 * @param array<int, array<string, mixed>> $jobs Job rows.
-	 * @return array<int, string>
-	 */
-	private function list_schedule_ids_with_completed_jobs( array $jobs ): array {
-		$ids = [];
-		foreach ( $jobs as $job ) {
-			$schedule_id = $job['schedule_id'] ?? '';
-			if ( ! \is_string( $schedule_id ) || '' === $schedule_id || ! self::is_retention_countable( $job ) ) {
-				continue;
-			}
-			$ids[ $schedule_id ] = true;
-		}
-		return \array_keys( $ids );
-	}
-
-	/**
-	 * Coerce a filtered spec into the RetentionPolicy shape (missing tiers are 0).
-	 *
-	 * @param array<string, mixed> $spec Raw spec.
-	 * @return array{last:int,daily:int,weekly:int,monthly:int,yearly:int}
-	 */
-	private static function normalize_retention_spec( array $spec ): array {
-		return [
-			'last'    => \max( 0, (int) ( $spec['last'] ?? 0 ) ),
-			'daily'   => \max( 0, (int) ( $spec['daily'] ?? 0 ) ),
-			'weekly'  => \max( 0, (int) ( $spec['weekly'] ?? 0 ) ),
-			'monthly' => \max( 0, (int) ( $spec['monthly'] ?? 0 ) ),
-			'yearly'  => \max( 0, (int) ( $spec['yearly'] ?? 0 ) ),
-		];
-	}
-
-	/**
 	 * Evaluate and prune one schedule's job pool.
 	 *
 	 * @param string                                                      $schedule_id    Schedule ID.
@@ -1764,17 +1722,14 @@ class Scheduler {
 	 * @return void
 	 */
 	private function enforce_schedule_pool( string $schedule_id, array $policy, array $jobs, bool $dry_run, ?callable $on_job_deleted ): void {
-		$total = $policy['last'] + $policy['daily'] + $policy['weekly'] + $policy['monthly'] + $policy['yearly'];
-		if ( $total <= 0 ) {
+		if ( ! RetentionPools::has_policy( $policy ) ) {
 			// An all-zero spec would keep nothing; RetentionPolicy fails closed, and so do we.
 			return;
 		}
 
 		$pool = \array_filter(
 			$jobs,
-			static function ( array $j ) use ( $schedule_id ): bool {
-				return self::is_retention_countable( $j ) && ( $j['schedule_id'] ?? '' ) === $schedule_id;
-			}
+			static fn( array $j ): bool => RetentionPools::scope_of( $j ) === $schedule_id
 		);
 
 		$this->run_records_pass(
@@ -1796,10 +1751,12 @@ class Scheduler {
 	 * @param array         $evaluation     Output of evaluate_retention_pool().
 	 * @param bool          $dry_run        Report only, delete nothing.
 	 * @param callable|null $on_job_deleted Optional callback after each pruned job.
-	 * @phpstan-param array{candidate_delete: array<int, string>, jobs_by_id: array<string, array<string, mixed>>, runs: array<int, array{key: string, ts: int, is_full: bool}>, evaluated: array{keep: array<string, string>, delete: array<int, string>}, protected: array<string, string>, deferred: int} $evaluation
+	 * @param array         $summary_extra  Keys added to the summary (the fallback marker).
+	 * @phpstan-param array{fallback?: bool, spec?: array{last:int,daily:int,weekly:int,monthly:int,yearly:int}} $summary_extra
+	 * @phpstan-param array{candidate_delete: array<int, string>, jobs_by_id: array<string, array<string, mixed>>, runs: array<int, array{key: string, ts: int, is_full: bool, components: array<int, string>}>, evaluated: array{keep: array<string, string>, delete: array<int, string>}, protected: array<string, string>, deferred: int} $evaluation
 	 * @return void
 	 */
-	private function run_records_pass( string $scope, array $evaluation, bool $dry_run, ?callable $on_job_deleted ): void {
+	private function run_records_pass( string $scope, array $evaluation, bool $dry_run, ?callable $on_job_deleted, array $summary_extra = [] ): void {
 		$candidate_delete = $evaluation['candidate_delete'];
 		$jobs_by_id       = $evaluation['jobs_by_id'];
 		$evaluated        = $evaluation['evaluated'];
@@ -1852,20 +1809,27 @@ class Scheduler {
 		 *     @type int  $deleted   Backups actually deleted (0 on a dry run).
 		 *     @type int  $deferred  Backups the deletion cap held back for a later pass.
 		 *     @type bool $dry_run   Whether the dry-run filter was on.
+		 *     @type bool $fallback  Present (true) only for the unscheduled pool when scheduled
+		 *                           backups joined it because advanced scheduling is off
+		 *                           (since 1.50.1).
+		 *     @type array $spec     With `fallback`: the global spec that applied.
 		 * }
 		 */
 		\do_action(
 			'backupridge_retention_records_pass_summary',
 			$scope,
-			[
-				'runs'      => \count( $evaluation['runs'] ),
-				'due'       => \count( $evaluated['delete'] ),
-				'protected' => \count( $evaluation['protected'] ),
-				'planned'   => \count( $candidate_delete ),
-				'deleted'   => $deleted,
-				'deferred'  => $evaluation['deferred'],
-				'dry_run'   => $dry_run,
-			]
+			\array_merge(
+				[
+					'runs'      => \count( $evaluation['runs'] ),
+					'due'       => \count( $evaluated['delete'] ),
+					'protected' => \count( $evaluation['protected'] ),
+					'planned'   => \count( $candidate_delete ),
+					'deleted'   => $deleted,
+					'deferred'  => $evaluation['deferred'],
+					'dry_run'   => $dry_run,
+				],
+				$summary_extra
+			)
 		);
 	}
 
@@ -1883,42 +1847,27 @@ class Scheduler {
 	 *
 	 * @since 1.39.0
 	 * @since 1.49.2 Accepts the job rows already read for this pass.
+	 * @since 1.50.1 Accepts schedules whose jobs join the pool.
 	 *
-	 * @param array<int, array<string, mixed>>|null $jobs Job rows, or null to read them.
+	 * @param array<int, array<string, mixed>>|null $jobs                Job rows, or null to read them.
+	 * @param array<int, string>                    $merged_schedule_ids Schedules whose jobs join this pool
+	 *                                                                   (advanced scheduling is off, since 1.50.1).
 	 * @return array{
 	 *     candidate_delete: array<int, string>,
 	 *     jobs_by_id: array<string, array<string, mixed>>,
-	 *     runs: array<int, array{key: string, ts: int, is_full: bool}>,
+	 *     runs: array<int, array{key: string, ts: int, is_full: bool, components: array<int, string>}>,
 	 *     evaluated: array{keep: array<string, string>, delete: array<int, string>},
 	 *     protected: array<string, string>,
 	 *     deferred: int
 	 * }
 	 */
-	private function compute_retention_delete_candidates( ?array $jobs = null ): array {
+	private function compute_retention_delete_candidates( ?array $jobs = null, array $merged_schedule_ids = [] ): array {
+		// Adopted/imported backups (#429), pre-update snapshots (#780) and pre-migration restore
+		// unless their schedule was merged in because advanced scheduling is off.
+		$merged    = \array_fill_keys( $merged_schedule_ids, true );
 		$completed = \array_filter(
 			$jobs ?? $this->list_jobs_for_retention(),
-			static function ( array $j ): bool {
-				if ( ! self::is_retention_countable( $j ) ) {
-					return false;
-				}
-				// Adopted/imported backups never count toward or against retention (#429).
-				if ( 'import' === ( $j['type'] ?? '' ) ) {
-					return false;
-				}
-				// Pre-update snapshots have their own bucket (keep-last-N + max-age; see
-				// cleanup_pre_update_snapshots()) so a burst of plugin/theme/core updates can
-				// never push a user's real scheduled/manual backups past retention_count (#780).
-				if ( 'pre_update' === ( $j['type'] ?? '' ) ) {
-					return false;
-				}
-				// Same for pre-migration restore points (#323): a site whose retention_count is
-				// 1 would otherwise lose the only way back from a push on the next nightly run.
-				if ( 'pre_migration' === ( $j['type'] ?? '' ) ) {
-					return false;
-				}
-				$sid = $j['schedule_id'] ?? null;
-				return null === $sid || '' === $sid;
-			}
+			static fn( array $j ): bool => RetentionPools::UNSCHEDULED === RetentionPools::scope_of( $j, $merged )
 		);
 
 		return $this->evaluate_retention_pool( $completed, SettingsManager::get_effective_retention_spec(), 'deletion cap' );
@@ -1945,7 +1894,7 @@ class Scheduler {
 	 * @return array{
 	 *     candidate_delete: array<int, string>,
 	 *     jobs_by_id: array<string, array<string, mixed>>,
-	 *     runs: array<int, array{key: string, ts: int, is_full: bool}>,
+	 *     runs: array<int, array{key: string, ts: int, is_full: bool, components: array<int, string>}>,
 	 *     evaluated: array{keep: array<string, string>, delete: array<int, string>},
 	 *     protected: array<string, string>,
 	 *     deferred: int
@@ -1980,9 +1929,10 @@ class Scheduler {
 			}
 			$jobs_by_id[ $job_id ] = $job_row;
 			$runs[]                = [
-				'key'     => $job_id,
-				'ts'      => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
-				'is_full' => ! TaskManager::is_differential_job( $job_row ),
+				'key'        => $job_id,
+				'ts'         => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+				'is_full'    => ! TaskManager::is_differential_job( $job_row ),
+				'components' => RetentionPolicy::component_set( $job_row['backup_components'] ?? [] ),
 			];
 		}
 

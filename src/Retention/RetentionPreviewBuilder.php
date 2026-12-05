@@ -141,9 +141,10 @@ final class RetentionPreviewBuilder {
 			}
 			$jobs_by_id[ $job_id ] = $job_row;
 			$runs[]                = [
-				'key'     => $job_id,
-				'ts'      => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
-				'is_full' => ! TaskManager::is_differential_job( $job_row ),
+				'key'        => $job_id,
+				'ts'         => (int) ( $job_row['backup_start_time'] ?? $job_row['created_at'] ?? 0 ),
+				'is_full'    => ! TaskManager::is_differential_job( $job_row ),
+				'components' => RetentionPolicy::component_set( $job_row['backup_components'] ?? [] ),
 			];
 		}
 

@@ -29,6 +29,9 @@ class AdminPage {
 		// Hook menu registration to admin_menu action (WordPress admin functions available here).
 		\add_action( 'admin_menu', [ $this, 'register_menu_items' ] );
 
+		// Contextual Help tab + sidebar on every BackupRidge screen (#1552).
+		( new ScreenHelp() )->hooks();
+
 		// Hook asset enqueuing.
 		\add_action( 'admin_enqueue_scripts', [ $this, 'enqueue_admin_assets' ] );
 
@@ -41,6 +44,7 @@ class AdminPage {
 		\add_action( 'admin_init', [ $this, 'handle_approve_capped_retention_pass' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_retention_capped_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_legacy_storage_notice' ], 1 );
+		\add_action( 'admin_init', [ $this, 'handle_dismiss_schedule_retention_fallback_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_dismiss_performance_suggestions_notice' ], 1 );
 		\add_action( 'admin_init', [ $this, 'handle_disable_performance_suggestions_notice' ], 1 );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_welcome_notice' ] );
@@ -56,6 +60,7 @@ class AdminPage {
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_error_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_retention_capped_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_legacy_storage_notice' ] );
+		\add_action( 'admin_notices', [ $this, 'maybe_show_schedule_retention_fallback_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_gfs_retention_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_downgraded_schedules_notice' ] );
 		\add_action( 'admin_notices', [ $this, 'maybe_show_free_build_license_notice' ] );
@@ -905,6 +910,127 @@ class AdminPage {
 		\update_user_meta( \get_current_user_id(), 'backupridge_legacy_storage_notice_dismissed_bytes', null !== $scan ? \max( 1, $scan['bytes'] ) : 1 );
 		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
 		exit;
+	}
+
+	/**
+	 * Warn that scheduled backups now count together with the manual ones on the general
+	 * retention setting, because advanced scheduling is no longer licensed on this site.
+	 *
+	 * Computed live from the same answer the retention pass uses
+	 * ({@see \BackupRidge\Core\ScheduleRetentionFallback::spec()}), so it shows before the first
+	 * pass that deletes, not after. Hidden when that pass would delete nothing: no finished
+	 * scheduled backup, or a general policy that keeps everything.
+	 *
+	 * Dismissal stores the policy it stated, per user: the notice comes back only if that
+	 * policy changes.
+	 *
+	 * @since 1.50.1
+	 *
+	 * @return void
+	 */
+	public function maybe_show_schedule_retention_fallback_notice(): void {
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$screen = \get_current_screen();
+		if ( ! $screen || ! \is_string( $screen->id ) || false === \strpos( $screen->id, 'backupridge' ) ) {
+			return;
+		}
+
+		$spec = \BackupRidge\Core\ScheduleRetentionFallback::spec();
+		if ( null === $spec ) {
+			return;
+		}
+		$dismissed = (string) \get_user_meta( \get_current_user_id(), 'backupridge_schedule_retention_fallback_notice_dismissed', true );
+		if ( self::schedule_retention_fallback_signature( $spec ) === $dismissed ) {
+			return;
+		}
+		if ( ! \BackupRidge\Core\ScheduleRetentionFallback::has_scheduled_backup() ) {
+			return;
+		}
+
+		$count = \BackupRidge\Core\ScheduleRetentionFallback::plain_count( $spec );
+		$title = null !== $count
+			? \sprintf(
+				/* translators: %d: number of backups the general retention setting keeps. */
+				\_n(
+					'Older backups are now deleted: only your newest %d backup is kept, scheduled and manual together',
+					'Older backups are now deleted: only your newest %d are kept, scheduled and manual together',
+					$count,
+					'backupridge'
+				),
+				$count
+			)
+			: \__( 'Older backups are now deleted: scheduled and manual backups share your general retention setting', 'backupridge' );
+
+		$dismiss_url = \wp_nonce_url(
+			\add_query_arg( 'backupridge_dismiss_schedule_retention_fallback', '1', \admin_url( 'admin.php?page=backupridge-dashboard' ) ),
+			'backupridge_dismiss_schedule_retention_fallback'
+		);
+		\BackupRidge\Admin\NoticeRenderer::render(
+			[
+				'title'    => $title,
+				'severity' => 'warning',
+				'class'    => 'backupridge-schedule-retention-fallback-notice',
+				'details'  => [
+					\__( 'Your Pro scheduling has ended, so schedules no longer keep their own backups. Most older backups, manual ones included, are deleted with your next backup, and within a few days only the newest ones your general retention setting keeps remain. Pin any backup you want to keep: pinned backups are never deleted.', 'backupridge' ),
+				],
+				'actions'  => [
+					[
+						'label'   => \__( 'How retention works now', 'backupridge' ),
+						'url'     => \BackupRidge\Core\ScheduleRetentionFallback::help_url(),
+						'primary' => true,
+					],
+					[
+						'label' => \__( 'Dismiss', 'backupridge' ),
+						'url'   => $dismiss_url,
+					],
+				],
+			]
+		);
+	}
+
+	/**
+	 * Persist dismissal of the scheduled-backups retention notice, keyed to the policy it stated.
+	 *
+	 * @since 1.50.1
+	 *
+	 * @return void
+	 */
+	public function handle_dismiss_schedule_retention_fallback_notice(): void {
+		// phpcs:disable WordPress.Security.NonceVerification.Recommended -- Nonce verified below.
+		if ( ! isset( $_GET['backupridge_dismiss_schedule_retention_fallback'] ) || '1' !== $_GET['backupridge_dismiss_schedule_retention_fallback'] ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! \wp_verify_nonce( \sanitize_text_field( \wp_unslash( $_GET['_wpnonce'] ) ), 'backupridge_dismiss_schedule_retention_fallback' ) ) {
+			return;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification.Recommended
+		if ( ! \current_user_can( \backupridge_admin_capability() ) ) {
+			return;
+		}
+		$spec = \BackupRidge\Core\ScheduleRetentionFallback::spec();
+		\update_user_meta(
+			\get_current_user_id(),
+			'backupridge_schedule_retention_fallback_notice_dismissed',
+			null !== $spec ? self::schedule_retention_fallback_signature( $spec ) : 'none'
+		);
+		\wp_safe_redirect( \admin_url( 'admin.php?page=backupridge-dashboard' ) );
+		exit;
+	}
+
+	/**
+	 * Stable text for a retention spec, to remember which policy a dismissed notice stated.
+	 *
+	 * @param array<string, int> $spec Retention spec.
+	 * @return string
+	 */
+	private static function schedule_retention_fallback_signature( array $spec ): string {
+		$parts = [];
+		foreach ( [ 'last', 'daily', 'weekly', 'monthly', 'yearly' ] as $tier ) {
+			$parts[] = $tier . ':' . (int) ( $spec[ $tier ] ?? 0 );
+		}
+		return \implode( ',', $parts );
 	}
 
 	/**

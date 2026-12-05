@@ -10,6 +10,7 @@
 namespace BackupRidge\Utils;
 
 use BackupRidge\Contracts\ClockInterface;
+use BackupRidge\Core\TaskManager;
 
 /**
  * Resumption manager class
@@ -1173,25 +1174,19 @@ class ResumptionManager {
 	 * @return void
 	 */
 	private function persist_to_job( string $job_id ): void {
-		$job = \get_option( 'backupridge_job_' . $job_id );
-		if ( ! is_array( $job ) ) {
-			return;
-		}
-
-		$status = $job['status'] ?? '';
-		if ( 'aborted' === $status || 'complete' === $status ) {
-			return;
-		}
-
-		$job['resumption_count']  = $this->resumption_count;
-		$job['resume_interval']   = $this->resume_interval;
-		$job['activity_count']    = $this->activity_count;
-		$job['no_progress_count'] = $this->no_progress_count;
-		$job['no_progress_since'] = $this->no_progress_since;
-		$job['at_limit_streak']   = $this->at_limit_streak;
-		$job['rate_stall_window'] = $this->rate_stall_window;
-		$job['updated_at']        = \time();
-		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
+		( new TaskManager() )->update_job(
+			$job_id,
+			[
+				'resumption_count'  => $this->resumption_count,
+				'resume_interval'   => $this->resume_interval,
+				'activity_count'    => $this->activity_count,
+				'no_progress_count' => $this->no_progress_count,
+				'no_progress_since' => $this->no_progress_since,
+				'at_limit_streak'   => $this->at_limit_streak,
+				'rate_stall_window'  => $this->rate_stall_window,
+			],
+			[ 'aborted', 'complete' ]
+		);
 	}
 
 	/**

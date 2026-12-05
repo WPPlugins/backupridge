@@ -181,41 +181,41 @@ class TaskManager {
 	/**
 	 * Get a job by ID
 	 *
-	 * Bypasses the options object cache before reading so callers always see the
-	 * latest persisted state. Without this, two dispatchers racing to start the
-	 * same job in the same second (e.g. a direct AJAX/queue start and a
-	 * WP-Cron/any-request resumption trigger) can each read a request-local
-	 * cached copy of the job option from before the other's write, so the
-	 * post-lock-acquisition re-read (BackupEngine::execute()) fails to see that
-	 * the job already completed and re-runs it from `init` (#297).
+	 * Read the row directly so dispatch and phase boundaries see the persisted job.
+	 * A request's option caches can still hold an older or missing job, including
+	 * across a database restore that replaced the options table (#297, #1566).
 	 *
 	 * @param string $job_id Job ID.
 	 * @return array<string, mixed>|null Job array or null if not found.
 	 */
 	public function get_job( string $job_id ): ?array {
-		$option_name = 'backupridge_job_' . $job_id;
-		\wp_cache_delete( $option_name, 'options' );
-		$job = \get_option( $option_name, null );
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Dispatch must read the persisted job even when the request's option caches are stale.
+		$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, 'backupridge_job_' . $job_id ) );
+		$job = is_string( $raw ) ? \maybe_unserialize( $raw ) : null;
 		return is_array( $job ) ? $job : null;
 	}
 
 	/**
-	 * Update a job
+	 * Update only the supplied job fields.
 	 *
 	 * @param string               $job_id Job ID.
-	 * @param array<string, mixed> $data   Data to update.
+	 * @param array<string, mixed> $data Changed fields.
+	 * @param string[]             $skip_statuses Leave jobs in these states alone.
 	 * @return void
 	 */
-	public function update_job( string $job_id, array $data ): void {
-		$job = $this->get_job( $job_id );
-		if ( null === $job ) {
-			return;
-		}
-
-		$job               = array_merge( $job, $data );
-		$job['updated_at'] = \time();
-
-		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
+	public function update_job( string $job_id, array $data, array $skip_statuses = [] ): void {
+		OptionPersistence::patch_array(
+			'backupridge_job_' . $job_id,
+			static function ( ?array $job ) use ( $data, $skip_statuses ): ?array {
+				if ( null === $job || in_array( $job['status'] ?? '', $skip_statuses, true ) ) {
+					return null;
+				}
+				$data['updated_at'] = \time();
+				return $data;
+			}
+		);
 	}
 
 	/**
@@ -288,35 +288,52 @@ class TaskManager {
 	 * @param string      $job_id       Job ID.
 	 * @param string      $new_status   New status.
 	 * @param string|null $error_message Optional error message when transitioning to 'failed'.
-	 * @return void
+	 * @return bool Whether the stored status changed.
 	 * @throws \RuntimeException If transition is invalid.
 	 */
-	public function transition_status( string $job_id, string $new_status, ?string $error_message = null ): void {
-		$job = $this->get_job( $job_id );
-		if ( null === $job ) {
-				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic; caught before any output.
-			throw new \RuntimeException( "Job not found: {$job_id}" );
+	public function transition_status( string $job_id, string $new_status, ?string $error_message = null ): bool {
+		$already_current = false;
+		$previous        = OptionPersistence::patch_array(
+			'backupridge_job_' . $job_id,
+			function ( ?array $job ) use ( $job_id, $new_status, $error_message, &$already_current ): ?array {
+				if ( null === $job ) {
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic.
+					throw new \RuntimeException( "Job not found: {$job_id}" );
+				}
+
+				$old_status = $job['status'] ?? 'pending';
+				if ( $old_status === $new_status ) {
+					$already_current = true;
+					return null;
+				}
+				if ( ! $this->is_valid_transition( $old_status, $new_status ) ) {
+					// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic.
+					throw new \RuntimeException( "Invalid transition: {$old_status} → {$new_status}" );
+				}
+
+				$now  = \time();
+				$data = [
+					'status'       => $new_status,
+					'updated_at'   => $now,
+					// Only actual transitions move the status timestamp used by duration displays (#800).
+					'completed_at' => $now,
+				];
+				if ( 'failed' === $new_status && null !== $error_message ) {
+					$data['error_message'] = $error_message;
+				}
+				return $data;
+			}
+		);
+
+		if ( $already_current && \function_exists( 'backupridge_debug_log' ) ) {
+			\backupridge_debug_log( "Job {$job_id} already has status {$new_status}; skipping transition." );
+		}
+		if ( null === $previous ) {
+			return false;
 		}
 
-		$old_status = $job['status'] ?? 'pending';
-		if ( ! $this->is_valid_transition( $old_status, $new_status ) ) {
-				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic; caught before any output.
-			throw new \RuntimeException( "Invalid transition: {$old_status} → {$new_status}" );
-		}
-
-		$job['status']     = $new_status;
-		$job['updated_at'] = \time();
-		// Distinct from updated_at (#800): updated_at is also bumped by metadata-only
-		// changes routed through update_job() (e.g. pin/unpin), so it cannot be trusted
-		// as "when the job's status last changed." completed_at only moves here, on an
-		// actual status transition, giving duration displays a stable reference point.
-		$job['completed_at'] = \time();
-		if ( 'failed' === $new_status && null !== $error_message ) {
-			$job['error_message'] = $error_message;
-		}
-
-		OptionPersistence::persist_with_retry( 'backupridge_job_' . $job_id, $job, false );
-		\do_action( 'backupridge_backup_status_changed', $job_id, $old_status, $new_status );
+		\do_action( 'backupridge_backup_status_changed', $job_id, $previous['status'] ?? 'pending', $new_status );
+		return true;
 	}
 
 	/**

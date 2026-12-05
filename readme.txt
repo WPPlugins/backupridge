@@ -4,7 +4,7 @@ Contributors: stavatech
 Tags: backup, restore, migration, cloud backup, database backup
 Requires at least: 6.7
 Tested up to: 7.1
-Stable tag: 1.50.0
+Stable tag: 1.51.0
 Requires PHP: 8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -176,6 +176,10 @@ Worked example: with daily scheduled backups and no tiered retention, a year of 
 
 Retention runs after every backup and once a day. It deletes the backups your policy (Settings → Retention, or a schedule's own policy) no longer keeps, the oldest first, and never more than half of a schedule's backups in one pass: a large backlog, for example after an update, clears over a few days. It never deletes a pinned backup ("Pin (keep forever)" in Backup History), your newest full backup, or a full backup that a kept incremental backup still needs. Each backup's log says what retention deleted and kept, and why. Backups from before version 1.23.13 left in `wp-content/backupridge` are not managed by retention; BackupRidge shows how much space they use and never deletes them for you.
 
+= What happens to my scheduled backups when my Pro license ends? =
+
+Your schedules' own retention settings are a Pro feature. When your license ends, or you switch to this plugin, the backups your schedules made follow your general retention setting (Settings → Retention) instead, counted together with your manual backups: with "keep 3", your newest 3 backups are kept, scheduled or manual. Most of the older ones are deleted with your next backup, and within a few days only those 3 remain. Pinned backups, your newest full backup and any full backup a kept incremental backup needs are never deleted, so pin any backup you want to keep before your license ends or before you update. The dashboard tells you when this applies. [How retention works after Pro scheduling ends](https://backupridge.com/docs/backups#retention-after-pro-scheduling-ends).
+
 = What is the difference between this plugin and BackupRidge Pro? =
 
 This plugin is complete backup software, not a demo: resumable full-site backups, scheduling, S3/R2/FTP/SFTP/local storage, full restore, and migration receive are all included, with no artificial limits. [BackupRidge Pro](https://backupridge.com/pricing) adds the OAuth cloud providers (Google Drive, Dropbox, OneDrive, Backblaze B2), incremental backups, archive encryption, backup verification, advanced scheduling, system cron + WP-CLI integration, custom filename templates, advanced webhooks, concurrent backups, and push migration/staging.
@@ -299,6 +303,16 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 
 == Changelog ==
 
+= 1.51.0 =
+**A Help link on every screen, and retention that treats every backup fairly.**
+
+* New: Every BackupRidge screen has a Help link that opens the page for that screen.
+* Fix: After your Pro license ends, backups your schedules made follow your general retention setting, counted with manual backups. Pin any backup you want to keep before you update.
+* Fix: Daily, weekly and monthly retention no longer drops a fuller backup for a smaller one made the same day, and destinations keep the same backups as Backup History.
+* Fix: OneDrive cleanup no longer stops with "Invalid paging token" on large folders.
+* Fix: Two requests updating one backup no longer lose its file entries.
+* New: Database progress shows in the job log and dashboard on slow sites. The Logs page now fits phones.
+
 = 1.50.0 =
 **Retention that keeps only what you asked for, and clearer warnings before you replace a site.**
 
@@ -335,8 +349,3 @@ PHP dependencies are managed with Composer (`composer install`). No third-party 
 * Change: New backups are named after your site's address by default. Leftover backups under an earlier prefix can still be cleaned up.
 * Fix: The import windows say they accept `.wpress` files.
 * Fix: A backup started twice at once (for example Backup Now just as WP-Cron runs) no longer fails with "Archive is not open" or gets marked failed while it is still running.
-
-= 1.47.2 =
-**Fixes a false "verification failed" error on hosts that cut long backups short.**
-
-* Fix: On hosts that stop long-running requests, a complete backup could fail at the end with "Archive verification failed: … not present in the finished archive by name". Files re-added after the host stopped the backup were counted twice. Each file is now counted once, so these backups finish normally.

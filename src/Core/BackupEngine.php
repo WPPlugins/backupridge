@@ -253,10 +253,8 @@ class BackupEngine {
 	/**
 	 * Transient key prefix (suffixed with the job ID) holding a job's lock-contention
 	 * backoff window, in seconds (#1504). Kept out of the job record on purpose: the
-	 * process that writes it is by definition the one that did NOT get the lock, and
-	 * TaskManager::update_job() is a whole-record read-modify-write, so a backoff write
-	 * there could land on top of the lock holder's own concurrent write and silently
-	 * revert it (the 1.48.0-rc.1 S3 drill lost init's archive_path that way).
+	 * process that writes it is the one that lost the lock race. Its retry timing is
+	 * independent of the lock holder's job state and progress timestamps.
 	 *
 	 * @since 1.48.0
 	 * @var string
@@ -1285,10 +1283,8 @@ class BackupEngine {
 		}
 
 		// Step 2: Only statuses this call could run get as far as the lock. Nothing before
-		// lock acquisition may write job state (#1506): TaskManager::transition_status() and
-		// update_job() both rewrite the whole job record, so a write from a process that then
-		// loses the lock race can revert whatever the lock holder persisted in between (#1504
-		// lost init's archive_path that way). The pending/failed -> running transition, the
+		// lock acquisition may change job state (#1504, #1506).
+		// The pending/failed -> running transition, the
 		// version-mismatch stamp, the trigger-throttle reset and the shutdown handler all
 		// happen below, once this process holds the lock.
 		$entry_status = (string) ( $job['status'] ?? '' );
@@ -1308,7 +1304,7 @@ class BackupEngine {
 		$backoff_window = max( (int) \get_transient( $backoff_key ), $legacy_backoff );
 		$window         = max( $base_window, $backoff_window );
 		if ( ! $this->lock->acquire( $job_id, $window ) ) {
-			// Another process still holds this job's lock; increase the backoff window and
+			// A worker for this backup still holds the lock; increase the backoff window and
 			// return without doing any work. This used to overwrite the job's persisted
 			// resume_interval directly -- but resume_interval also sizes every future slice's
 			// execution budget (ResumptionManager::init_for_job() -> TimeoutManager::init()),
@@ -1320,10 +1316,8 @@ class BackupEngine {
 			// ResumptionManager::adjust_interval()'s own, more careful logic.
 			//
 			// It is a transient, not a job-record field, because this process does not hold
-			// the lock (#1504): update_job() re-reads and rewrites the whole record, so a
-			// write from here could overwrite whatever the lock holder persisted in between,
-			// e.g. init's temp_dir/archive_path, and fail the job later with "Archive is not
-			// open". Nothing on this path may write the job record.
+			// the lock (#1504). Even a metadata write would bump the job's timestamp
+			// and look like progress to the watchdog.
 			$settings     = get_option( 'backupridge_settings', [] );
 			$new_interval = min(
 				$window + 120,
@@ -1335,7 +1329,7 @@ class BackupEngine {
 				'info',
 				sprintf(
 					/* translators: 1: how long the lock has been considered active for, in seconds, 2: seconds to wait before the next retry is allowed to reclaim it */
-					__( 'Another process still holds this job\'s lock (active window %1$ds); backing off, next retry window %2$ds.', 'backupridge' ),
+					__( 'A step of this backup is still running (active window %1$ds); backing off, next retry window %2$ds.', 'backupridge' ),
 					$window,
 					$new_interval
 				)
@@ -1497,7 +1491,11 @@ class BackupEngine {
 			// Step 9: Complete. Use complete_with_warnings when any upload destination failed.
 			$upload_failures = \is_array( $job['upload_failures'] ?? null ) ? $job['upload_failures'] : [];
 			$final_status    = ! empty( $upload_failures ) ? 'complete_with_warnings' : 'complete';
-			$this->task_manager->transition_status( $job_id, $final_status );
+			if ( ! $this->task_manager->transition_status( $job_id, $final_status ) ) {
+				$this->status->log( $job_id, 'info', \__( 'Backup already completed by another request.', 'backupridge' ) );
+				$this->lock->release( $job_id );
+				return;
+			}
 			// Pass the failures through so the job log's terminal line and the status
 			// payload reflect the same outcome as the job status and the notification
 			// email, instead of an unqualified "completed successfully" (#597).

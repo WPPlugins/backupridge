@@ -417,8 +417,8 @@ if ( ! isset( $backupridge_ssr_history ) || ! is_array( $backupridge_ssr_history
 
 			<!-- Progress Bar Layer 1: Overall Progress (F1, F5, F8) -->
 			<div class="backupridge-progress-section">
-				<span class="backupridge-progress-section__heading" title="<?php esc_attr_e( 'Based on estimated workload per phase.', 'backupridge' ); ?>"><?php esc_html_e( 'Overall', 'backupridge' ); ?></span>
-				<div class="backupridge-progress">
+				<span id="backupridge-progress-heading" class="backupridge-progress-section__heading" data-overall-label="<?php esc_attr_e( 'Overall', 'backupridge' ); ?>" data-overall-tooltip="<?php esc_attr_e( 'Based on estimated workload per phase.', 'backupridge' ); ?>" title="<?php esc_attr_e( 'Based on estimated workload per phase.', 'backupridge' ); ?>"><?php esc_html_e( 'Overall', 'backupridge' ); ?></span>
+				<div class="backupridge-progress" role="progressbar" aria-labelledby="backupridge-progress-heading" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
 					<div class="backupridge-progress__fill" style="width: 0%;">
 						<span class="backupridge-progress__label">0%</span>
 					</div>

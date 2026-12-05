@@ -2334,13 +2334,48 @@ body[class*="wbp"] #wpfooter {
   border-radius: var(--backupridge-radius-md);
 }
 
-.backupridge-tab-nav {
+.backupridge-tab-bar {
   display: flex;
+  align-items: flex-start;
   gap: var(--backupridge-space-xs);
   margin: 0 0 var(--backupridge-space-md);
-  padding-bottom: var(--backupridge-space-xs);
   border-bottom: 1px solid var(--backupridge-border);
+}
+
+.backupridge-tab-nav {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: var(--backupridge-space-xs);
+  margin: 0;
+  padding-bottom: var(--backupridge-space-xs);
   overflow-x: auto;
+}
+
+/* Help link: always visible at the end of the tab bar; the tabs scroll, it does not. */
+.backupridge-tab-bar__help {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--backupridge-space-xxs);
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: var(--backupridge-radius-sm);
+  color: var(--backupridge-text-secondary);
+  text-decoration: underline;
+  white-space: nowrap;
+}
+
+.backupridge-tab-bar__help:hover,
+.backupridge-tab-bar__help:focus-visible {
+  color: var(--backupridge-text-primary);
+  background: var(--backupridge-primary-light);
+}
+
+.backupridge-tab-bar__help .dashicons {
+  width: 18px;
+  height: 18px;
+  font-size: 18px;
 }
 
 .backupridge-tab-nav__link {
@@ -3253,7 +3288,8 @@ body[class*="wbp"] #wpfooter {
   font-family: var(--backupridge-font-mono);
 }
 
-body.rtl .backupridge-tab-nav {
+body.rtl .backupridge-tab-nav,
+body.rtl .backupridge-tab-bar {
   direction: rtl;
 }
 
@@ -5548,6 +5584,42 @@ html[dir="rtl"] .backupridge-toast.is-dismissing {
 .backupridge-log-entry__message {
   color: var(--backupridge-text-primary);
   flex: 1;
+}
+
+@media screen and (width < 768px) {
+  .backupridge-logs-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    height: auto;
+    min-height: 0;
+  }
+
+  .backupridge-logs-sidebar {
+    overflow: visible;
+  }
+
+  .backupridge-log-files-list {
+    overflow-x: auto;
+  }
+
+  .backupridge-logs-sidebar .backupridge-table--logs {
+    min-width: 0;
+  }
+
+  .backupridge-logs-viewer .backupridge-log-entry {
+    flex-wrap: wrap;
+  }
+
+  .backupridge-logs-viewer .backupridge-log-entry__message {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .backupridge-wrap:has(.backupridge-logs-layout) .backupridge-page-footer {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: var(--backupridge-space-sm);
+  }
 }
 
 /* Breakpoint: 768px - 959px (Tablet) */

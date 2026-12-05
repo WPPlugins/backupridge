@@ -10,6 +10,7 @@ namespace BackupRidge\Storage;
 defined( 'ABSPATH' ) || exit;
 
 use BackupRidge\Progress\StatusManager;
+use BackupRidge\Retention\RetentionPools;
 
 /**
  * Drives {@see StorageManager::enforce_retention_for_destination()} across a completed job's
@@ -347,13 +348,17 @@ class RetentionPassRunner {
 					)
 				);
 			},
-			'backupridge_retention_pass_summary'       => static function ( int $deleted, int $planned, AbstractProvider $provider ) use ( $status, $job_id ): void {
+			'backupridge_retention_pass_summary'       => static function ( int $deleted, int $planned, AbstractProvider $provider, ?string $scope = null, bool $with_merged = false ) use ( $status, $job_id ): void {
+				// Name the pool the pass pruned (#1567), in the words the record pass uses.
+				$label = null !== $scope
+					? \sprintf( '%s, %s', $provider->get_display_name(), RetentionPools::describe( $scope, $with_merged ) )
+					: $provider->get_display_name();
 				$status->log(
 					$job_id,
 					$deleted < $planned ? 'warning' : 'info',
 					\sprintf(
 						'Retention (%s): deleted %d of %d planned backup group(s) this pass',
-						$provider->get_display_name(),
+						$label,
 						$deleted,
 						$planned
 					)
@@ -362,7 +367,8 @@ class RetentionPassRunner {
 		];
 
 		foreach ( $listeners as $hook => $callback ) {
-			\add_action( $hook, $callback, 10, 6 );
+			// The pass summary takes 5 arguments (#1567); the others take up to 6.
+			\add_action( $hook, $callback, 10, 'backupridge_retention_pass_summary' === $hook ? 5 : 6 );
 		}
 
 		return $listeners;

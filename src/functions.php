@@ -898,6 +898,61 @@ function backupridge_get_docs_url(): string {
 }
 
 /**
+ * Documentation path for each BackupRidge admin screen, relative to the docs URL.
+ *
+ * Keys are admin page slugs (the `page` query argument). A path may end in a
+ * `#section` anchor; a path that is only `#section` stays on the docs home.
+ * Filter `backupridge_docs_page_paths` to change or add screens.
+ *
+ * @since 1.49.2
+ *
+ * @return array<string, string> Page slug => path.
+ */
+function backupridge_get_docs_page_paths(): array {
+	$paths = [
+		'backupridge-dashboard' => '/backups',
+		'backupridge-settings'  => '/settings',
+		'backupridge-migrate'   => '/restore#migration',
+		'backupridge-storage'   => '/cloud-storage',
+		'backupridge-logs'      => '/troubleshooting',
+		'backupridge-gopro'     => '/install-pro',
+		'backupridge-premium'   => '/install-pro',
+	];
+
+	$filtered = apply_filters( 'backupridge_docs_page_paths', $paths );
+
+	return is_array( $filtered ) ? $filtered : $paths;
+}
+
+/**
+ * Get the documentation URL for one admin screen.
+ *
+ * Built on backupridge_get_docs_url(), so the BACKUPRIDGE_DOCS_URL constant and
+ * the backupridge_docs_url filter move every per-screen link too. An unknown
+ * page slug returns the docs home. Filter `backupridge_page_docs_url` to change
+ * the final URL.
+ *
+ * @since 1.49.2
+ *
+ * @param string $page Admin page slug, for example `backupridge-settings`.
+ * @return string Documentation URL.
+ */
+function backupridge_get_page_docs_url( string $page ): string {
+	$base  = \backupridge_get_docs_url();
+	$paths = \backupridge_get_docs_page_paths();
+	$path  = isset( $paths[ $page ] ) && is_string( $paths[ $page ] ) ? trim( $paths[ $page ] ) : '';
+	$url   = $base;
+
+	if ( '' !== $path ) {
+		$url = '#' === $path[0]
+			? rtrim( $base, '/' ) . $path
+			: rtrim( $base, '/' ) . '/' . ltrim( $path, '/' );
+	}
+
+	return (string) apply_filters( 'backupridge_page_docs_url', $url, $page );
+}
+
+/**
  * Get the documentation URL for the Migrate section of the restore docs.
  *
  * @since 1.49.2

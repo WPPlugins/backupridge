@@ -244,6 +244,13 @@ class FileBackup {
 	private const OPTIONAL_COMPONENTS = [ 'mu_plugins' ];
 
 	/**
+	 * Clock used to rate-limit database embed reports across requests.
+	 *
+	 * @var \Closure(): float
+	 */
+	private \Closure $embed_clock;
+
+	/**
 	 * Constructor
 	 *
 	 * @param FileScanner           $scanner    File scanner instance.
@@ -252,6 +259,7 @@ class FileBackup {
 	 * @param StatusManager         $status     Status manager instance.
 	 * @param MemoryManager|null    $memory             Optional. When set, backup stops and reschedules if memory is low (avoids OOM).
 	 * @param ExclusionManager|null $exclusion_manager  Optional. When set, job settings_snapshot is used for exclusion overrides during scan.
+	 * @param \Closure|null         $embed_clock        Optional. Clock returning seconds as a float.
 	 */
 	public function __construct(
 		FileScanner $scanner,
@@ -259,7 +267,8 @@ class FileBackup {
 		ResumptionManager $resumption,
 		StatusManager $status,
 		MemoryManager $memory = null,
-		ExclusionManager $exclusion_manager = null
+		ExclusionManager $exclusion_manager = null,
+		?\Closure $embed_clock = null
 	) {
 		$this->scanner           = $scanner;
 		$this->archive           = $archive;
@@ -267,6 +276,7 @@ class FileBackup {
 		$this->status            = $status;
 		$this->memory            = $memory;
 		$this->exclusion_manager = $exclusion_manager;
+		$this->embed_clock       = $embed_clock ?? static fn(): float => \microtime( true );
 	}
 
 	/**
@@ -328,6 +338,13 @@ class FileBackup {
 		$exclusion_override = null;
 		if ( null !== $this->exclusion_manager && ! empty( $job['settings_snapshot'] ) && is_array( $job['settings_snapshot'] ) ) {
 			$exclusion_override = $this->exclusion_manager->with_settings( $job['settings_snapshot'] );
+		}
+
+		// The archive cursor can outlive a failed status patch or a killed request.
+		if ( isset( $checkpoints['db_embed_base_bytes'] ) ) {
+			$this->status->reconcile_database_embed_bytes(
+				(int) $checkpoints['db_embed_base_bytes'] + (int) ( $checkpoints['db_embed_offset'] ?? 0 )
+			);
 		}
 
 		// If the archive was already finalized on an earlier segment, return the
@@ -1379,6 +1396,7 @@ class FileBackup {
 		 *   ArchiveOperationEstimator::compute_embed_part_size() and frozen in
 		 *   checkpoints from then on for this job, so a resumption never recomputes a
 		 *   different part size mid-embed from a since-changed estimate.
+		 * - db_embed_base_bytes (int)  Total processed bytes before the embed.
 		 * - db_embed_offset     (int)  Byte offset into the source .sql already embedded.
 		 * - db_embed_part_index (int)  Next part number to write; drives the
 		 *   archive-entry name database/{base_name}_database.sql.part{NNN} (zero-padded).
@@ -1391,6 +1409,40 @@ class FileBackup {
 			$db_file   = $temp_dir . '/' . $base_name . '_database.sql';
 			if ( \file_exists( $db_file ) && \is_readable( $db_file ) ) {
 				$db_size = (int) \filesize( $db_file );
+
+				$db_embed_offset     = (int) ( $checkpoints['db_embed_offset'] ?? 0 );
+				$db_embed_part_index = (int) ( $checkpoints['db_embed_part_index'] ?? 1 );
+				if ( ! isset( $checkpoints['db_embed_base_bytes'] ) ) {
+					// For a pre-existing cursor, the old counter is the best available baseline.
+					$bytes_at_entry                     = (int) ( $this->status->get_status()['bytes_processed'] ?? 0 );
+					$checkpoints['db_embed_base_bytes'] = max( 0, $bytes_at_entry - $db_embed_offset );
+				}
+				$last_embed_report   = $this->status->get_status()['database_embed']['reported_at'] ?? null;
+				$report_embed        = function () use ( $job_id, $db_size, &$db_embed_offset, &$last_embed_report ): void {
+					try {
+						$now = ( $this->embed_clock )();
+						if ( null !== $last_embed_report && $now - $last_embed_report < MINUTE_IN_SECONDS ) {
+							return;
+						}
+						// Failed attempts also consume this minute's reporting slot.
+						$last_embed_report = $now;
+						$deadline          = \hrtime( true ) / 1e9 + 0.1;
+						$message           = sprintf(
+							/* translators: 1: bytes of the database embedded so far, 2: total database size */
+							__( 'Embedding database: %1$s / %2$s', 'backupridge' ),
+							size_format( $db_embed_offset, 2 ),
+							size_format( $db_size, 2 )
+						);
+						if ( $this->status->update_database_embed_progress( $db_embed_offset, $db_size, $message, $now, $deadline )
+							&& \hrtime( true ) / 1e9 < $deadline ) {
+							$this->status->log( $job_id, LogManager::LEVEL_INFO, $message, true );
+						}
+					} catch ( \Throwable $ignored ) {
+						// Telemetry must not interrupt archive creation,.
+						return;
+					}
+				};
+				$report_embed();
 
 				// Part size is computed once per job and frozen in checkpoints so a
 				// resumption never recomputes a different size mid-embed from a
@@ -1413,20 +1465,8 @@ class FileBackup {
 					}
 
 					$checkpoints['db_embed_part_size'] = $db_embed_part_size;
-					$this->status->log(
-						$job_id,
-						'info',
-						sprintf(
-							/* translators: %s: formatted database size */
-							__( 'Finalizing archive: embedding database (%s)', 'backupridge' ),
-							size_format( $db_size, 2 )
-						)
-					);
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
 				}
-
-				$db_embed_offset     = (int) ( $checkpoints['db_embed_offset'] ?? 0 );
-				$db_embed_part_index = (int) ( $checkpoints['db_embed_part_index'] ?? 1 );
 
 				while ( $db_embed_offset < $db_size ) {
 					list( $chunk_written, $chunk_bytes ) = $this->embed_database_chunk(
@@ -1466,7 +1506,8 @@ class FileBackup {
 							)
 						);
 						$this->persist_checkpoints( $job_id, $checkpoints, true );
-						$this->hand_off( $job_id );
+						$report_embed();
+						$this->hand_off( $job_id, true );
 						return []; // Unreachable: schedule_resumption() throws.
 					}
 
@@ -1475,7 +1516,7 @@ class FileBackup {
 					$checkpoints['files_added_total']      = $files_added_total;
 					$checkpoints['db_entries_added_total'] = $db_entries_added_total;
 					$this->sync_replaced_entry_checkpoints( $checkpoints );
-					$this->status->add_bytes_processed( $chunk_bytes );
+					$this->status->add_bytes_processed( $chunk_bytes, false );
 
 					$db_embed_offset += $chunk_bytes;
 					++$db_embed_part_index;
@@ -1483,9 +1524,10 @@ class FileBackup {
 					$checkpoints['db_embed_part_index'] = $db_embed_part_index;
 					$this->persist_checkpoints( $job_id, $checkpoints, true );
 					$this->resumption->record_activity();
+					$report_embed();
 					// A rolling upload that yielded inside this chunk's split ends the slice
 					// now that the offset past the chunk is saved (#1531).
-					$this->rethrow_deferred_yield();
+					$this->rethrow_deferred_yield( true );
 
 					// Arm the committed-throughput guard (#549) for the embed tail (#579):
 					// record_activity() alone only proves the slice did *something*, which is
@@ -1498,23 +1540,8 @@ class FileBackup {
 					$this->resumption->record_committed_progress( 0, $chunk_bytes );
 					$this->resumption->set_work_remaining_fraction( ( $db_size - $db_embed_offset ) / $db_size );
 
-					// Heartbeat for the finalize step (#577): without this, a slow embed
-					// produces no log output at all between "Finalizing archive" above and
-					// either the next resumption or the job's completion, indistinguishable
-					// from a stall.
-					$this->status->log(
-						$job_id,
-						'info',
-						sprintf(
-							/* translators: 1: bytes of the database embedded so far, 2: total database size */
-							__( 'Embedding database: %1$s / %2$s', 'backupridge' ),
-							size_format( $db_embed_offset, 2 ),
-							size_format( $db_size, 2 )
-						)
-					);
-
 					if ( $this->resumption->should_resume() ) {
-						$this->hand_off( $job_id );
+						$this->hand_off( $job_id, true );
 						return []; // Unreachable: schedule_resumption() throws.
 					}
 				}
@@ -1529,7 +1556,7 @@ class FileBackup {
 				// and fails the job loudly instead of completing with no database embedded.
 				$this->status->log( $job_id, LogManager::LEVEL_ERROR, sprintf( 'Database file not found or not readable: %s; will retry.', $db_file ) );
 				$this->persist_checkpoints( $job_id, $checkpoints, true );
-				$this->resumption->schedule_resumption( $job_id );
+				$this->hand_off( $job_id, true );
 				return []; // Unreachable: schedule_resumption() throws.
 			}
 		}
@@ -3164,16 +3191,21 @@ class FileBackup {
 	 * The coordinator already scheduled the resumption before throwing, so this ends
 	 * the slice without scheduling (and stall-counting) it a second time.
 	 *
+	 * @param bool $database_embed Whether only the embed counters need to be persisted.
 	 * @return void
 	 * @throws ResumptionRequiredException When a close held one.
 	 */
-	private function rethrow_deferred_yield(): void {
+	private function rethrow_deferred_yield( bool $database_embed = false ): void {
 		if ( null === $this->deferred_yield ) {
 			return;
 		}
 		$yield                = $this->deferred_yield;
 		$this->deferred_yield = null;
-		$this->status->force_persist();
+		if ( $database_embed ) {
+			$this->status->persist_database_embed_counters();
+		} else {
+			$this->status->force_persist();
+		}
 		throw $yield;
 	}
 
@@ -3181,12 +3213,16 @@ class FileBackup {
 	 * End the slice after its hand-off checkpoint is saved: rethrow a held hand-off if a
 	 * close raised one, otherwise schedule the resumption (#1531).
 	 *
-	 * @param string $job_id Job ID.
+	 * @param string $job_id         Job ID.
+	 * @param bool   $database_embed Whether only the embed counters need to be persisted.
 	 * @return void
 	 * @throws ResumptionRequiredException Always.
 	 */
-	private function hand_off( string $job_id ): void {
-		$this->rethrow_deferred_yield();
+	private function hand_off( string $job_id, bool $database_embed = false ): void {
+		$this->rethrow_deferred_yield( $database_embed );
+		if ( $database_embed ) {
+			$this->status->persist_database_embed_counters();
+		}
 		$this->resumption->schedule_resumption( $job_id );
 	}
 

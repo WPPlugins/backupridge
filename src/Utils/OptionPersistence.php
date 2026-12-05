@@ -28,6 +28,11 @@ class OptionPersistence {
 	const MAX_DELAY_MS = 2000;
 
 	/**
+	 * Maximum compare-and-set conflicts per array patch.
+	 */
+	private const MAX_PATCH_CONFLICTS = 250;
+
+	/**
 	 * Read an option, bypassing the request-local object cache.
 	 *
 	 * For options another PHP process writes while this one is still running (job records,
@@ -111,6 +116,94 @@ class OptionPersistence {
 	}
 
 	/**
+	 * Apply a patch to an existing array option using a compare-and-set write.
+	 *
+	 * A missing or non-array option is passed as null and cannot be created here.
+	 *
+	 * @param string     $option Option name.
+	 * @param callable   $patch Computes changed fields, or null to skip the write.
+	 * @param float|null $deadline Optional monotonic deadline in seconds. Uses one attempt without backoff.
+	 * @phpstan-param callable(?array<string, mixed>): ?array<string, mixed> $patch
+	 * @return array<string, mixed>|null Previous value on success, or null if no write was needed.
+	 * @throws \RuntimeException When all attempts fail.
+	 */
+	public static function patch_array( string $option, callable $patch, ?float $deadline = null ): ?array {
+		global $wpdb;
+		[ $max_attempts, $delay_ms ] = null === $deadline ? self::retry_args( $option, 6, 150 ) : [ 1, 0 ];
+
+		$conflicts = 0;
+		$errors    = 0;
+		while ( $conflicts < self::MAX_PATCH_CONFLICTS && $errors < $max_attempts ) {
+			if ( null !== $deadline && \hrtime( true ) / 1e9 >= $deadline ) {
+				return null;
+			}
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Compare against the exact bytes in the database, independent of the object cache.
+			$row = $wpdb->get_row( $wpdb->prepare( 'SELECT option_value, autoload FROM %i WHERE option_name = %s', $wpdb->options, $option ) );
+			if ( '' === $wpdb->last_error ) {
+				$current = null === $row ? null : \maybe_unserialize( $row->option_value );
+				$current = is_array( $current ) ? $current : null;
+				$data    = $patch( $current );
+				if ( null === $data || null === $current ) {
+					return null;
+				}
+
+				$value = \maybe_serialize( array_merge( $current, $data ) );
+				if ( $value === $row->option_value ) {
+					return null;
+				}
+
+				if ( null !== $deadline && \hrtime( true ) / 1e9 >= $deadline ) {
+					return null;
+				}
+				// Use binary comparison so case and accent differences also count as conflicts.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WordPress has no conditional option update API.
+				$written = $wpdb->query(
+					$wpdb->prepare(
+						"UPDATE %i SET option_value = %s, autoload = 'off' WHERE option_name = %s AND CAST(option_value AS BINARY) = %s",
+						$wpdb->options,
+						$value,
+						$option,
+						$row->option_value
+					)
+				);
+				if ( 1 === $written ) {
+					// Invalidate rather than repopulate from a snapshot another writer may have advanced.
+					\wp_cache_delete( $option, 'options' );
+					if ( ! in_array( $row->autoload, [ 'off', 'no' ], true ) ) {
+						\wp_cache_delete( 'alloptions', 'options' );
+					}
+					return $current;
+				}
+
+				if ( null !== $deadline ) {
+					return null;
+				}
+
+				if ( 0 === $written ) {
+					// Stagger contending writers without spending the storage error budget.
+					++$conflicts;
+					if ( $conflicts < self::MAX_PATCH_CONFLICTS ) {
+						\usleep( \random_int( 1000, 20000 ) );
+					}
+					continue;
+				}
+			}
+
+			++$errors;
+			if ( $errors < $max_attempts ) {
+				self::wait_before_retry( $delay_ms, $errors );
+			}
+		}
+
+		if ( null !== $deadline ) {
+			return null;
+		}
+
+		// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic exception.
+		throw self::persistence_failure( $option, $conflicts + $errors );
+	}
+
+	/**
 	 * Persist an option with retry on failure
 	 *
 	 * Calls update_option (or the provided writer); on true, returns. On false, verifies
@@ -144,16 +237,7 @@ class OptionPersistence {
 			};
 		}
 
-		// Allow hosts to increase retries or initial delay for slow/saturated environments.
-		if ( \function_exists( 'apply_filters' ) ) {
-			$filtered = \apply_filters( 'backupridge_option_persistence_retry_args', [ $max_attempts, $delay_ms ], $option );
-			if ( \is_array( $filtered ) && isset( $filtered[0], $filtered[1] ) ) {
-				$max_attempts = (int) $filtered[0];
-				$delay_ms     = (int) $filtered[1];
-			}
-		}
-		$max_attempts = \max( 1, $max_attempts );
-		$delay_ms     = \max( 0, $delay_ms );
+		[ $max_attempts, $delay_ms ] = self::retry_args( $option, $max_attempts, $delay_ms );
 
 		$attempt = 0;
 		while ( $attempt < $max_attempts ) {
@@ -176,21 +260,61 @@ class OptionPersistence {
 			if ( $attempt >= $max_attempts ) {
 				break;
 			}
-			// Exponential backoff: wait longer after each failure, capped at MAX_DELAY_MS.
-			$wait_ms = $delay_ms > 0
-				? (int) \min( $delay_ms * ( 2 ** ( $attempt - 1 ) ), self::MAX_DELAY_MS )
-				: 0;
-			if ( $wait_ms > 0 ) {
-				if ( $wait_ms >= 1000 ) {
-					\sleep( (int) ( $wait_ms / 1000 ) );
-				} else {
-					\usleep( $wait_ms * 1000 );
-				}
-			}
+			self::wait_before_retry( $delay_ms, $attempt );
 		}
 
+		// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Internal diagnostic exception.
+		throw self::persistence_failure( $option, $max_attempts );
+	}
+
+	/**
+	 * Resolve the host's retry configuration.
+	 *
+	 * @param string $option Option name.
+	 * @param int    $max_attempts Default attempt count.
+	 * @param int    $delay_ms Default initial delay.
+	 * @return array{int, int}
+	 */
+	private static function retry_args( string $option, int $max_attempts, int $delay_ms ): array {
+		// Allow hosts to increase retries or initial delay for slow/saturated environments.
+		if ( \function_exists( 'apply_filters' ) ) {
+			$filtered = \apply_filters( 'backupridge_option_persistence_retry_args', [ $max_attempts, $delay_ms ], $option );
+			if ( \is_array( $filtered ) && isset( $filtered[0], $filtered[1] ) ) {
+				$max_attempts = (int) $filtered[0];
+				$delay_ms     = (int) $filtered[1];
+			}
+		}
+		return [ \max( 1, $max_attempts ), \max( 0, $delay_ms ) ];
+	}
+
+	/**
+	 * Apply capped exponential backoff after a storage failure.
+	 *
+	 * @param int $delay_ms Initial delay in milliseconds.
+	 * @param int $attempt Number of attempts so far.
+	 * @return void
+	 */
+	private static function wait_before_retry( int $delay_ms, int $attempt ): void {
+		if ( $delay_ms > 0 ) {
+			$wait_ms = (int) \min( $delay_ms * ( 2 ** ( $attempt - 1 ) ), self::MAX_DELAY_MS );
+			if ( $wait_ms >= 1000 ) {
+				\sleep( (int) ( $wait_ms / 1000 ) );
+			} else {
+				\usleep( $wait_ms * 1000 );
+			}
+		}
+	}
+
+	/**
+	 * Build the exception handled by backup resumption when persistence fails.
+	 *
+	 * @param string $option Option name.
+	 * @param int    $max_attempts Number of attempts.
+	 * @return \RuntimeException
+	 */
+	private static function persistence_failure( string $option, int $max_attempts ): \RuntimeException {
 		// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Exception message, not HTML output.
-		throw new \RuntimeException(
+		return new \RuntimeException(
 			\sprintf(
 				/* translators: 1: option name, 2: number of attempts */
 				\__( 'Failed to persist option %1$s after %2$d attempts.', 'backupridge' ),

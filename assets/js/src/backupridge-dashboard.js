@@ -4151,15 +4151,6 @@
     }
     // Nothing is in progress yet; the overlay's default copy would claim otherwise (#1377).
     backupridgeAdmin.Dashboard.setFormOverlayMessage(t('starting_backup_ellipsis', 'Starting backup...'));
-    const progressFill = document.querySelector('.backupridge-progress__fill');
-    const progressLabel = document.querySelector('.backupridge-progress__label');
-    if (progressFill) {
-      progressFill.style.width = '0%';
-      progressFill.parentElement.classList.remove('backupridge-progress--complete', 'backupridge-progress--error');
-    }
-    if (progressLabel) {
-      progressLabel.textContent = '0%';
-    }
     // Reset card title and hide any previous completion notice
     const card = document.querySelector('.backupridge-card--active-backup');
     const cardTitle = card ? card.querySelector('.backupridge-card__title') : null;
@@ -4616,19 +4607,13 @@
     const cardTitle = card ? card.querySelector('.backupridge-card__title') : null;
 
     // Update progress bar to final state
-    const progressFill = document.querySelector('.backupridge-progress__fill');
-    const progressLabel = document.querySelector('.backupridge-progress__label');
+    const progressFill = backupridgeAdmin.Progress.renderBar(100);
     if (progressFill) {
-      progressFill.style.width = '100%';
-      progressFill.parentElement.classList.remove('backupridge-progress--error');
-      progressFill.parentElement.classList.add(isSuccess ? 'backupridge-progress--complete' : 'backupridge-progress--error');
-      // Stop stripe animation on completion
+      progressFill.parentElement.classList.toggle('backupridge-progress--complete', isSuccess);
+      progressFill.parentElement.classList.toggle('backupridge-progress--error', !isSuccess);
       if (isSuccess) {
         progressFill.style.setProperty('--backupridge-progress-stripe', 'transparent');
       }
-    }
-    if (progressLabel) {
-      progressLabel.textContent = '100%';
     }
 
     // Mark all phases as completed on success
@@ -4948,30 +4933,6 @@
             cardTitle.textContent = t('backup_in_progress_title', 'Backup in Progress');
             cardTitle.classList.remove('backupridge-card__title--error');
           }
-          const progressFill = document.querySelector('.backupridge-progress__fill');
-          if (progressFill) {
-            progressFill.parentElement.classList.remove('backupridge-progress--complete', 'backupridge-progress--error');
-            progressFill.style.width = '0%';
-          }
-          const progressLabel = document.querySelector('.backupridge-progress__label');
-          if (progressLabel) {
-            progressLabel.textContent = '0%';
-          }
-          const phases = ['init', 'db', 'files', 'archive', 'upload', 'finalize'];
-          phases.forEach(function(phase) {
-            const segment = document.querySelector('.backupridge-phase-timeline__segment[data-phase="' + phase + '"]');
-            const label = document.querySelector('.backupridge-phase-label[data-phase="' + phase + '"]');
-            if (segment) {
-              segment.classList.remove('is-completed', 'is-current');
-              const fill = segment.querySelector('.backupridge-phase-timeline__fill');
-              if (fill) {
-                fill.style.width = '0%';
-              }
-            }
-            if (label) {
-              label.classList.remove('is-completed', 'is-current');
-            }
-          });
           backupridgeAdmin.Dashboard.setStartingState();
           backupridgeAdmin.Dashboard.startPolling();
           if (backupridgeAdmin.Toast) {
@@ -5033,32 +4994,6 @@
             cardTitle.textContent = t('backup_in_progress_title', 'Backup in Progress');
             cardTitle.classList.remove('backupridge-card__title--error');
           }
-          // Reset progress bar
-          const progressFill = document.querySelector('.backupridge-progress__fill');
-          if (progressFill) {
-            progressFill.parentElement.classList.remove('backupridge-progress--complete', 'backupridge-progress--error');
-            progressFill.style.width = '0%';
-          }
-          const progressLabel = document.querySelector('.backupridge-progress__label');
-          if (progressLabel) {
-            progressLabel.textContent = '0%';
-          }
-          // Reset phase timeline
-          const phases = ['init', 'db', 'files', 'archive', 'upload', 'finalize'];
-          phases.forEach(function(phase) {
-            const segment = document.querySelector('.backupridge-phase-timeline__segment[data-phase="' + phase + '"]');
-            const label = document.querySelector('.backupridge-phase-label[data-phase="' + phase + '"]');
-            if (segment) {
-              segment.classList.remove('is-completed', 'is-current');
-              const fill = segment.querySelector('.backupridge-phase-timeline__fill');
-              if (fill) {
-                fill.style.width = '0%';
-              }
-            }
-            if (label) {
-              label.classList.remove('is-completed', 'is-current');
-            }
-          });
           backupridgeAdmin.Dashboard.setStartingState();
           backupridgeAdmin.Dashboard.startPolling();
           if (backupridgeAdmin.Toast) {

@@ -467,6 +467,10 @@ class StatusManager {
 		if ( isset( $existing['bytes_total'] ) ) {
 			$this->status['bytes_total'] = (int) $existing['bytes_total'];
 		}
+		if ( isset( $existing['database_embed'] ) ) {
+			$this->status['database_embed'] = $existing['database_embed'];
+		}
+
 		// Preserve the upload-phase cumulative byte/part model (#1064) the same way. Without
 		// this, a resumption segment starts with upload_bytes_done reset to 0 in memory
 		// until StorageManager's first update_upload_progress() call of the new segment
@@ -634,6 +638,7 @@ class StatusManager {
 		if ( ( $this->status['phase'] ?? '' ) === $phase ) {
 			return;
 		}
+		unset( $this->status['database_embed'] );
 		$this->status['phase']          = $phase;
 		$this->status['phase_progress'] = 0.0;
 		$this->status['current_item']   = '';
@@ -834,12 +839,98 @@ class StatusManager {
 	}
 
 	/**
+	 * Publish committed database bytes and the last report time for the next request.
+	 *
+	 * @param int        $done        Committed bytes from the SQL dump.
+	 * @param int        $total       Total bytes in the SQL dump.
+	 * @param string     $message     Formatted progress shared with the job log.
+	 * @param float      $reported_at Time of this report in seconds.
+	 * @param float|null $deadline Monotonic deadline for an opportunistic patch.
+	 * @return bool Whether a progress report was published.
+	 */
+	public function update_database_embed_progress( int $done, int $total, string $message, float $reported_at, ?float $deadline = null ): bool {
+		if ( $this->status_writes_muted ) {
+			return false;
+		}
+
+		$embed = [
+			'done'        => $done,
+			'total'       => $total,
+			'message'     => $message,
+			'reported_at' => $reported_at,
+		];
+		$last_updated = \time();
+		$previous     = OptionPersistence::patch_array(
+			'backupridge_status_' . $this->job_id,
+			static function ( ?array $current ) use ( $embed, $reported_at, $last_updated ): ?array {
+				if ( 'files' !== ( $current['phase'] ?? '' ) ) {
+					return null;
+				}
+				$last_report = $current['database_embed']['reported_at'] ?? null;
+				if ( null !== $last_report && $reported_at - $last_report < MINUTE_IN_SECONDS ) {
+					return null;
+				}
+				return [
+					'database_embed' => $embed,
+					'last_updated'   => $last_updated,
+				];
+			},
+			$deadline
+		);
+		if ( null === $previous ) {
+			return false;
+		}
+
+		$this->status['database_embed'] = $embed;
+		$this->status['last_updated']   = $last_updated;
+		$this->last_persist_time        = \microtime( true );
+		return true;
+	}
+
+	/**
+	 * Recover the byte total from the archive checkpoint after a lost status write.
+	 *
+	 * @param int $bytes Cumulative processed bytes at the durable archive cursor.
+	 */
+	public function reconcile_database_embed_bytes( int $bytes ): void {
+		$delta = $bytes - (int) ( $this->status['bytes_processed'] ?? 0 );
+		if ( 0 !== $delta ) {
+			$this->add_bytes_processed( $delta, false );
+		}
+	}
+
+	/**
+	 * Save the cumulative byte counters on an embed hand-off.
+	 */
+	public function persist_database_embed_counters(): void {
+		if ( $this->status_writes_muted ) {
+			return;
+		}
+		try {
+			$this->refresh_timing();
+			$counters = array_intersect_key(
+				$this->status,
+				array_flip( [ 'bytes_processed', 'bytes_per_second', 'bytes_per_second_smoothed', 'elapsed_time', 'last_updated', 'remaining_time', 'estimated_completion' ] )
+			);
+			OptionPersistence::patch_array(
+				'backupridge_status_' . $this->job_id,
+				static fn( ?array $current ): ?array => 'files' === ( $current['phase'] ?? '' ) ? $counters : null,
+				\hrtime( true ) / 1e9 + 0.1
+			);
+		} catch ( \Throwable $ignored ) {
+			// Status counters are advisory. The archive cursor is already checkpointed.
+			return;
+		}
+	}
+
+	/**
 	 * Add bytes processed
 	 *
-	 * @param int $bytes Bytes processed.
+	 * @param int  $bytes   Bytes processed.
+	 * @param bool $persist Whether to publish immediately under the standard status throttle.
 	 * @return void
 	 */
-	public function add_bytes_processed( int $bytes ): void {
+	public function add_bytes_processed( int $bytes, bool $persist = true ): void {
 		$this->status['bytes_processed']  = ( $this->status['bytes_processed'] ?? 0 ) + $bytes;
 		$elapsed                          = max( 1, \time() - ( $this->status['start_time'] ?? \time() ) );
 		$this->status['bytes_per_second'] = $this->status['bytes_processed'] / $elapsed;
@@ -850,7 +941,9 @@ class StatusManager {
 			$alpha                                     = self::ETA_BPS_SMOOTHING_ALPHA;
 			$this->status['bytes_per_second_smoothed'] = $alpha * $this->status['bytes_per_second'] + ( 1 - $alpha ) * $prev;
 		}
-		$this->persist();
+		if ( $persist ) {
+			$this->persist();
+		}
 	}
 
 	/**
@@ -1208,10 +1301,11 @@ class StatusManager {
 	 * @param string $job_id  Job ID.
 	 * @param string $level   Log level (info, warning, error, critical).
 	 * @param string $message Log message.
+	 * @param bool   $nonblocking Skip the entry if the log is locked.
 	 * @return void
 	 */
-	public function log( string $job_id, string $level, string $message ): void {
-		$this->log_manager->log( $job_id, $level, $message );
+	public function log( string $job_id, string $level, string $message, bool $nonblocking = false ): void {
+		$this->log_manager->log( $job_id, $level, $message, $nonblocking );
 	}
 
 	/**
@@ -1821,18 +1915,10 @@ class StatusManager {
 	 */
 	private function persist( bool $force = false ): void {
 		// Always recalculate derived fields in memory so get_status() is accurate.
-		$this->status['progress']     = $this->calculate_overall_progress();
-		$this->status['elapsed_time'] = \time() - ( $this->status['start_time'] ?? \time() );
-		$this->status['last_updated'] = \time();
-		// Must run before estimate_completion_time() (#1066): the upload phase's ETA is
-		// rolling_eta_seconds, which this call computes. Computing it after would read a
-		// value one persist() cycle stale -- correct within ~1s in practice (persist() is
-		// throttled to once/second and called continuously during upload) but needlessly so.
+		$this->status['progress'] = $this->calculate_overall_progress();
+		// The upload ETA uses the latest health metrics.
 		$this->update_health_metrics();
-		$this->status['remaining_time']       = $this->estimate_completion_time();
-		$this->status['estimated_completion'] = $this->status['remaining_time']
-			? \time() + $this->status['remaining_time']
-			: null;
+		$this->refresh_timing();
 
 		// A muted instance (a parallel upload worker, #272) keeps its status in memory but never
 		// writes it: the job status option belongs to the process coordinating the job.
@@ -1848,6 +1934,19 @@ class StatusManager {
 
 		OptionPersistence::persist_with_retry( 'backupridge_status_' . $this->job_id, $this->status, false );
 		$this->last_persist_time = $now;
+	}
+
+	/**
+	 * Refresh elapsed time and ETA from the current counters.
+	 */
+	private function refresh_timing(): void {
+		$now                                 = \time();
+		$this->status['elapsed_time']         = $now - ( $this->status['start_time'] ?? $now );
+		$this->status['last_updated']         = $now;
+		$this->status['remaining_time']       = $this->estimate_completion_time();
+		$this->status['estimated_completion'] = $this->status['remaining_time']
+			? $now + $this->status['remaining_time']
+			: null;
 	}
 
 	/**
